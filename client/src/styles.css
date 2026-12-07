@@ -22,6 +22,10 @@ input, select, textarea {
   border: 1px solid var(--border); border-radius: 8px; background: #fff; width: 100%;
 }
 label { display: block; font-size: 12px; font-weight: 600; color: var(--navy2); margin: 10px 0 4px; }
+.pw-wrap { position: relative; }
+.pw-wrap input { padding-right: 42px; }
+.pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: none; padding: 5px; color: #64748b; display: flex; align-items: center; }
+.pw-toggle:hover { color: var(--navy2); }
 h1, h2, h3 { margin: 0 0 8px; }
 
 .btn {
