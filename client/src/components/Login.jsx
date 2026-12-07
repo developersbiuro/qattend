@@ -1,0 +1,83 @@
+import React, { useState } from 'react';
+import { api } from '../api.js';
+
+export default function Login({ onLogin }) {
+  const [mode, setMode] = useState('teacher');
+  const [teacherId, setTeacherId] = useState('');
+  const [password, setPassword] = useState('');
+  const [collegeRoll, setCollegeRoll] = useState('');
+  const [gcRoll, setGcRoll] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      if (mode === 'admin') {
+        const r = await api.post('/api/auth/admin-login', { adminId: teacherId, password });
+        onLogin({ type: 'admin', admin: r.admin });
+      } else if (mode === 'teacher') {
+        const r = await api.post('/api/auth/teacher-login', { teacherId, password });
+        onLogin({ type: 'teacher', teacher: r.teacher });
+      } else {
+        const r = await api.post('/api/auth/student-login', { collegeRoll, gcRoll });
+        onLogin({ type: 'student', student: r.student });
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="login-wrap">
+      <form className="login-card" onSubmit={submit}>
+        <div className="logo">
+          <div className="q">Q<span>Attend</span></div>
+          <div className="muted">Smart Attendance System</div>
+          <div className="muted">Government Graduate College Samanabad, Faisalabad</div>
+        </div>
+
+        <div className="tabs" style={{ justifyContent: 'center' }}>
+          <button type="button" className={mode === 'teacher' ? 'active' : ''} onClick={() => setMode('teacher')}>Teacher Login</button>
+          <button type="button" className={mode === 'student' ? 'active' : ''} onClick={() => setMode('student')}>Student Login</button>
+          <button type="button" className={mode === 'admin' ? 'active' : ''} onClick={() => setMode('admin')}>Super Admin</button>
+        </div>
+
+        {error && <div className="error">{error}</div>}
+
+        {mode === 'student' ? (
+          <>
+            <label>College Roll No</label>
+            <input value={collegeRoll} onChange={(e) => setCollegeRoll(e.target.value)} placeholder="e.g. 232838" required />
+            <label>GC Roll No</label>
+            <input value={gcRoll} onChange={(e) => setGcRoll(e.target.value)} placeholder="e.g. 113536" required />
+            <p className="muted">Students log in with both roll numbers — no password.</p>
+          </>
+        ) : (
+          <>
+            <label>{mode === 'admin' ? 'Super Admin ID' : 'Teacher ID'}</label>
+            <input value={teacherId} onChange={(e) => setTeacherId(e.target.value)} placeholder={mode === 'admin' ? 'e.g. admin' : 'e.g. T-101'} required />
+            <label>Password</label>
+            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Your password" required />
+            {mode === 'admin' && <p className="muted">Super Admin has full control over the whole college — all departments, teachers and reports.</p>}
+          </>
+        )}
+
+        <button className="btn amber" style={{ width: '100%', marginTop: 14 }} disabled={busy}>
+          {busy ? 'Please wait…' : 'Login'}
+        </button>
+
+        <div className="demo-box">
+          <b>Demo logins</b>
+          <br />Teacher: <b>T-101</b> / <b>Ayesha#101</b> (also T-102 / Bilal#102, T-103 / Fatima#103)
+          <br />Student: College Roll <b>232838</b> + GC Roll <b>113536</b> (Muhammad Abdullah)
+          <br />Super Admin: <b>admin</b> / <b>Admin#123</b>
+        </div>
+      </form>
+    </div>
+  );
+}

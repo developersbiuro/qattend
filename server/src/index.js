@@ -1,0 +1,432 @@
+'use strict';
+
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const store = require('./store');
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '2mb' }));
+
+const db = () => store.getDB();
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const inScope = (x, f) =>
+  (!f.department || x.department === f.department) &&
+  (!f.session || x.session === f.session) &&
+  (!f.shift || x.shift === f.shift);
+const studentById = (id) => db().students.find((s) => s.id === id);
+const lectureById = (id) => db().lectures.find((l) => l.id === id);
+
+function pct(present, total) {
+  return total ? Math.round((present / total) * 1000) / 10 : 0;
+}
+
+/* ------------------------------- Auth ------------------------------- */
+
+app.post('/api/auth/teacher-login', (req, res) => {
+  const { teacherId, password } = req.body || {};
+  const t = db().teachers.find((x) => x.teacherId === String(teacherId || '').trim());
+  if (!t || t.password !== password) {
+    return res.status(401).json({ ok: false, error: 'Invalid Teacher ID or password' });
+  }
+  const { password: _pw, ...safe } = t;
+  res.json({ ok: true, teacher: safe });
+});
+
+app.post('/api/auth/admin-login', (req, res) => {
+  const { adminId, password } = req.body || {};
+  const a = (db().admins || []).find((x) => x.id === String(adminId || '').trim());
+  if (!a || a.password !== password) {
+    return res.status(401).json({ ok: false, error: 'Invalid Super Admin ID or password' });
+  }
+  const { password: _pw, ...safe } = a;
+  res.json({ ok: true, admin: { ...safe, role: 'superadmin' } });
+});
+
+app.post('/api/auth/student-login', (req, res) => {
+  const { collegeRoll, gcRoll } = req.body || {};
+  const s = db().students.find(
+    (x) => x.collegeRoll === String(collegeRoll || '').trim() && x.gcRoll === String(gcRoll || '').trim()
+  );
+  if (!s) return res.status(401).json({ ok: false, error: 'Student not found — check both roll numbers' });
+  res.json({ ok: true, student: s });
+});
+
+/* ---------------------------- Bootstrap ----------------------------- */
+
+app.get('/api/bootstrap', (req, res) => {
+  const { teachers, subjects, students } = db();
+  res.json({
+    teachers: teachers.map(({ password, ...t }) => t),
+    subjects,
+    students,
+  });
+});
+
+/* --------------------------- Registration --------------------------- */
+
+app.post('/api/students', (req, res) => {
+  const b = req.body || {};
+  const required = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
+  for (const f of required) if (!b[f] || !String(b[f]).trim()) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
+  if (db().students.some((s) => s.collegeRoll === String(b.collegeRoll).trim()))
+    return res.status(400).json({ ok: false, error: 'A student with this College Roll No already exists' });
+  const st = {
+    id: `ST-${++db().counters.student}`,
+    name: String(b.name).trim(),
+    collegeRoll: String(b.collegeRoll).trim(),
+    gcRoll: String(b.gcRoll).trim(),
+    phone: String(b.phone).trim(),
+    department: String(b.department).trim(),
+    session: String(b.session).trim(),
+    shift: String(b.shift).trim(),
+  };
+  db().students.push(st);
+  store.persist();
+  res.json({ ok: true, student: st });
+});
+
+// Teacher / Super Admin: remove a student (left the college, or registered by
+// mistake). His QR card disappears with his record, and his attendance records
+// and leave applications are deleted with him.
+app.delete('/api/students/:id', (req, res) => {
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  db().students = db().students.filter((s) => s.id !== st.id);
+  db().attendance = db().attendance.filter((a) => a.studentId !== st.id);
+  db().leaves = db().leaves.filter((l) => l.studentId !== st.id);
+  store.persist();
+  res.json({ ok: true, removed: { id: st.id, name: st.name, collegeRoll: st.collegeRoll } });
+});
+
+app.post('/api/teachers', (req, res) => {
+  const b = req.body || {};
+  const required = ['name', 'teacherId', 'department', 'shift', 'password'];
+  for (const f of required) if (!b[f] || !String(b[f]).trim()) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
+  if (db().teachers.some((t) => t.teacherId === String(b.teacherId).trim()))
+    return res.status(400).json({ ok: false, error: 'A teacher with this Teacher ID already exists' });
+  const t = {
+    id: String(b.teacherId).trim(),
+    teacherId: String(b.teacherId).trim(),
+    name: String(b.name).trim(),
+    department: String(b.department).trim(),
+    shift: String(b.shift).trim(),
+    password: String(b.password),
+  };
+  db().teachers.push(t);
+  store.persist();
+  const { password: _pw, ...safe } = t;
+  res.json({ ok: true, teacher: safe });
+});
+
+/* --------------------- Super Admin: teacher control -------------------- */
+
+app.get('/api/admin/teachers', (req, res) => {
+  res.json({ ok: true, teachers: db().teachers.map(({ password, ...t }) => t) });
+});
+
+app.delete('/api/teachers/:id', (req, res) => {
+  const t = db().teachers.find((x) => x.id === req.params.id || x.teacherId === req.params.id);
+  if (!t) return res.status(404).json({ ok: false, error: 'Teacher not found' });
+  db().teachers = db().teachers.filter((x) => x.teacherId !== t.teacherId);
+  store.persist();
+  res.json({ ok: true, removed: { teacherId: t.teacherId, name: t.name } });
+});
+
+app.post('/api/teachers/:id/reset-password', (req, res) => {
+  const t = db().teachers.find((x) => x.id === req.params.id || x.teacherId === req.params.id);
+  if (!t) return res.status(404).json({ ok: false, error: 'Teacher not found' });
+  const password = req.body && req.body.password;
+  if (!password || !String(password).trim()) return res.status(400).json({ ok: false, error: 'New password is required' });
+  t.password = String(password);
+  store.persist();
+  res.json({ ok: true, teacherId: t.teacherId });
+});
+
+app.post('/api/admin/reset-demo', (req, res) => {
+  store.reset();
+  res.json({ ok: true, message: 'Demo data has been reset to the original seed.' });
+});
+
+app.post('/api/subjects', (req, res) => {
+  const b = req.body || {};
+  if (!b.name || !b.department) return res.status(400).json({ ok: false, error: 'Missing field: name/department' });
+  const sub = { id: `SUB-${++db().counters.subject}`, name: String(b.name).trim(), department: String(b.department).trim() };
+  db().subjects.push(sub);
+  store.persist();
+  res.json({ ok: true, subject: sub });
+});
+
+/* ----------------------------- Lectures ----------------------------- */
+
+function findOrCreateLecture({ date, department, session, shift, subject, teacherId }) {
+  let lec = db().lectures.find(
+    (l) => l.date === date && l.department === department && l.session === session &&
+      l.shift === shift && l.subject === subject && l.teacherId === teacherId
+  );
+  if (!lec) {
+    const t = db().teachers.find((x) => x.teacherId === teacherId);
+    lec = {
+      id: `LEC-${++db().counters.lecture}`,
+      date, department, session, shift, subject,
+      teacherId, teacherName: t ? t.name : '',
+    };
+    db().lectures.push(lec);
+  }
+  return lec;
+}
+
+function rosterFor(lecture) {
+  return db().students
+    .filter((s) => s.department === lecture.department && s.session === lecture.session && s.shift === lecture.shift)
+    .map((s) => {
+      const rec = db().attendance.find((a) => a.lectureId === lecture.id && a.studentId === s.id);
+      return { ...s, status: rec ? rec.status : null };
+    });
+}
+
+// Roster for one lecture (teacher selects Department + Session + Shift + Subject).
+app.post('/api/lectures/roster', (req, res) => {
+  const b = req.body || {};
+  const date = b.date || todayStr();
+  const existing = db().lectures.find(
+    (l) => l.date === date && l.department === b.department && l.session === b.session &&
+      l.shift === b.shift && l.subject === b.subject && l.teacherId === b.teacherId
+  );
+  const scopeStudents = db().students.filter(
+    (s) => s.department === b.department && s.session === b.session && s.shift === b.shift
+  );
+  if (!existing) return res.json({ ok: true, lecture: null, roster: scopeStudents.map((s) => ({ ...s, status: null })) });
+  res.json({ ok: true, lecture: existing, roster: rosterFor(existing) });
+});
+
+app.post('/api/attendance/mark', (req, res) => {
+  const b = req.body || {};
+  const student = studentById(b.studentId);
+  if (!student) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (student.department !== b.department || student.session !== b.session || student.shift !== b.shift)
+    return res.status(400).json({ ok: false, error: 'This student is not in the selected class (Department + Session + Shift)' });
+  const lecture = findOrCreateLecture({
+    date: b.date || todayStr(), department: b.department, session: b.session,
+    shift: b.shift, subject: b.subject, teacherId: b.teacherId,
+  });
+  let rec = db().attendance.find((a) => a.lectureId === lecture.id && a.studentId === student.id);
+  if (rec) rec.status = b.status || 'Present';
+  else {
+    rec = { id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: b.status || 'Present' };
+    db().attendance.push(rec);
+  }
+  store.persist();
+  res.json({ ok: true, lecture, record: rec, studentName: student.name });
+});
+
+app.post('/api/attendance/mark-all-absent', (req, res) => {
+  const b = req.body || {};
+  const lecture = findOrCreateLecture({
+    date: b.date || todayStr(), department: b.department, session: b.session,
+    shift: b.shift, subject: b.subject, teacherId: b.teacherId,
+  });
+  let marked = 0;
+  rosterFor(lecture).forEach((s) => {
+    if (!s.status) {
+      db().attendance.push({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: s.id, status: 'Absent' });
+      marked++;
+    }
+  });
+  store.persist();
+  res.json({ ok: true, lecture, marked });
+});
+
+/* ----------------------------- Overview ----------------------------- */
+
+app.get('/api/overview', (req, res) => {
+  const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
+  const subject = req.query.subject || '';
+  const students = db().students.filter((s) => inScope(s, f));
+  const studentIds = new Set(students.map((s) => s.id));
+  const lectures = db().lectures.filter((l) => inScope(l, f) && (!subject || l.subject === subject));
+  const lectureIds = new Set(lectures.map((l) => l.id));
+  const recs = db().attendance.filter((a) => lectureIds.has(a.lectureId) && studentIds.has(a.studentId));
+  const present = recs.filter((a) => a.status === 'Present').length;
+
+  const today = todayStr();
+  const todayLectures = db().lectures.filter((l) => l.date === today && inScope(l, f) && (!subject || l.subject === subject));
+  const todayIds = new Set(todayLectures.map((l) => l.id));
+  const todayRecs = db().attendance.filter((a) => todayIds.has(a.lectureId) && studentIds.has(a.studentId));
+
+  const groupSummary = (keyFn, items) =>
+    items.map((key) => {
+      const ls = lectures.filter((l) => keyFn(l) === key);
+      const ids = new Set(ls.map((l) => l.id));
+      const rs = recs.filter((a) => ids.has(a.lectureId));
+      const p = rs.filter((a) => a.status === 'Present').length;
+      return { name: key, lectures: ls.length, present: p, total: rs.length, percentage: pct(p, rs.length) };
+    }).filter((x) => x.lectures > 0);
+
+  res.json({
+    ok: true,
+    counts: {
+      students: students.length,
+      teachers: db().teachers.length,
+      subjects: db().subjects.length,
+      lectures: lectures.length,
+      todayLectures: todayLectures.length,
+    },
+    overall: { present, total: recs.length, percentage: pct(present, recs.length) },
+    today: {
+      present: todayRecs.filter((a) => a.status === 'Present').length,
+      total: todayRecs.length,
+      percentage: pct(todayRecs.filter((a) => a.status === 'Present').length, todayRecs.length),
+    },
+    byDepartment: groupSummary((l) => l.department, [...new Set(db().lectures.map((l) => l.department))]),
+    bySubject: groupSummary((l) => l.subject, [...new Set(db().lectures.map((l) => l.subject))]),
+  });
+});
+
+/* ------------------------------ Reports ----------------------------- */
+
+app.get('/api/reports/register', (req, res) => {
+  const date = req.query.date || todayStr();
+  const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
+  const subject = req.query.subject || '';
+  const lectures = db().lectures
+    .filter((l) => l.date === date && inScope(l, f) && (!subject || l.subject === subject))
+    .sort((a, b) => a.subject.localeCompare(b.subject));
+  res.json({
+    ok: true,
+    date,
+    lectures: lectures.map((l) => ({ ...l, roster: rosterFor(l) })),
+  });
+});
+
+function studentPercentages(f, subject) {
+  const students = db().students.filter((s) => inScope(s, f));
+  return students.map((s) => {
+    const lectures = db().lectures.filter(
+      (l) => l.department === s.department && l.session === s.session && l.shift === s.shift && (!subject || l.subject === subject)
+    );
+    const ids = new Set(lectures.map((l) => l.id));
+    const rs = db().attendance.filter((a) => a.studentId === s.id && ids.has(a.lectureId));
+    const p = rs.filter((a) => a.status === 'Present').length;
+    const lv = rs.filter((a) => a.status === 'Leave').length;
+    return { student: s, present: p, leave: lv, total: rs.length, percentage: pct(p + lv, rs.length) };
+  });
+}
+
+app.get('/api/reports/defaulters', (req, res) => {
+  const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
+  const subject = req.query.subject || '';
+  const list = studentPercentages(f, subject)
+    .filter((x) => x.total > 0 && x.percentage < 75)
+    .sort((a, b) => a.percentage - b.percentage);
+  res.json({ ok: true, defaulters: list });
+});
+
+app.get('/api/reports/absent-today', (req, res) => {
+  const today = todayStr();
+  const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
+  const todayLectures = db().lectures.filter((l) => l.date === today && inScope(l, f));
+  const ids = new Set(todayLectures.map((l) => l.id));
+  const absentRecs = db().attendance.filter((a) => ids.has(a.lectureId) && a.status === 'Absent');
+  const seen = new Map();
+  absentRecs.forEach((a) => {
+    const s = studentById(a.studentId);
+    if (s && !seen.has(s.id)) seen.set(s.id, { student: s, subject: (lectureById(a.lectureId) || {}).subject || '' });
+  });
+  res.json({ ok: true, date: today, absent: [...seen.values()] });
+});
+
+/* --------------------------- Student view --------------------------- */
+
+app.get('/api/student/:id/summary', (req, res) => {
+  const s = studentById(req.params.id);
+  if (!s) return res.status(404).json({ ok: false, error: 'Student not found' });
+  const lectures = db().lectures
+    .filter((l) => l.department === s.department && l.session === s.session && l.shift === s.shift)
+    .sort((a, b) => (a.date < b.date ? 1 : -1));
+  const recOf = (lecId) => db().attendance.find((a) => a.lectureId === lecId && a.studentId === s.id);
+  const withStatus = lectures.map((l) => ({ ...l, status: (recOf(l.id) || {}).status || 'Not Marked' }));
+  const marked = withStatus.filter((l) => l.status !== 'Not Marked');
+  const p = marked.filter((l) => l.status === 'Present').length;
+  const lv = marked.filter((l) => l.status === 'Leave').length;
+
+  const subjects = [...new Set(lectures.map((l) => l.subject))].map((name) => {
+    const ls = withStatus.filter((l) => l.subject === name && l.status !== 'Not Marked');
+    const pp = ls.filter((l) => l.status === 'Present').length;
+    const ll = ls.filter((l) => l.status === 'Leave').length;
+    return { name, present: pp, leave: ll, total: ls.length, percentage: pct(pp + ll, ls.length) };
+  });
+
+  const today = todayStr();
+  res.json({
+    ok: true,
+    student: s,
+    overall: { present: p, leave: lv, total: marked.length, percentage: pct(p + lv, marked.length) },
+    subjects,
+    todayLectures: withStatus.filter((l) => l.date === today),
+    history: withStatus,
+    leaves: db().leaves.filter((l) => l.studentId === s.id),
+  });
+});
+
+/* ------------------------------- Leaves ----------------------------- */
+
+app.get('/api/leaves', (req, res) => res.json({ ok: true, leaves: db().leaves }));
+
+const LEAVE_TYPES = ['Sick Leave', 'Casual Leave', 'Emergency Leave', 'Other'];
+
+app.post('/api/leaves', (req, res) => {
+  const b = req.body || {};
+  const s = studentById(b.studentId);
+  if (!s) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (!b.fromDate || !b.toDate || !b.reason) return res.status(400).json({ ok: false, error: 'Fill all leave fields' });
+  if (b.toDate < b.fromDate) return res.status(400).json({ ok: false, error: 'To Date cannot be before From Date' });
+  // Total days, inclusive of both the first and the last day.
+  const totalDays = Math.round((new Date(b.toDate) - new Date(b.fromDate)) / 86400000) + 1;
+  const leave = {
+    id: `LV-${++db().counters.leave}`,
+    studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll, gcRoll: s.gcRoll,
+    department: s.department, session: s.session, shift: s.shift,
+    leaveType: LEAVE_TYPES.includes(b.leaveType) ? b.leaveType : 'Other',
+    fromDate: b.fromDate, toDate: b.toDate, totalDays,
+    reason: String(b.reason).trim(),
+    contact: b.contact ? String(b.contact).trim() : s.phone,
+    status: 'Pending', decidedBy: '', appliedOn: todayStr(),
+  };
+  db().leaves.push(leave);
+  store.persist();
+  res.json({ ok: true, leave });
+});
+
+app.post('/api/leaves/:id/decision', (req, res) => {
+  const leave = db().leaves.find((l) => l.id === req.params.id);
+  if (!leave) return res.status(404).json({ ok: false, error: 'Leave not found' });
+  const decision = req.body && req.body.status;
+  if (!['Approved', 'Rejected'].includes(decision)) return res.status(400).json({ ok: false, error: 'Invalid decision' });
+  leave.status = decision;
+  leave.decidedBy = (req.body && req.body.decidedBy) || '';
+  if (decision === 'Approved') {
+    const s = studentById(leave.studentId);
+    if (s) {
+      db().lectures
+        .filter((l) => l.department === s.department && l.session === s.session && l.shift === s.shift &&
+          l.date >= leave.fromDate && l.date <= leave.toDate)
+        .forEach((l) => {
+          const rec = db().attendance.find((a) => a.lectureId === l.id && a.studentId === s.id);
+          if (!rec) db().attendance.push({ id: `ATT-${++db().counters.attendance}`, lectureId: l.id, studentId: s.id, status: 'Leave' });
+        });
+    }
+  }
+  store.persist();
+  res.json({ ok: true, leave });
+});
+
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'QAttend', date: todayStr() }));
+
+/* ------------------------------- Start ------------------------------ */
+
+const PORT = process.env.PORT || 5000;
+store.init().then(() => {
+  app.listen(PORT, () => console.log(`[QAttend] API server running at http://localhost:${PORT}`));
+});
