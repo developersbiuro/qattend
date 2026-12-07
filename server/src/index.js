@@ -375,6 +375,8 @@ app.get('/api/student/:id/summary', (req, res) => {
 app.get('/api/leaves', (req, res) => res.json({ ok: true, leaves: db().leaves }));
 
 const LEAVE_TYPES = ['Sick Leave', 'Casual Leave', 'Emergency Leave', 'Other'];
+const LEAVE_REASONS = ['Fever / Illness', 'Medical Appointment', 'Family Function', 'Family Emergency', 'Personal Work', 'Other'];
+const SEMESTERS = ['1st Semester', '2nd Semester', '3rd Semester', '4th Semester', '5th Semester', '6th Semester', '7th Semester', '8th Semester'];
 
 app.post('/api/leaves', (req, res) => {
   const b = req.body || {};
@@ -387,12 +389,22 @@ app.post('/api/leaves', (req, res) => {
   const leave = {
     id: `LV-${++db().counters.leave}`,
     studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll, gcRoll: s.gcRoll,
-    department: s.department, session: s.session, shift: s.shift,
+    // Department / Session come prefilled from the student's record but are
+    // selectable on the form, so honour what was submitted.
+    department: b.department ? String(b.department).trim() : s.department,
+    session: b.session ? String(b.session).trim() : s.session,
+    shift: s.shift,
+    semester: SEMESTERS.includes(b.semester) ? b.semester : '',
     leaveType: LEAVE_TYPES.includes(b.leaveType) ? b.leaveType : 'Other',
     fromDate: b.fromDate, toDate: b.toDate, totalDays,
-    reason: String(b.reason).trim(),
+    reason: LEAVE_REASONS.includes(b.reason) ? b.reason : String(b.reason).trim(),
+    reasonDetail: b.reasonDetail ? String(b.reasonDetail).trim() : '',
     contact: b.contact ? String(b.contact).trim() : s.phone,
     status: 'Pending', decidedBy: '', appliedOn: todayStr(),
+    // Online submission: the application date above is set by the server at
+    // submission time (never typed by the student), and the student's full
+    // name is applied as his electronic signature with this timestamp.
+    signedBy: s.name, signedAt: new Date().toISOString(),
   };
   db().leaves.push(leave);
   store.persist();
@@ -426,7 +438,19 @@ app.get('/api/health', (req, res) => res.json({ ok: true, app: 'QAttend', date: 
 
 /* ------------------------------- Start ------------------------------ */
 
-const PORT = process.env.PORT || 5000;
-store.init().then(() => {
-  app.listen(PORT, () => console.log(`[QAttend] API server running at http://localhost:${PORT}`));
-});
+// Initialise the data store. In demo mode (no MONGO_URI) the seed data is
+// loaded synchronously, so the exported app can serve requests straight
+// away; with MongoDB Atlas the promise resolves once the data is loaded.
+const ready = store.init();
+
+if (require.main === module) {
+  // Run directly (`npm start`): serve the API on PORT, exactly as before.
+  const PORT = process.env.PORT || 5000;
+  ready.then(() => {
+    app.listen(PORT, () => console.log(`[QAttend] API server running at http://localhost:${PORT}`));
+  });
+}
+
+// Exported for Vercel: api/index.js hands every /api/* request to this app
+// as a serverless function (an Express app is a valid (req, res) handler).
+module.exports = app;

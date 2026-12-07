@@ -136,10 +136,22 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
 .leave-app td.k { width: 170px; color: var(--muted); font-weight: 700; }
 .leave-app .la-reason { background: var(--cream); border-radius: 8px; padding: 8px 10px; font-size: 13px; margin: 8px 0; }
 .leave-app .la-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.leave-app .la-sign { margin-top: 16px; text-align: right; }
+.leave-app .la-sign .sig-name { font-family: 'Segoe Script', 'Brush Script MT', cursive; font-size: 20px; color: var(--navy); }
+.leave-app .la-sign .sig-line { border-top: 1px solid var(--border); display: inline-block; padding-top: 3px; font-size: 11px; color: var(--muted); min-width: 180px; text-align: center; }
+.leave-app .la-sign .sig-note { font-size: 11px; color: var(--muted); margin-top: 4px; }
+.leave-app .la-sign-print { display: none; }
+
+/* A leave letter staged for printing stays off screen until print time. */
+.print-leave-block { display: none; }
 
 @media print {
   body * { visibility: hidden; }
   .print-area, .print-area * { visibility: visible; }
   .print-area { position: absolute; top: 0; left: 0; }
+  .print-leave-block { display: block; }
   .no-print { display: none !important; }
+  /* On paper the e-signature is replaced by blank lines for a handwritten date + signature. */
+  .leave-app .la-sign { display: none; }
+  .leave-app .la-sign-print { display: flex; justify-content: space-between; margin-top: 36px; font-size: 13px; }
 }

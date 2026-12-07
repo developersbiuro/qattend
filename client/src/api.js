@@ -26,6 +26,20 @@ export const DEPARTMENTS = [
 export const SESSIONS = ['2020-2024', '2021-2025', '2022-2026', '2023-2027', '2024-2028', '2025-2029', '2026-2030', '2027-2031', '2028-2032'];
 export const SHIFTS = ['Morning', 'Evening'];
 
+// Standard leave reasons (dropdown on the leave form) and semesters.
+export const LEAVE_REASONS = [
+  'Fever / Illness',
+  'Medical Appointment',
+  'Family Function',
+  'Family Emergency',
+  'Personal Work',
+  'Other',
+];
+export const SEMESTERS = [
+  '1st Semester', '2nd Semester', '3rd Semester', '4th Semester',
+  '5th Semester', '6th Semester', '7th Semester', '8th Semester',
+];
+
 export function qrTextForStudent(s) {
   return [
     'SMART ATTENDANCE',

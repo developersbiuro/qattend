@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { api } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, LEAVE_REASONS, SEMESTERS } from '../api.js';
 import QrCard from './QrCard.jsx';
+import LeaveLetter from './LeaveLetter.jsx';
 
 function Calendar({ history }) {
   const [cursor, setCursor] = useState(() => {
@@ -59,9 +60,28 @@ function Calendar({ history }) {
 
 export default function StudentPortal({ student }) {
   const [sum, setSum] = useState(null);
-  const [leave, setLeave] = useState({ fromDate: '', toDate: '', reason: '', leaveType: 'Casual Leave', contact: student.phone || '' });
+  const blankLeave = () => ({
+    fromDate: '', toDate: '', leaveType: 'Casual Leave',
+    department: student.department || '', session: student.session || '',
+    semester: '', reason: LEAVE_REASONS[0], reasonDetail: '',
+    contact: student.phone || '',
+  });
+  const [leave, setLeave] = useState(blankLeave);
+  const [printLeaveId, setPrintLeaveId] = useState(null);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
+
+  const deptOptions = [...new Set([student.department, ...DEPARTMENTS].filter(Boolean))];
+  const sessionOptions = [...new Set([student.session, ...SESSIONS].filter(Boolean))];
+
+  function printCard() {
+    setPrintLeaveId(null);
+    setTimeout(() => window.print(), 60);
+  }
+  function printLeave(id) {
+    setPrintLeaveId(id);
+    setTimeout(() => window.print(), 60);
+  }
 
   const load = () => api.get(`/api/student/${student.id}/summary`).then(setSum).catch(() => {});
   useEffect(load, [student.id]);
@@ -80,7 +100,7 @@ export default function StudentPortal({ student }) {
     try {
       await api.post('/api/leaves', { studentId: student.id, ...leave });
       setMsg('Leave application submitted — your teacher will review it.');
-      setLeave({ fromDate: '', toDate: '', reason: '', leaveType: 'Casual Leave', contact: student.phone || '' });
+      setLeave(blankLeave());
       load();
     } catch (ex) { setErr(ex.message); }
   }
@@ -90,10 +110,10 @@ export default function StudentPortal({ student }) {
       <div className="grid two">
         <div>
           <h3>My QR ID Card</h3>
-          <div className="print-area">
+          <div className={printLeaveId ? '' : 'print-area'}>
             <QrCard student={sum.student} />
           </div>
-          <button className="btn amber no-print" style={{ marginTop: 10 }} onClick={() => window.print()}>🖨 Print My ID Card</button>
+          <button className="btn amber no-print" style={{ marginTop: 10 }} onClick={printCard}>🖨 Print My ID Card</button>
           <p className="muted" style={{ marginTop: 8 }}>Show this card to your teacher — scanning it marks your attendance for that lecture. You can also print it and keep the paper copy in your pocket.</p>
         </div>
         <div>
@@ -149,6 +169,24 @@ export default function StudentPortal({ student }) {
             {msg && <div className="success">{msg}</div>}
             {err && <div className="error">{err}</div>}
             <form onSubmit={applyLeave}>
+              <div className="row">
+                <div><label>Department</label>
+                  <select value={leave.department} onChange={(e) => setLeave({ ...leave, department: e.target.value })} required>
+                    {deptOptions.map((d) => <option key={d} value={d}>{d}</option>)}
+                  </select>
+                </div>
+                <div><label>Session</label>
+                  <select value={leave.session} onChange={(e) => setLeave({ ...leave, session: e.target.value })} required>
+                    {sessionOptions.map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                </div>
+                <div><label>Semester</label>
+                  <select value={leave.semester} onChange={(e) => setLeave({ ...leave, semester: e.target.value })} required>
+                    <option value="" disabled>Select Semester</option>
+                    {SEMESTERS.map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                </div>
+              </div>
               <label>Leave Type</label>
               <select value={leave.leaveType} onChange={(e) => setLeave({ ...leave, leaveType: e.target.value })} required>
                 {['Sick Leave', 'Casual Leave', 'Emergency Leave', 'Other'].map((t) => <option key={t} value={t}>{t}</option>)}
@@ -161,10 +199,14 @@ export default function StudentPortal({ student }) {
                 </div>
               </div>
               <label>Reason for Leave</label>
-              <textarea value={leave.reason} onChange={(e) => setLeave({ ...leave, reason: e.target.value })} rows={3} style={{ width: '100%' }} required />
+              <select value={leave.reason} onChange={(e) => setLeave({ ...leave, reason: e.target.value })} required>
+                {LEAVE_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+              </select>
+              <label>Details (optional)</label>
+              <input value={leave.reasonDetail} onChange={(e) => setLeave({ ...leave, reasonDetail: e.target.value })} placeholder="Any extra detail about the reason…" />
               <label>Contact Number (during leave)</label>
               <input value={leave.contact} onChange={(e) => setLeave({ ...leave, contact: e.target.value })} required />
-              <p className="muted" style={{ marginTop: 6 }}>Date of Application: {new Date().toISOString().slice(0, 10)}</p>
+              <p className="muted" style={{ marginTop: 6 }}>Date of Application: {new Date().toISOString().slice(0, 10)} — set automatically when you submit online, and your name ({student.name}) is applied as your electronic signature automatically. On the printed copy, the Date and Signature lines are left blank so you can write and sign by hand.</p>
               <button className="btn amber" style={{ marginTop: 6 }}>Submit Application</button>
             </form>
           </div>
@@ -173,14 +215,22 @@ export default function StudentPortal({ student }) {
             {sum.leaves.map((l) => (
               <div className="roster-item" key={l.id}>
                 <div><b>{l.leaveType || 'Leave'}</b> — {l.fromDate} → {l.toDate} ({l.totalDays || 1} day{(l.totalDays || 1) > 1 ? 's' : ''})<br />
-                  <span className="muted">{l.reason}{l.decidedBy ? ` • Decided by: ${l.decidedBy}` : ''}</span></div>
-                <span className={`chip ${l.status === 'Approved' ? 'present' : l.status === 'Rejected' ? 'absent' : 'leave'}`}>{l.status}</span>
+                  <span className="muted">{l.reason}{l.reasonDetail ? ` — ${l.reasonDetail}` : ''}{l.semester ? ` • ${l.semester}` : ''}{l.decidedBy ? ` • Decided by: ${l.decidedBy}` : ''}</span></div>
+                <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <span className={`chip ${l.status === 'Approved' ? 'present' : l.status === 'Rejected' ? 'absent' : 'leave'}`}>{l.status}</span>
+                  <button type="button" className="btn small no-print" onClick={() => printLeave(l.id)}>🖨 Print</button>
+                </span>
               </div>
             ))}
             {sum.leaves.length === 0 && <p className="muted">No applications yet.</p>}
           </div>
         </div>
       </div>
+      {printLeaveId && sum.leaves.some((x) => x.id === printLeaveId) && (
+        <div className="print-area print-leave-block">
+          <LeaveLetter leave={sum.leaves.find((x) => x.id === printLeaveId)} />
+        </div>
+      )}
     </div>
   );
 }

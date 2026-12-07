@@ -42,16 +42,34 @@ MongoDB Atlas (database, optional in demo mode) • hosted on Vercel (Platform a
 ## Leave applications (international standard format)
 
 Every leave application follows the general standard format of a formal application:
-Applicant Name, Roll/ID (College Roll + GC Roll), Department, Session, Shift,
+Applicant Name, Roll/ID (College Roll + GC Roll), Department, Session, Shift, **Semester**,
 **Leave Type** (Sick Leave / Casual Leave / Emergency Leave / Other), From Date, To Date,
 **Total Days** (auto-calculated), Reason, Contact Number during leave, Date of Application,
 and **Status** (Pending / Approved / Rejected) with the **approver's name**. Teachers and the
 Super Admin see each application in this full letter layout, not a one-line row.
 
+On the student form, **Department**, **Session** and **Reason** are dropdowns (Department and
+Session prefilled from the student's record), **Semester** is a dropdown (1st–8th), and the
+Reason is picked from the standard list (Fever / Illness, Medical Appointment, Family Function,
+Family Emergency, Personal Work, Other) with an optional free-text detail line. **Only students
+submit leave applications**; teachers and the Super Admin can only view, approve or reject
+them. **Printing is also the student's own action**: from the Student Portal he prints his own
+QR ID card and his own submitted leave applications (as the formal letter) — there is no
+teacher-side printing. Because the application is submitted **online**, the **Date of
+Application is set automatically by the server at submission** (there is no date field to
+fill) and the student's full name is applied as his **electronic signature**, stored on the
+record with the signing timestamp and shown on the letter as "Electronically signed by
+&lt;Student Name&gt; on &lt;date &amp; time&gt;". The **printed** copy is different on purpose:
+instead of the electronic signature it carries blank **"Date: ________"** and
+**"Signature: ________"** lines, so the student writes the date and signs by hand after
+printing.
+
 ## Project structure
 
 ```
 qattend-repo/
+├── api/index.js       Vercel serverless entry → hands /api/* to the Express app
+├── vercel.json        one-project deploy config (static client + /api function)
 ├── client/            React + Vite frontend
 │   └── src/
 │       ├── App.jsx            login gate + portal switch
@@ -61,6 +79,7 @@ qattend-repo/
 │           ├── TeacherPortal.jsx  dashboard, register, QR cards, scanner, reports, leaves
 │           ├── AdminPortal.jsx    super admin: everything + teacher management + demo reset
 │           ├── StudentPortal.jsx  card, %, today's lectures, calendar, history, leave form
+│           ├── LeaveLetter.jsx    the formal leave application letter (view + print)
 │           └── QrCard.jsx         college-style ID card with real QR code
 └── server/            Express API
     └── src/
@@ -103,6 +122,36 @@ MONGO_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/qattend?retryWri
 
 With `MONGO_URI` set, the server loads data from Atlas (seeding it on first run) and
 persists every change. If the connection fails, it falls back to demo mode automatically.
+
+## Deploy on Vercel
+
+The repo deploys as **one Vercel project**: the Vite client is built and served
+statically, and `/api/*` requests run the same Express app as a serverless
+function (`api/index.js` → `server/src/index.js`) on the same domain. The
+`vercel.json` at the repo root already carries the build command and output
+directory, so no project settings need changing.
+
+1. Go to **vercel.com/new** and import this GitHub repository
+   (leave the root directory as the repo root).
+2. **No environment variables are needed** — without `MONGO_URI` the API runs
+   in demo mode with the in-memory seed data, exactly like a fresh local run.
+   (You can set `MONGO_URI` later, in Project → Settings → Environment
+   Variables, if you want a permanent MongoDB Atlas database.)
+3. Deploy — the app is live at `https://<project>.vercel.app`.
+
+### Custom domain: qattend.malac.pp.ua
+
+1. In the Vercel project, open **Settings → Domains → Add** and enter
+   `qattend.malac.pp.ua`.
+2. At the DNS host for `malac.pp.ua`, add the record Vercel asks for:
+
+   | Type  | Name      | Value                  |
+   | ----- | --------- | ---------------------- |
+   | CNAME | `qattend` | `cname.vercel-dns.com` |
+
+3. Wait until the domain shows **Valid Configuration** in Vercel (the HTTPS
+   certificate is issued automatically). The app is then live at
+   **https://qattend.malac.pp.ua**.
 
 ## Demo logins
 

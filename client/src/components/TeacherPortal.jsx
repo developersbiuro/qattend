@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, downloadCsv } from '../api.js';
 import QrCard from './QrCard.jsx';
+import LeaveLetter from './LeaveLetter.jsx';
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -215,9 +216,9 @@ export function QrCards({ data }) {
           <select value={f.shift} onChange={(e) => setF({ ...f, shift: e.target.value })}>
             <option value="">All</option>{SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
           </select></div>
-        <div><button className="btn" onClick={() => window.print()}>🖨 Print Cards</button></div>
       </div>
-      <div className="cards-grid print-area" style={{ marginTop: 14 }}>
+      <p className="muted" style={{ marginTop: 8 }}>Printing is the student's own action — each student prints his own card from the Student Portal.</p>
+      <div className="cards-grid" style={{ marginTop: 14 }}>
         {list.map((s) => <QrCard key={s.id} student={s} />)}
         {list.length === 0 && <p className="muted">No students in this filter.</p>}
       </div>
@@ -464,38 +465,16 @@ export function Leaves({ approverName = '' }) {
     <div className="card">
       <h3>Leave Applications</h3>
       {leaves.map((l) => (
-        <div className="leave-app" key={l.id}>
-          <div className="la-head">
-            <div className="t1">GOVT. POSTGRADUATE COLLEGE — SAMANABAD, FAISALABAD</div>
-            <div className="t2">LEAVE APPLICATION</div>
-          </div>
-          <table>
-            <tbody>
-              <tr><td className="k">Applicant Name</td><td><b>{l.studentName}</b></td></tr>
-              <tr><td className="k">Roll / ID</td><td>College Roll No: {l.collegeRoll} • GC Roll No: {l.gcRoll || '—'}</td></tr>
-              <tr><td className="k">Department</td><td>{l.department || '—'}</td></tr>
-              <tr><td className="k">Session / Shift</td><td>{l.session || '—'} • {l.shift || '—'}</td></tr>
-              <tr><td className="k">Leave Type</td><td>{l.leaveType || 'Other'}</td></tr>
-              <tr><td className="k">Leave Period</td><td>{l.fromDate} to {l.toDate} — <b>{l.totalDays || 1} day{(l.totalDays || 1) > 1 ? 's' : ''}</b></td></tr>
-              <tr><td className="k">Contact (during leave)</td><td>{l.contact || '—'}</td></tr>
-              <tr><td className="k">Date of Application</td><td>{l.appliedOn}</td></tr>
-            </tbody>
-          </table>
-          <div className="la-reason"><b>Reason:</b> {l.reason}</div>
-          <div className="la-foot">
-            <span>
-              <b>Status:</b>{' '}
-              <span className={`chip ${l.status === 'Approved' ? 'present' : l.status === 'Rejected' ? 'absent' : 'leave'}`}>{l.status}</span>
-              {l.decidedBy && <span className="muted"> — by {l.decidedBy}</span>}
+        <LeaveLetter
+          key={l.id}
+          leave={l}
+          footerExtra={l.status === 'Pending' ? (
+            <span className="no-print">
+              <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>{' '}
+              <button className="btn small red" onClick={() => decide(l.id, 'Rejected')}>Reject</button>
             </span>
-            {l.status === 'Pending' && (
-              <span>
-                <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>{' '}
-                <button className="btn small red" onClick={() => decide(l.id, 'Rejected')}>Reject</button>
-              </span>
-            )}
-          </div>
-        </div>
+          ) : null}
+        />
       ))}
       {leaves.length === 0 && <p className="muted">No leave applications.</p>}
     </div>
