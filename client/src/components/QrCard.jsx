@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { qrTextForStudent } from '../api.js';
-import { COLLEGE_EMBLEM } from '../assets/collegeEmblem.js';
+import { COLLEGE_EMBLEM_CUTOUT } from '../assets/collegeEmblemCutout.js';
 
 // ID card that mirrors the real college card: royal-navy band with the
 // college emblem, light-blue photo box, left-aligned serif details, QR on the
@@ -26,14 +26,14 @@ export default function QrCard({ student }) {
     <div className="idcard-wrap">
     <div className="idcard">
       <div className="head">
-        <img className="emblem" src={COLLEGE_EMBLEM} alt="College emblem" />
+        <img className="emblem" src={COLLEGE_EMBLEM_CUTOUT} alt="College emblem" />
         <div className="htxt">
           <div className="t1">GOVT. POSTGRADUATE COLLEGE</div>
           <div className="t2">Samanabad Faisalabad</div>
         </div>
       </div>
       <div className="body">
-        <img className="wm" src={COLLEGE_EMBLEM} alt="" aria-hidden="true" />
+        <img className="wm" src={COLLEGE_EMBLEM_CUTOUT} alt="" aria-hidden="true" />
         <div className="phcol">
           <div className="photo">{initials}</div>
         </div>
