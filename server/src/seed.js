@@ -182,7 +182,8 @@ function buildSeed() {
     attendance,
     leaves,
     audit: [],
-    sessions: [], // login tokens (see index.js auth) — persisted with the data
+    // NOTE: no `sessions` here — login tokens live in their own store
+    // (see sessions.js), never inside this document.
     exports: [], // export history
     settings: { defaulterThreshold: 75 },
     counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0 },

@@ -11,16 +11,21 @@
 
 const { buildSeed } = require('./seed');
 const { isHashed, hashPassword } = require('./passwords');
+const sessions = require('./sessions');
 
 /* Bring older stored data up to the current shape. Returns true when
    anything changed (so the caller can persist the migrated data).
-   - sessions / exports / settings collections added
+   - exports / settings collections added
+   - a legacy `sessions` array is REMOVED: sessions no longer live in
+     this document at all (they have their own Mongo collection — see
+     sessions.js). Dropping the array invalidates those old tokens;
+     their owners simply log in once more.
    - student `program` (older data) and `semester` defaulted
    - any PLAINTEXT admin/teacher password is replaced by its scrypt
      hash — plaintext never survives a load. */
 function migrate(data) {
   let changed = false;
-  if (!Array.isArray(data.sessions)) { data.sessions = []; changed = true; }
+  if ('sessions' in data) { delete data.sessions; changed = true; }
   if (!Array.isArray(data.exports)) { data.exports = []; changed = true; }
   if (!data.settings || typeof data.settings !== 'object') { data.settings = { defaulterThreshold: 75 }; changed = true; }
   if (!Number.isFinite(Number(data.settings.defaulterThreshold))) { data.settings.defaulterThreshold = 75; changed = true; }
@@ -62,6 +67,7 @@ async function init() {
       const migrated = migrate(db);
       console.log('[RollSync] MongoDB Atlas connected — data loaded from database.');
       useMongo = true;
+      sessions.bindMongo(mongoose); // sessions live in their own collection on this connection
       if (migrated) { persist(); console.log('[RollSync] Stored data migrated to the current shape (passwords hashed, defaults added).'); }
       return;
     } else {
@@ -69,6 +75,7 @@ async function init() {
       console.log('[RollSync] MongoDB Atlas connected — database seeded.');
     }
     useMongo = true;
+    sessions.bindMongo(mongoose);
   } catch (err) {
     console.warn('[RollSync] MongoDB unavailable (' + err.message + ') — DEMO mode (in-memory).');
   }
@@ -94,11 +101,12 @@ function persist() {
 }
 
 /* Flush to Mongo IMMEDIATELY and resolve only once the write has landed.
-   Session creation/invalidation awaits this before responding: on
-   serverless (Vercel) the invocation may freeze the moment the response
-   is sent, so a merely-scheduled debounced write can be lost — and even
-   when it is not lost, the client's next request may land on another
-   instance that has not seen the session yet and would 401. */
+   Handlers that mutate the main document in ways the response vouches
+   for (a password change, a record deletion, the demo reset) await
+   this before responding: on serverless (Vercel) the invocation may
+   freeze the moment the response is sent, so a merely-scheduled
+   debounced write can be lost. Session writes do NOT go through here
+   any more — they live in their own collection (see sessions.js). */
 async function saveNow() {
   if (!useMongo || !DocModel) return;
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
@@ -111,13 +119,14 @@ async function saveNow() {
 }
 
 /* Re-read the stored document from Mongo and swap it in as this
-   instance's state — used when a session token is not found in memory:
-   another serverless instance may have created it after this instance
-   loaded its copy. A pending local save is flushed first so the swap
-   cannot discard changes this instance has not persisted yet; when
-   nothing is pending the reload is a pure read and cannot clobber a
-   newer document written by another instance. Returns true when a
-   document was loaded. */
+   instance's state. NOTE: auth no longer uses this — session tokens
+   are validated against the sessions collection (sessions.js), never
+   against this document. It remains available for callers/tests that
+   want a fresh copy of the main data. A pending local save is flushed
+   first so the swap cannot discard changes this instance has not
+   persisted yet; when nothing is pending the reload is a pure read
+   and cannot clobber a newer document written by another instance.
+   Returns true when a document was loaded. */
 async function reload() {
   if (!useMongo || !DocModel) return false;
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; saveInFlight = writeNow(); }

@@ -506,7 +506,12 @@ test('migration: legacy plaintext document logs in after load-time migration', a
   assert.equal(changed, true, 'migration must report changes for a legacy document');
   assert.ok(legacy.admins.every((a) => String(a.password).startsWith('scrypt$')), 'admin passwords hashed by migration');
   assert.ok(legacy.teachers.every((t) => String(t.password).startsWith('scrypt$')), 'teacher passwords hashed by migration');
-  assert.ok(Array.isArray(legacy.sessions) && Array.isArray(legacy.exports), 'migration adds sessions/exports');
+  assert.ok(Array.isArray(legacy.exports), 'migration adds exports');
+  // Sessions no longer live in the main document: a legacy `sessions`
+  // array is stripped by migration (those tokens are invalidated).
+  legacy.sessions = [{ token: 'legacy-token', role: 'admin', id: 'admin', name: 'Super Admin', expiresAt: new Date(Date.now() + 60000).toISOString() }];
+  store.migrate(legacy);
+  assert.equal(legacy.sessions, undefined, 'migration must strip the legacy in-document sessions array');
   assert.equal(legacy.settings.defaulterThreshold, 75, 'migration adds default settings');
   assert.ok(legacy.students.every((s) => s.semester && s.program), 'migration defaults student semester/program');
 
@@ -590,23 +595,34 @@ test('change password: teacher self-service, validation, other sessions invalida
 });
 
 /* --------------- session durability / serverless race ---------------- */
-/* Regression test for the intermittent "login nhi ho raha" bounce (and
-   its mid-session variant, where /api/audit and /api/settings 401'd for
-   a signed-in Super Admin): session tokens live in the main store
-   document, which used to be persisted by a 250 ms DEBOUNCED save. On
-   serverless the login response could be sent before the write landed
-   (or the invocation froze first), and the next request could land on
-   an instance whose in-memory document predates the session — a stale
-   copy that keeps rejecting the valid token on every route.
-   This test stands in a fake persistence layer with real snapshot
-   semantics (writes and reads deep-clone, like Mongo) and proves:
-   1. a login response implies the session is ALREADY persisted;
-   2. a fresh load of the persisted document (a "second instance")
-      validates the token;
-   3. an instance holding a STALE in-memory document validates the
-      token anyway, because requireAuth re-reads the document once on
-      a miss (the middleware path — the same one /api/audit uses);
-   4. an invalid token still 401s after that reload attempt. */
+/* Regression test for the intermittent session bounce ("login nhi ho
+   raha", and its mid-session variant where /api/audit, /api/settings,
+   /api/leaves and /api/reports/* flip-flopped between 200 and 401
+   "Not signed in" for a signed-in user until the client gave up and
+   expired the session).
+   ROOT CAUSE: sessions used to live inside the single whole store
+   document. Every serverless instance keeps its own in-memory copy of
+   that document and saves the WHOLE document back, so an instance
+   that loaded its copy before a login held a document WITHOUT the
+   session — and any later whole-document save from such an instance
+   (a debounced persist, a saveNow flush, the old middleware's
+   flush-before-reload) overwrote Mongo with the stale copy and
+   DESTROYED the session in storage. Sequential calls passed; the
+   failure needed parallel multi-instance traffic.
+   THE FIX: sessions live in their own collection (sessions.js),
+   validated by direct read, never via the main document.
+   This test stands in fake persistence with real snapshot semantics
+   (writes and reads deep-clone, like Mongo) for BOTH the main
+   document and the sessions backend, and proves:
+   1. a login response implies the session is ALREADY in the sessions
+      store — and NOT anywhere in the main document;
+   2. a stale instance overwriting the main document with its
+      pre-login snapshot (the exact write that used to kill sessions)
+      cannot invalidate the token;
+   3. the token survives a fresh load of the main document, and a
+      parallel burst of protected calls all succeed with it;
+   4. logout and change-password invalidation still work against the
+      sessions store, and an unknown token still 401s. */
 function makeFakeDocModel(initialData) {
   const cell = { doc: structuredClone(initialData) };
   return {
@@ -616,48 +632,105 @@ function makeFakeDocModel(initialData) {
   };
 }
 
-test('session durability: login flushes before responding; stale instances validate via middleware reload', async () => {
+/* Fake sessions backend with the same interface as sessions.js's real
+   backends; stored sessions are deep-cloned in and out, like a real
+   database round-trip. */
+function makeFakeSessionBackend() {
+  const cell = { docs: new Map() }; // token -> canonical session
+  return {
+    cell,
+    create: async (sess) => { cell.docs.set(sess.token, structuredClone(sess)); },
+    get: async (token) => {
+      const s = cell.docs.get(token);
+      return s ? structuredClone(s) : null;
+    },
+    remove: async (token) => { cell.docs.delete(token); },
+    removeForUser: async (role, actorId, exceptToken) => {
+      for (const [token, s] of cell.docs) {
+        if (s.role === role && s.id === actorId && token !== exceptToken) cell.docs.delete(token);
+      }
+    },
+    clear: async () => { cell.docs.clear(); },
+    prune: async () => {},
+  };
+}
+
+test('sessions live outside the main document: stale whole-document overwrite cannot kill a token', async () => {
   const store = require('../src/store');
+  const sessions = require('../src/sessions');
   await resetAll();
-  // The document as persistence would hold it BEFORE the test login —
-  // this becomes the stale in-memory copy of the "second instance".
+  // The main document as persistence held it BEFORE the test login —
+  // this becomes the stale in-memory copy a "second instance" holds.
   const preLoginDoc = structuredClone(store.getDB());
-  const fake = makeFakeDocModel(preLoginDoc);
-  store._setPersistenceForTest(fake);
+  const fakeMain = makeFakeDocModel(preLoginDoc);
+  const fakeSessions = makeFakeSessionBackend();
+  store._setPersistenceForTest(fakeMain);
+  sessions._setBackendForTest(fakeSessions);
   try {
     // (1) Login — by the time the response arrives, the session must
-    // already be in the persisted document (no debounce window).
-    const login = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-103', password: 'Fatima#103' } });
-    assert.equal(login.status, 200, 'T-103 login');
+    // already be durable in the SESSIONS store, and the token must
+    // not exist anywhere in the main document.
+    const login = await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } });
+    assert.equal(login.status, 200, 'admin login');
     const token = login.json.token;
     assert.ok(token);
-    assert.ok(
-      fake.cell.doc.sessions.some((s) => s.token === token),
-      'session must be persisted before the login response is sent'
-    );
+    assert.ok(fakeSessions.cell.docs.has(token), 'session must be in the sessions store before the login response is sent');
+    assert.ok(!JSON.stringify(fakeMain.cell.doc).includes(token), 'token must NOT be stored in the main document');
+    assert.equal((await req('GET', '/api/bootstrap', { token })).status, 200);
 
-    // (2) A fresh load from persistence (a cold second instance that
-    // never saw the login) validates the token.
-    await store.reload();
-    assert.equal((await req('GET', '/api/bootstrap', { token })).status, 200, 'fresh instance load must validate the token');
-
-    // (3) The stale-instance case: swap this instance's in-memory
-    // document back to the pre-login snapshot — the token is NOT in
-    // memory — and call a protected route. requireAuth must re-read
-    // the document once and find the session instead of 401ing.
+    // (2) THE killer write: a stale instance whose in-memory document
+    // predates the login saves the WHOLE document back over storage.
+    // Under the old design this erased the session from the database;
+    // now the token must still validate, because sessions live
+    // elsewhere.
     store._replaceDB(structuredClone(preLoginDoc));
-    assert.ok(!(store.getDB().sessions || []).some((s) => s.token === token), 'precondition: token absent from stale memory');
-    const viaMiddleware = await req('GET', '/api/bootstrap', { token });
-    assert.equal(viaMiddleware.status, 200, 'middleware reload-on-miss must validate the token on a stale instance');
-    // …and the reload must not have been a one-off for bootstrap only:
-    // the session is now in memory, so other protected routes work too.
+    await store.saveNow(); // the stale whole-document overwrite lands
+    assert.ok(!JSON.stringify(fakeMain.cell.doc).includes(token), 'precondition: persisted main document has no trace of the token');
+    assert.equal((await req('GET', '/api/bootstrap', { token })).status, 200, 'stale whole-document overwrite must not invalidate the token');
     assert.equal((await req('GET', '/api/settings', { token })).status, 200);
+    assert.equal((await req('GET', '/api/audit', { token })).status, 200);
 
-    // (4) An invalid token still 401s — after a genuine reload attempt
-    // (wait out the middleware's 500 ms reload spacing first).
-    await new Promise((r) => setTimeout(r, 600));
+    // (3a) A fresh load of the main document (a cold instance starting
+    // from storage) still validates the token.
+    await store.reload();
+    assert.equal((await req('GET', '/api/bootstrap', { token })).status, 200, 'token must survive a fresh store load');
+
+    // (3b) The live failure shape: a parallel burst of protected
+    // calls (the dashboard fires these together) — all must succeed.
+    const burst = await Promise.all([
+      req('GET', '/api/bootstrap', { token }),
+      req('GET', '/api/overview', { token }),
+      req('GET', '/api/leaves', { token }),
+      req('GET', '/api/reports/query', { token }),
+      req('GET', '/api/audit', { token }),
+      req('GET', '/api/settings', { token }),
+      req('GET', '/api/bootstrap', { token }),
+      req('GET', '/api/audit', { token }),
+    ]);
+    assert.ok(burst.every((r) => r.status === 200), `parallel burst must be all-200, got: ${burst.map((r) => r.status).join(',')}`);
+
+    // (4a) Change-password invalidation against the sessions store:
+    // two teacher sessions; changing the password via one kills the
+    // other and keeps the caller's.
+    const t1 = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-103', password: 'Fatima#103' } });
+    const t2 = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-103', password: 'Fatima#103' } });
+    assert.equal(t1.status, 200); assert.equal(t2.status, 200);
+    const changed = await req('POST', '/api/auth/change-password', { token: t1.json.token, body: { currentPassword: 'Fatima#103', newPassword: 'Fatima#999' } });
+    assert.equal(changed.status, 200, JSON.stringify(changed.json));
+    assert.equal((await req('GET', '/api/bootstrap', { token: t1.json.token })).status, 200, 'the session that changed the password stays valid');
+    assert.equal((await req('GET', '/api/bootstrap', { token: t2.json.token })).status, 401, 'the other session must be invalidated');
+    assert.ok(!fakeSessions.cell.docs.has(t2.json.token), 'invalidated session must be gone from the sessions store');
+
+    // (4b) Logout removes exactly its own token from the sessions store.
+    await req('POST', '/api/auth/logout', { token: t1.json.token });
+    assert.ok(!fakeSessions.cell.docs.has(t1.json.token), 'logged-out session must be gone from the sessions store');
+    assert.equal((await req('GET', '/api/bootstrap', { token: t1.json.token })).status, 401);
+    assert.equal((await req('GET', '/api/bootstrap', { token })).status, 200, 'other users\' sessions are untouched by the logout');
+
+    // (4c) An unknown token still 401s (no reload dance, no spacing).
     assert.equal((await req('GET', '/api/bootstrap', { token: 'token-that-exists-nowhere' })).status, 401);
   } finally {
+    sessions._setBackendForTest(null);
     store._setPersistenceForTest(null);
     store.reset();
     await resetAll();

@@ -1,0 +1,193 @@
+'use strict';
+
+/**
+ * Session store for RollSync — deliberately OUTSIDE the main store
+ * document.
+ *
+ * Why: sessions used to live in a `sessions[]` array inside the single
+ * whole store document that store.js persists. Every serverless
+ * instance keeps its OWN in-memory copy of that document and saves the
+ * WHOLE document back, so the document is last-writer-wins: an
+ * instance that loaded its copy before a login holds a document
+ * WITHOUT the new session, and any later whole-document save from that
+ * instance (an ordinary debounced persist, a saveNow flush, even the
+ * flush-before-reload inside the old auth middleware) overwrote Mongo
+ * with the stale copy and DESTROYED the session in storage. The
+ * client-visible symptom was the intermittent session bounce: parallel
+ * dashboard calls flip-flopping between 200 and 401 "Not signed in"
+ * until a 401 survived the client's retry and the session was dropped.
+ *
+ * Sessions therefore live in their OWN MongoDB collection (`sessions`,
+ * one document per token: { _id: <token>, actorId, role, name,
+ * createdAt, expiresAt }), where each create/delete is a small,
+ * independent, atomic write that no whole-document save can clobber.
+ * Every session operation is awaited, so it is durable BEFORE the
+ * response that depends on it is sent.
+ *
+ * In demo mode (no MONGO_URI) — and as a fallback if Mongo is
+ * unreachable — an in-memory Map provides identical semantics for the
+ * single in-process instance.
+ *
+ * Legacy note: older main documents may still carry a `sessions[]`
+ * array. It is ignored (store.migrate strips it); those tokens are
+ * simply invalidated and their owners log in once more.
+ */
+
+const crypto = require('crypto');
+
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+/* ------------------------- memory backend -------------------------- */
+/* token -> canonical session { token, role, id, name, createdAt, expiresAt }
+   (createdAt / expiresAt are ISO strings in the canonical shape). */
+const memory = new Map();
+
+const memoryBackend = {
+  async create(sess) { memory.set(sess.token, { ...sess }); },
+  async get(token) {
+    const s = memory.get(token);
+    return s ? { ...s } : null;
+  },
+  async remove(token) { memory.delete(token); },
+  async removeForUser(role, actorId, exceptToken) {
+    for (const [token, s] of memory) {
+      if (s.role === role && s.id === actorId && token !== exceptToken) memory.delete(token);
+    }
+  },
+  async clear() { memory.clear(); },
+  async prune(nowMs) {
+    for (const [token, s] of memory) {
+      if (new Date(s.expiresAt).getTime() <= nowMs) memory.delete(token);
+    }
+  },
+};
+
+/* -------------------------- mongo backend -------------------------- */
+/* Bound by store.init() once mongoose is connected. Documents:
+   { _id: <token>, actorId, role, name, createdAt: Date, expiresAt: Date }
+   in the `sessions` collection. */
+let SessionModel = null;
+
+function bindMongo(mongoose) {
+  if (SessionModel) return;
+  const schema = new mongoose.Schema({
+    _id: { type: String }, // the token itself
+    actorId: { type: String, index: true },
+    role: String,
+    name: String,
+    createdAt: Date,
+    expiresAt: Date,
+  }, { collection: 'sessions' });
+  // Backstop cleanup: Mongo itself deletes expired session documents.
+  schema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  SessionModel = mongoose.models.RollSyncSession || mongoose.model('RollSyncSession', schema);
+}
+
+const mongoBackend = {
+  async create(sess) {
+    await SessionModel.create({
+      _id: sess.token,
+      actorId: sess.id,
+      role: sess.role,
+      name: sess.name,
+      createdAt: new Date(sess.createdAt),
+      expiresAt: new Date(sess.expiresAt),
+    });
+  },
+  async get(token) {
+    const d = await SessionModel.findById(token).lean();
+    if (!d) return null;
+    return {
+      token: d._id,
+      role: d.role,
+      id: d.actorId,
+      name: d.name,
+      createdAt: new Date(d.createdAt).toISOString(),
+      expiresAt: new Date(d.expiresAt).toISOString(),
+    };
+  },
+  async remove(token) { await SessionModel.deleteOne({ _id: token }); },
+  async removeForUser(role, actorId, exceptToken) {
+    const filter = { role, actorId };
+    if (exceptToken) filter._id = { $ne: exceptToken };
+    await SessionModel.deleteMany(filter);
+  },
+  async clear() { await SessionModel.deleteMany({}); },
+  async prune(nowMs) { await SessionModel.deleteMany({ expiresAt: { $lte: new Date(nowMs) } }); },
+};
+
+/* ------------------------- backend plumbing ------------------------ */
+/* Default: Mongo once bound, memory otherwise. Tests may inject a fake
+   backend with snapshot semantics via _setBackendForTest. */
+let testBackend = null;
+const backend = () => testBackend || (SessionModel ? mongoBackend : memoryBackend);
+
+/* Every operation is non-rejecting, matching the store layer's style:
+   a Mongo failure is logged and the operation falls back to the
+   in-memory backend so a transient database hiccup never locks a user
+   out mid-request (the session then lives on this instance, exactly
+   like demo mode). */
+async function run(op, ...args) {
+  const b = backend();
+  try {
+    return await b[op](...args);
+  } catch (err) {
+    console.warn(`[RollSync] session ${op} failed (${err.message}) — falling back to in-memory sessions.`);
+    if (b !== memoryBackend) return memoryBackend[op](...args);
+    return null;
+  }
+}
+
+/* ------------------------------ API -------------------------------- */
+
+/* Issue a new session for an actor and persist it BEFORE returning —
+   callers await this, so by the time a login response is sent the
+   token is durable in the sessions collection and any instance can
+   validate it. Returns the canonical session object. */
+async function create({ role, id, name }) {
+  const now = Date.now();
+  const sess = {
+    token: crypto.randomBytes(32).toString('hex'),
+    role, id, name,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
+  };
+  await run('create', sess);
+  run('prune', now); // opportunistic cleanup of expired sessions (not awaited)
+  return sess;
+}
+
+/* Validate a token with a direct read of the sessions store (in
+   production: a direct read of the sessions collection — deliberately
+   NOT the in-memory main document, whose copy may be arbitrarily
+   stale). Returns the canonical session, or null when the token is
+   unknown or expired (expired sessions are removed lazily). */
+async function get(token) {
+  if (!token) return null;
+  const sess = await run('get', token);
+  if (!sess) return null;
+  if (new Date(sess.expiresAt).getTime() <= Date.now()) {
+    await run('remove', token);
+    return null;
+  }
+  return sess;
+}
+
+const remove = (token) => run('remove', token);
+const removeForUser = (role, actorId, exceptToken) => run('removeForUser', role, actorId, exceptToken || null);
+const clear = () => run('clear');
+
+module.exports = {
+  SESSION_TTL_MS,
+  bindMongo,
+  create,
+  get,
+  remove,
+  removeForUser,
+  clear,
+  /* Test seam: inject a fake sessions backend (deep-clone snapshot
+     semantics) or restore the default with null. Production code never
+     calls this. */
+  _setBackendForTest: (b) => { testBackend = b || null; },
+  _memorySizeForTest: () => memory.size,
+};
