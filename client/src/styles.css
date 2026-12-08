@@ -143,12 +143,13 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
   font-family: Georgia, 'Times New Roman', serif; font-size: 8cqw; font-weight: 700; color: #182a7d;
 }
 .idcard .info {
-  flex: 1 1 auto; min-width: 0; position: relative; text-align: center; color: #111;
+  flex: 1 1 auto; min-width: 0; position: relative; text-align: left; color: #111;
   font-family: 'Times New Roman', Times, Georgia, serif;
-  /* Every line is centre-aligned on one axis (align-items + text-align),
-     the block is vertically centred, and the generous flex gap lets the
+  /* Every line starts at the same left edge of the middle column
+     (align-items: flex-start + text-align: left) like a neat list, the
+     block stays vertically centred, and the generous flex gap lets the
      lines breathe like the real card's classic Times stack. */
-  display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 1.2cqw;
+  display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 1.2cqw;
 }
 .idcard .info .nm { font-size: 4.4cqw; font-weight: 600; line-height: 1.15; white-space: nowrap; }
 .idcard .info .nm-long { font-size: 3.9cqw; }
