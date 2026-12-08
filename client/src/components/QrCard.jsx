@@ -1,52 +1,73 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { qrTextForStudent } from '../api.js';
+import { COLLEGE_EMBLEM } from '../assets/collegeEmblem.js';
 
-// ID card that mirrors the real college card: navy header, red border,
-// photo-initials box, student details and a real QR with the full data inside.
+// ID card that mirrors the real college card: royal-navy band with the
+// college emblem, light-blue photo box, centred serif details, QR on the
+// right and a faint emblem watermark behind the details.
 export default function QrCard({ student }) {
+  const p = student;
+  const isTeacher = !p.collegeRoll && !!p.teacherId;
   const [qr, setQr] = useState('');
   useEffect(() => {
-    QRCode.toDataURL(qrTextForStudent(student), { width: 220, margin: 1 })
+    const text = isTeacher
+      ? [
+          'SMART ATTENDANCE',
+          'TEACHER',
+          `Name: ${p.name}`,
+          `Teacher ID: ${p.teacherId}`,
+          `Department: ${p.department}`,
+          `Shift: ${p.shift}`,
+          `Code: QR-${p.teacherId}`,
+        ].join(' | ')
+      : qrTextForStudent(p);
+    QRCode.toDataURL(text, { width: 220, margin: 1 })
       .then(setQr)
       .catch(() => setQr(''));
-  }, [student]);
+  }, [p, isTeacher]);
 
-  const initials = student.name.split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();
+  const initials = p.name.split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();
   return (
     <div className="idcard">
       <div className="head">
-        <div className="t1">GOVT. POSTGRADUATE COLLEGE</div>
-        <div className="t2">Samanabad Faisalabad</div>
-        <div className="brand">QAttend — Smart Attendance System</div>
+        <img className="emblem" src={COLLEGE_EMBLEM} alt="College emblem" />
+        <div className="htxt">
+          <div className="t1">GOVT. POSTGRADUATE COLLEGE</div>
+          <div className="t2">Samanabad Faisalabad</div>
+        </div>
       </div>
       <div className="body">
-        <div>
+        <img className="wm" src={COLLEGE_EMBLEM} alt="" aria-hidden="true" />
+        <div className="phcol">
           <div className="photo">{initials}</div>
-          <div style={{ textAlign: 'center', marginTop: 4 }}>
-            <span className="badge-shift">{student.shift}</span>
-          </div>
         </div>
         <div className="info">
-          <div className="nm">{student.name}</div>
-          <table>
-            <tbody>
-              <tr><td><b>College Roll</b></td><td>{student.collegeRoll}</td></tr>
-              <tr><td><b>GC Roll</b></td><td>{student.gcRoll}</td></tr>
-              <tr><td><b>Department</b></td><td>{student.department}</td></tr>
-              <tr><td><b>Session</b></td><td>{student.session}</td></tr>
-              <tr><td><b>Phone</b></td><td>{student.phone}</td></tr>
-            </tbody>
-          </table>
+          <div className="nm">{p.name}</div>
+          {isTeacher ? (
+            <>
+              <div className="v"><span className="lab">Teacher ID</span>{p.teacherId}</div>
+              <div className="v">{p.department}</div>
+              <div className="v">{p.shift}</div>
+            </>
+          ) : (
+            <>
+              <div className="v">{p.collegeRoll}</div>
+              <div className="v"><span className="lab">GC Roll</span>{p.gcRoll}</div>
+              <div className="v">{p.department}</div>
+              <div className="v">{p.session}</div>
+              <div className="v">{p.shift}</div>
+            </>
+          )}
         </div>
         <div className="qr">
           {qr ? <img src={qr} alt="QR code" /> : <div className="muted">QR…</div>}
-          <div style={{ fontSize: 10, fontWeight: 700 }}>SCAN FOR ATTENDANCE</div>
+          <div className="cap">SCAN FOR ATTENDANCE</div>
         </div>
       </div>
       <div className="foot">
-        <span>Student ID Card</span>
-        <span>Issuing Authority</span>
+        <span className="auth">Issuing Authority</span>
+        <span className="brand">QAttend • Smart Attendance</span>
       </div>
     </div>
   );

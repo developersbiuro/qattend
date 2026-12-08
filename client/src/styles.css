@@ -1,13 +1,17 @@
 :root {
-  --navy: #0f172a;
-  --navy2: #1e293b;
+  /* College identity palette (from the college emblem):
+     royal navy primary, maroon secondary accent, gold highlights. */
+  --navy: #182a7d;
+  --navy2: #22379b;
+  --maroon: #7a1f1f;
   --amber: #d97706;
+  --gold: #c9a227;
   --cream: #fdf6ec;
-  --light: #eef2f7;
+  --light: #edf0f8;
   --red: #b91c1c;
   --green: #15803d;
-  --border: #cbd5e1;
-  --muted: #64748b;
+  --border: #c3cbe0;
+  --muted: #5f6880;
 }
 * { box-sizing: border-box; }
 body {
@@ -22,9 +26,16 @@ input, select, textarea {
   border: 1px solid var(--border); border-radius: 8px; background: #fff; width: 100%;
 }
 label { display: block; font-size: 12px; font-weight: 600; color: var(--navy2); margin: 10px 0 4px; }
+input:focus, select:focus, textarea:focus {
+  outline: none; border-color: var(--navy);
+  box-shadow: 0 0 0 3px rgba(201, 162, 39, .28);
+}
+button:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+a { color: var(--navy); }
+a:hover { color: var(--maroon); }
 .pw-wrap { position: relative; }
 .pw-wrap input { padding-right: 42px; }
-.pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: none; padding: 5px; color: #64748b; display: flex; align-items: center; }
+.pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: none; padding: 5px; color: var(--muted); display: flex; align-items: center; }
 .pw-toggle:hover { color: var(--navy2); }
 h1, h2, h3 { margin: 0 0 8px; }
 
@@ -56,8 +67,8 @@ h1, h2, h3 { margin: 0 0 8px; }
 .grid { display: grid; gap: 14px; }
 .grid.stats { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
 .grid.two { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
-.stat { background: var(--cream); border: 1px solid #f0dfbe; border-radius: 12px; padding: 14px; text-align: center; }
-.stat .num { font-size: 26px; font-weight: 800; }
+.stat { background: var(--cream); border: 1px solid #e3cd97; border-radius: 12px; padding: 14px; text-align: center; }
+.stat .num { font-size: 26px; font-weight: 800; color: var(--navy); }
 .stat .lbl { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; }
 
 .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0; }
@@ -84,35 +95,71 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 
 /* Login */
 .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px;
-  background: linear-gradient(160deg, var(--navy) 0%, var(--navy2) 60%, #334155 100%); }
+  background: linear-gradient(160deg, var(--navy) 0%, var(--navy2) 52%, var(--maroon) 125%); }
 .login-card { background: #fff; border-radius: 16px; padding: 26px; width: 100%; max-width: 420px; box-shadow: 0 18px 40px rgba(0,0,0,.35); }
 .login-card .logo { text-align: center; margin-bottom: 6px; }
 .login-card .logo .q { font-size: 34px; font-weight: 900; color: var(--navy); }
 .login-card .logo .q span { color: var(--amber); }
 .demo-box { background: var(--cream); border: 1px dashed var(--amber); border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-top: 14px; }
 
-/* College ID card (mirrors the real college card) */
+/* College ID card — matches the real college card: royal-navy band with
+   the college emblem, red border, light-blue photo box, centred serif
+   details, QR on the right, faint emblem watermark behind the details. */
 .idcard {
-  width: 340px; max-width: 100%; background: #fff; border: 3px solid var(--red);
-  border-radius: 10px; overflow: hidden; font-size: 13px; page-break-inside: avoid;
+  width: 340px; max-width: 100%; background: #fff; border: 3px solid #cf2e2e;
+  border-radius: 8px; overflow: hidden; font-size: 13px; page-break-inside: avoid;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact;
 }
-.idcard .head { background: var(--navy); color: #fff; text-align: center; padding: 8px 6px; }
-.idcard .head .t1 { font-weight: 800; font-size: 14px; letter-spacing: .4px; }
-.idcard .head .t2 { font-size: 11px; color: #e2e8f0; }
-.idcard .head .brand { font-size: 10px; color: var(--amber); font-weight: 700; margin-top: 2px; }
-.idcard .body { display: flex; gap: 10px; padding: 10px; }
+.idcard * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.idcard .head { background: #182a7d; color: #fff; display: flex; align-items: center; gap: 10px; padding: 8px 12px; }
+.idcard .head .emblem { width: 46px; height: 46px; object-fit: contain; flex: 0 0 auto; }
+.idcard .head .htxt { min-width: 0; }
+.idcard .head .t1 { font-weight: 800; font-size: 15.5px; letter-spacing: .3px; line-height: 1.15; overflow-wrap: break-word; }
+.idcard .head .t2 { font-size: 11.5px; color: #dbe2ff; margin-top: 1px; }
+.idcard .body { position: relative; display: flex; gap: 10px; padding: 12px 12px 10px; }
+.idcard .wm {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: 150px; height: 150px; object-fit: contain; opacity: .07; pointer-events: none;
+}
+.idcard .phcol { flex: 0 0 auto; position: relative; }
 .idcard .photo {
-  width: 74px; height: 92px; background: var(--light); border: 1px solid var(--border);
-  display: flex; align-items: center; justify-content: center; font-size: 26px; font-weight: 800; color: var(--navy);
+  width: 76px; height: 96px; background: #8ecdf5; border: 1px solid #b6c2cc; border-radius: 6px;
+  display: flex; align-items: center; justify-content: center;
+  font-family: Georgia, 'Times New Roman', serif; font-size: 27px; font-weight: 700; color: #182a7d;
 }
-.idcard .info { flex: 1; }
-.idcard .info .nm { font-size: 16px; font-weight: 800; }
-.idcard .info table { font-size: 12px; }
-.idcard .info td { padding: 2px 4px; border: none; }
-.idcard .qr { text-align: center; padding: 0 6px; }
-.idcard .qr img { width: 92px; height: 92px; }
-.idcard .foot { display: flex; justify-content: space-between; padding: 6px 10px; border-top: 1px solid var(--light); font-size: 10px; color: var(--muted); }
-.badge-shift { background: var(--navy); color: #fff; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+.idcard .info {
+  flex: 1 1 auto; min-width: 0; position: relative; text-align: center; color: #111;
+  font-family: Georgia, 'Times New Roman', serif;
+  display: flex; flex-direction: column; justify-content: center; gap: 1px;
+}
+.idcard .info .nm { font-size: 20px; font-weight: 700; line-height: 1.15; overflow-wrap: break-word; }
+.idcard .info .v { font-size: 14.5px; font-weight: 700; overflow-wrap: anywhere; }
+.idcard .info .lab {
+  font-size: 8.5px; font-weight: 700; letter-spacing: .6px; text-transform: uppercase;
+  color: #555; margin-right: 4px; vertical-align: 2px;
+}
+.idcard .qr { flex: 0 1 auto; min-width: 0; position: relative; text-align: center; padding: 0 2px; }
+.idcard .qr img { width: 92px; height: auto; max-width: 100%; }
+.idcard .qr .cap { margin-top: 2px; font-size: 10px; font-weight: 700; line-height: 1.3; overflow-wrap: break-word; }
+.idcard .foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 12px 8px; }
+.idcard .foot .auth { color: #1e7d32; font-weight: 700; font-size: 12px; }
+.idcard .foot .brand { color: #8a8a8a; font-size: 9.5px; font-weight: 600; }
+
+/* Narrow phones: shrink the band emblem, photo and QR so the whole card
+   stays inside its border (the info column flexes and wraps). */
+@media (max-width: 420px) {
+  .idcard .head { padding: 7px 9px; gap: 8px; }
+  .idcard .head .emblem { width: 38px; height: 38px; }
+  .idcard .head .t1 { font-size: 13px; }
+  .idcard .head .t2 { font-size: 10.5px; }
+  .idcard .body { gap: 8px; padding: 10px 9px 8px; }
+  .idcard .photo { width: 60px; height: 78px; font-size: 21px; }
+  .idcard .info .nm { font-size: 17px; }
+  .idcard .info .v { font-size: 13px; }
+  .idcard .qr img { width: 25vw; max-width: 84px; }
+  .idcard .wm { width: 120px; height: 120px; }
+}
+.badge-shift { background: var(--maroon); color: #fff; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
 .cards-grid { display: flex; flex-wrap: wrap; gap: 16px; }
 
 /* Scanner */
