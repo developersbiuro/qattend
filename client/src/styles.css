@@ -224,7 +224,7 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
 .side-head { text-align: center; padding: 22px 16px 14px; }
 .side-crest {
   width: 74px; height: 74px; margin: 0 auto 10px; border-radius: 50%;
-  border: 2px solid var(--gold); background: rgba(255, 255, 255, .07);
+  border: 2px solid var(--gold); background: #F4F8FC;
   display: flex; align-items: center; justify-content: center; padding: 6px;
   box-shadow: 0 0 0 4px rgba(240, 178, 62, .15);
 }

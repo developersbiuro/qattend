@@ -5,7 +5,7 @@ import TeacherPortal from './components/TeacherPortal.jsx';
 import AdminPortal from './components/AdminPortal.jsx';
 import StudentPortal from './components/StudentPortal.jsx';
 import { I } from './components/Dashboard.jsx';
-import { COLLEGE_EMBLEM } from './assets/collegeEmblem.js';
+import { ROLLSYNC_MARK } from './assets/rollsyncMark.js';
 import { COLLEGE_BUILDING } from './assets/collegeBuilding.js';
 
 const KEY = 'qattend_session';
@@ -145,7 +145,7 @@ export default function App() {
       {drawer && <div className="drawer-overlay no-print" onClick={() => setDrawer(false)} />}
       <aside className={`sidebar no-print ${drawer ? 'open' : ''}`}>
         <div className="side-head">
-          <div className="side-crest"><img src={COLLEGE_EMBLEM} alt="College emblem" /></div>
+          <div className="side-crest"><img src={ROLLSYNC_MARK} alt="RollSync logo" /></div>
           <div className="side-brand">Roll<span>Sync</span></div>
           <div className="side-tag">College Smart<br />Attendance System</div>
         </div>
