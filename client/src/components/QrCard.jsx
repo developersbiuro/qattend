@@ -39,7 +39,7 @@ export default function QrCard({ student }) {
         </div>
         <div className="info">
           <div className={nmCls}>{p.name}</div>
-          <div className="v">{p.collegeRoll}</div>
+          <div className="v">College {p.collegeRoll}</div>
           <div className="v">GC Roll {p.gcRoll}</div>
           <div className="v">{p.department}</div>
           <div className="v">{p.session}</div>
