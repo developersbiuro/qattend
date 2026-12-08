@@ -76,7 +76,27 @@ function issueSession(role, id, name) {
    covers a legitimate miss that lands inside that window. */
 let lastAuthReloadAt = 0;
 
+/* Public endpoints (health + the three logins) must NEVER be gated by
+   this middleware. The public routes are registered before the global
+   `app.use(requireAuth)` below, so in the plain local routing they are
+   matched first and never reach this code at all. This suffix check is
+   the second, independent layer: it matches on the END of the request
+   path, so it stays correct whatever prefix the hosting layer puts in
+   front of the app (Vercel rewrites /api/(.*) to api/index.js; a future
+   mount point would shift the prefix again). Matching the end of
+   req.originalUrl — not an exact full-path equality — is what makes
+   the gate prefix-proof. Both login spellings are public: the
+   canonical hyphen form (/api/auth/admin-login) and the slash form
+   (/api/auth/admin/login), which are registered as aliases below. */
+const PUBLIC_PATH_RE = /\/(?:health|auth\/(?:admin|teacher|student)(?:-login|\/login))\/?$/;
+
+function isPublicPath(url) {
+  const p = String(url || '').split('?')[0];
+  return PUBLIC_PATH_RE.test(p);
+}
+
 async function requireAuth(req, res, next) {
+  if (isPublicPath(req.originalUrl || req.url)) return next();
   const m = /^Bearer\s+(.+)$/.exec(String(req.headers.authorization || ''));
   const token = m ? m[1] : null;
   let sess = token ? (db().sessions || []).find((s) => s.token === token) : null;
@@ -154,7 +174,7 @@ app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date:
    straight back to the login screen (the intermittent "login nhi ho
    raha" bug — a debounced save is not enough on serverless). */
 
-app.post('/api/auth/teacher-login', async (req, res) => {
+app.post(['/api/auth/teacher-login', '/api/auth/teacher/login'], async (req, res) => {
   const { teacherId, password } = req.body || {};
   const t = db().teachers.find((x) => x.teacherId === String(teacherId || '').trim());
   if (!t || !verifyPassword(password, t.password)) {
@@ -166,7 +186,7 @@ app.post('/api/auth/teacher-login', async (req, res) => {
   res.json({ ok: true, teacher: safe, token });
 });
 
-app.post('/api/auth/admin-login', async (req, res) => {
+app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) => {
   const { adminId, password } = req.body || {};
   const a = (db().admins || []).find((x) => x.id === String(adminId || '').trim());
   if (!a || !verifyPassword(password, a.password)) {
@@ -178,7 +198,7 @@ app.post('/api/auth/admin-login', async (req, res) => {
   res.json({ ok: true, admin: { ...safe, role: 'superadmin' }, token });
 });
 
-app.post('/api/auth/student-login', async (req, res) => {
+app.post(['/api/auth/student-login', '/api/auth/student/login'], async (req, res) => {
   const { collegeRoll, gcRoll } = req.body || {};
   const s = db().students.find(
     (x) => x.collegeRoll === String(collegeRoll || '').trim() && x.gcRoll === String(gcRoll || '').trim()
@@ -1053,3 +1073,5 @@ if (require.main === module) {
 // Exported for Vercel: api/index.js hands every /api/* request to this app
 // as a serverless function (an Express app is a valid (req, res) handler).
 module.exports = app;
+// Exposed for the regression tests: the auth gate's public-path matcher.
+app.isPublicPath = isPublicPath;

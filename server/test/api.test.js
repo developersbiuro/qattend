@@ -110,6 +110,112 @@ test('permissions: tokens required, headers not trusted, roles enforced', async 
   assert.ok(!JSON.stringify(tBoot.json).includes('scrypt$'), 'bootstrap leaks a password hash');
 });
 
+/* ----------------- public routes: the auth gate must not eat logins */
+/* Regression for the production breakage after the session-durability
+   deploy: requests to login URLs that the global requireAuth middleware
+   reached BEFORE a route matched (e.g. the slash spelling
+   /api/auth/admin/login) came back 401 "Not signed in — please log in
+   again." even with correct credentials and no token attached. The
+   public routes must be reachable with NO token in every routing
+   shape: the app served directly (npm start / this harness), through
+   the Vercel entry (api/index.js), with either login spelling, and
+   under an arbitrary hosting prefix (the middleware's public-path
+   check is suffix-based for exactly that reason). */
+test('public routes: health + all logins reachable with NO token; gate intact elsewhere', async () => {
+  // Health, no token.
+  assert.equal((await req('GET', '/api/health')).status, 200);
+
+  // All three logins, NO token, canonical hyphen spelling → 200 + token.
+  const a = await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } });
+  assert.equal(a.status, 200, 'admin login (hyphen) without token');
+  assert.ok(a.json.token, 'admin login returns a token');
+  const t = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'Ayesha#101' } });
+  assert.equal(t.status, 200, 'teacher login (hyphen) without token');
+  assert.ok(t.json.token, 'teacher login returns a token');
+  const s = await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', gcRoll: '113536' } });
+  assert.equal(s.status, 200, 'student login (hyphen) without token');
+  assert.ok(s.json.token, 'student login returns a token');
+
+  // All three logins, NO token, slash spelling (registered aliases).
+  for (const [path, body] of [
+    ['/api/auth/admin/login', { adminId: 'admin', password: 'Admin#123' }],
+    ['/api/auth/teacher/login', { teacherId: 'T-101', password: 'Ayesha#101' }],
+    ['/api/auth/student/login', { collegeRoll: '232838', gcRoll: '113536' }],
+  ]) {
+    const r = await req('POST', path, { body });
+    assert.equal(r.status, 200, `${path} without token`);
+    assert.ok(r.json.token, `${path} returns a token`);
+  }
+  // Wrong credentials on a public route → the route's OWN 401 (invalid
+  // credentials), never the middleware's "Not signed in" message.
+  const bad = await req('POST', '/api/auth/admin/login', { body: { adminId: 'admin', password: 'wrong' } });
+  assert.equal(bad.status, 401);
+  assert.match(bad.json.error, /Invalid Super Admin ID or password/);
+
+  // Protected routes still 401 with no token — the gate is intact.
+  assert.equal((await req('GET', '/api/bootstrap')).status, 401);
+  assert.equal((await req('POST', '/api/auth/logout', { body: {} })).status, 401);
+  assert.equal((await req('POST', '/api/auth/change-password', { body: {} })).status, 401);
+
+  // The same checks through the Vercel entry point (api/index.js),
+  // invoked the way production invokes it — as a bare (req, res)
+  // handler for the full /api/* path.
+  const vercelHandler = require('../../api/index');
+  const vServer = await new Promise((resolve) => {
+    const srv = vercelHandler.listen(0, () => resolve(srv));
+  });
+  try {
+    const vBase = `http://127.0.0.1:${vServer.address().port}`;
+    const vReq = async (method, path, body) => {
+      const res = await fetch(`${vBase}${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: res.status, json: await res.json().catch(() => null) };
+    };
+    assert.equal((await vReq('GET', '/api/health')).status, 200, 'health via Vercel entry');
+    const va = await vReq('POST', '/api/auth/admin/login', { adminId: 'admin', password: 'Admin#123' });
+    assert.equal(va.status, 200, 'admin login (slash) via Vercel entry');
+    assert.ok(va.json.token);
+    const vt = await vReq('POST', '/api/auth/teacher-login', { teacherId: 'T-101', password: 'Ayesha#101' });
+    assert.equal(vt.status, 200, 'teacher login (hyphen) via Vercel entry');
+    assert.ok(vt.json.token);
+    const vs = await vReq('POST', '/api/auth/student-login', { collegeRoll: '232838', gcRoll: '113536' });
+    assert.equal(vs.status, 200, 'student login (hyphen) via Vercel entry');
+    assert.ok(vs.json.token);
+    assert.equal((await vReq('GET', '/api/bootstrap')).status, 401, 'bootstrap still gated via Vercel entry');
+  } finally {
+    await new Promise((resolve) => vServer.close(resolve));
+  }
+
+  // Unit: the middleware's public-path matcher tolerates prefixes
+  // (mount points, rewrite destinations) and query strings, and does
+  // NOT open protected routes.
+  const isPublic = app.isPublicPath;
+  assert.equal(typeof isPublic, 'function', 'app exposes isPublicPath for this test');
+  for (const p of [
+    '/api/health',
+    '/api/auth/admin-login', '/api/auth/teacher-login', '/api/auth/student-login',
+    '/api/auth/admin/login', '/api/auth/teacher/login', '/api/auth/student/login',
+    '/api/index.js/api/auth/admin-login', // rewrite-destination prefix
+    '/some-mount/api/auth/teacher/login', // arbitrary mount prefix
+    '/api/auth/student-login?next=%2F', // query string
+  ]) assert.equal(isPublic(p), true, `public: ${p}`);
+  for (const p of [
+    '/api/bootstrap', '/api/auth/logout', '/api/auth/change-password',
+    '/api/settings', '/api/audit', '/api/auth/admin-login/extra',
+  ]) assert.equal(isPublic(p), false, `protected: ${p}`);
+
+  // Behavioural, through the real middleware: a login-shaped path under
+  // an unknown prefix passes the gate (404 = no route there, but NOT
+  // the middleware's 401), while a protected route under the same
+  // prefix still 401s without a token.
+  const prefixed = await req('POST', '/vercel-ish/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } });
+  assert.equal(prefixed.status, 404, 'prefixed login path must pass the auth gate (404, not 401)');
+  assert.equal((await req('GET', '/vercel-ish/api/bootstrap')).status, 401, 'prefixed protected route still gated');
+});
+
 /* ------------------------------------------- (a)+(f) calc & leave flow */
 test('calculation: Late counts, approved leave excluded + converted, unmarked counts in denominator', async () => {
   await resetAll();
