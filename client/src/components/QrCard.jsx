@@ -41,9 +41,8 @@ export default function QrCard({ student }) {
           <div className={nmCls}>{p.name}</div>
           <div className="v">College {p.collegeRoll}</div>
           <div className="v">GC Roll {p.gcRoll}</div>
-          <div className="v">{p.program || 'BS-IT'}</div>
+          <div className="v">{p.program || 'BS-IT'} {p.shift}</div>
           <div className="v">{p.session}</div>
-          <div className="v">{p.shift}</div>
           {p.active === false && <div className="v" style={{ color: '#b91c1c' }}>INACTIVE</div>}
         </div>
         <div className="qr">
