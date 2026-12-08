@@ -1,8 +1,23 @@
 // Small fetch wrapper for the QAttend API.
+const SESSION_KEY = 'qattend_session';
+
+/* The signed-in actor (from the login session) is sent on every request so
+   the server can enforce role permissions and write the audit log. */
+function actorHeaders() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+    if (!s) return {};
+    if (s.type === 'teacher') return { 'X-Actor-Role': 'teacher', 'X-Actor-Id': s.teacher.teacherId || '', 'X-Actor-Name': s.teacher.name || '' };
+    if (s.type === 'admin') return { 'X-Actor-Role': 'admin', 'X-Actor-Id': s.admin.id || '', 'X-Actor-Name': s.admin.name || '' };
+    if (s.type === 'student') return { 'X-Actor-Role': 'student', 'X-Actor-Id': s.student.collegeRoll || '', 'X-Actor-Name': s.student.name || '' };
+  } catch { /* no session yet (login screen) */ }
+  return {};
+}
+
 async function call(path, options = {}) {
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    headers: { 'Content-Type': 'application/json', ...actorHeaders(), ...(options.headers || {}) },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
@@ -40,19 +55,11 @@ export const SEMESTERS = [
   '5th Semester', '6th Semester', '7th Semester', '8th Semester',
 ];
 
+/* QR RULE: the QR code contains the student's College Roll No. ONLY —
+   a plain string like "232838". No name, no GC roll, no phone, no other
+   personal data. The server resolves the roll number when it is scanned. */
 export function qrTextForStudent(s) {
-  return [
-    'SMART ATTENDANCE',
-    'STUDENT',
-    `Name: ${s.name}`,
-    `College Roll No: ${s.collegeRoll}`,
-    `GC Roll No: ${s.gcRoll}`,
-    `Phone: ${s.phone}`,
-    `Department: ${s.department}`,
-    `Session: ${s.session}`,
-    `Shift: ${s.shift}`,
-    `Code: QR-${s.collegeRoll}`,
-  ].join(' | ');
+  return String(s.collegeRoll || '');
 }
 
 export function downloadCsv(filename, rows) {

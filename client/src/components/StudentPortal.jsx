@@ -107,6 +107,9 @@ export default function StudentPortal({ student }) {
 
   return (
     <div>
+      {sum.student.active === false && (
+        <div className="error">Your student account is currently <b>deactivated</b>. You can still view your record and history, but your QR card will not mark attendance. Please contact the college office or the Super Admin.</div>
+      )}
       <div className="grid two">
         <div>
           <h3>My QR ID Card</h3>

@@ -1,51 +1,58 @@
 :root {
-  /* College identity palette (from the college emblem):
-     royal navy primary, maroon secondary accent, gold highlights. */
-  --navy: #182a7d;
-  --navy2: #22379b;
-  --maroon: #7a1f1f;
-  --amber: #d97706;
-  --gold: #c9a227;
-  --cream: #fdf6ec;
-  --light: #edf0f8;
-  --red: #b91c1c;
-  --green: #15803d;
-  --border: #c3cbe0;
-  --muted: #5f6880;
+  /* QAttend app theme: Deep Navy structure, Fresh Teal actions,
+     Soft Gold highlights, on a soft grey page.
+     (The ID card keeps its own literal colours — see .idcard below.) */
+  --navy: #172B4D;
+  --navy2: #22385E;
+  --teal: #20A6A1;
+  --teal-dark: #17807C;
+  --amber: #20A6A1; /* legacy class name (.btn.amber) — now the teal primary-action colour */
+  --gold: #E6B85C;
+  --maroon: #9A7B1E; /* legacy name — now a dark gold, used for the shift badge */
+  --cream: #FBF3DF;
+  --light: #F3F6FA;
+  --red: #C0392B;
+  --green: #1E8449;
+  --border: #E6EBF2;
+  --muted: #66758A;
+  --text: #263449;
+  --shadow: 0 1px 2px rgba(23, 43, 77, .05), 0 6px 18px rgba(23, 43, 77, .05);
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  font-family: 'Segoe UI', system-ui, -apple-system, Arial, sans-serif;
+  font-family: 'Inter', 'Manrope', 'Segoe UI', system-ui, -apple-system, Arial, sans-serif;
   background: var(--light);
-  color: var(--navy);
+  color: var(--text);
 }
 button { cursor: pointer; font-family: inherit; }
 input, select, textarea {
   font-family: inherit; font-size: 14px; padding: 9px 10px;
   border: 1px solid var(--border); border-radius: 8px; background: #fff; width: 100%;
 }
-label { display: block; font-size: 12px; font-weight: 600; color: var(--navy2); margin: 10px 0 4px; }
+label { display: block; font-size: 12px; font-weight: 600; color: var(--navy); margin: 10px 0 4px; }
 input:focus, select:focus, textarea:focus {
-  outline: none; border-color: var(--navy);
-  box-shadow: 0 0 0 3px rgba(201, 162, 39, .28);
+  outline: none; border-color: var(--teal);
+  box-shadow: 0 0 0 3px rgba(32, 166, 161, .22);
 }
-button:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+button:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 a { color: var(--navy); }
-a:hover { color: var(--maroon); }
+a:hover { color: var(--teal-dark); }
 .pw-wrap { position: relative; }
 .pw-wrap input { padding-right: 42px; }
 .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: none; padding: 5px; color: var(--muted); display: flex; align-items: center; }
 .pw-toggle:hover { color: var(--navy2); }
-h1, h2, h3 { margin: 0 0 8px; }
+h1, h2, h3 { margin: 0 0 8px; color: var(--navy); }
 
 .btn {
-  background: var(--navy); color: #fff; border: none; border-radius: 8px;
+  background: var(--navy); color: #fff; border: none; border-radius: 10px;
   padding: 10px 16px; font-size: 14px; font-weight: 600;
 }
 .btn:hover { background: var(--navy2); }
-.btn.amber { background: var(--amber); }
+.btn.amber { background: var(--teal); }
+.btn.amber:hover { background: var(--teal-dark); }
 .btn.ghost { background: #fff; color: var(--navy); border: 1px solid var(--border); }
+.btn.ghost:hover { border-color: var(--teal); color: var(--teal-dark); background: #fff; }
 .btn.small { padding: 6px 10px; font-size: 13px; }
 .btn.green { background: var(--green); }
 .btn.red { background: var(--red); }
@@ -56,27 +63,27 @@ h1, h2, h3 { margin: 0 0 8px; }
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
 }
 .topbar .brand { font-size: 20px; font-weight: 800; letter-spacing: .3px; }
-.topbar .brand span { color: var(--amber); }
+.topbar .brand span { color: var(--gold); }
 .topbar .sub { font-size: 12px; color: #cbd5e1; }
 .container { max-width: 1180px; margin: 0 auto; padding: 18px 16px 48px; }
 
 .card {
-  background: #fff; border: 1px solid var(--border); border-radius: 12px;
-  padding: 16px; margin-bottom: 16px;
+  background: #fff; border: 1px solid var(--border); border-radius: 16px;
+  padding: 16px; margin-bottom: 16px; box-shadow: var(--shadow);
 }
 .grid { display: grid; gap: 14px; }
 .grid.stats { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
 .grid.two { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
-.stat { background: var(--cream); border: 1px solid #e3cd97; border-radius: 12px; padding: 14px; text-align: center; }
+.stat { background: #fff; border: 1px solid var(--border); border-top: 3px solid var(--gold); border-radius: 16px; padding: 14px; text-align: center; box-shadow: var(--shadow); }
 .stat .num { font-size: 26px; font-weight: 800; color: var(--navy); }
 .stat .lbl { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; }
 
 .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0; }
 .tabs button {
   border: 1px solid var(--border); background: #fff; border-radius: 999px;
-  padding: 8px 16px; font-weight: 600; font-size: 14px;
+  padding: 8px 16px; font-weight: 600; font-size: 14px; color: var(--navy);
 }
-.tabs button.active { background: var(--navy); color: #fff; border-color: var(--navy); }
+.tabs button.active { background: var(--teal); color: #fff; border-color: var(--teal); }
 
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--light); }
@@ -95,12 +102,12 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 
 /* Login */
 .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px;
-  background: linear-gradient(160deg, var(--navy) 0%, var(--navy2) 52%, var(--maroon) 125%); }
-.login-card { background: #fff; border-radius: 16px; padding: 26px; width: 100%; max-width: 420px; box-shadow: 0 18px 40px rgba(0,0,0,.35); }
+  background: linear-gradient(160deg, var(--navy) 0%, var(--navy2) 52%, var(--teal) 135%); }
+.login-card { background: #fff; border-radius: 18px; padding: 26px; width: 100%; max-width: 420px; box-shadow: 0 18px 40px rgba(0,0,0,.35); }
 .login-card .logo { text-align: center; margin-bottom: 6px; }
 .login-card .logo .q { font-size: 34px; font-weight: 900; color: var(--navy); }
-.login-card .logo .q span { color: var(--amber); }
-.demo-box { background: var(--cream); border: 1px dashed var(--amber); border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-top: 14px; }
+.login-card .logo .q span { color: var(--gold); }
+.demo-box { background: var(--cream); border: 1px dashed var(--gold); border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-top: 14px; }
 
 /* College ID card — a fixed-proportion replica of the real college card
    (landscape ~85×54mm): royal-navy band with the college emblem, red

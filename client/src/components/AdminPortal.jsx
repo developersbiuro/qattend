@@ -1,6 +1,43 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { Dashboard, Register, QrCards, Reports, Leaves } from './TeacherPortal.jsx';
+
+/* Super Admin: the audit trail — attendance corrections (with old/new
+   status and the required reason), card reissues and student
+   deactivations/reactivations, each with who did it and when. */
+function AuditLog() {
+  const [rows, setRows] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    api.get('/api/audit').then((r) => setRows(r.audit)).catch((ex) => setErr(ex.message));
+  }, []);
+  const label = {
+    'attendance-correction': 'Attendance corrected',
+    'card-reissue': 'Card reissued',
+    'student-deactivate': 'Student deactivated',
+    'student-reactivate': 'Student reactivated',
+  };
+  if (err) return <div className="card"><h3>Audit Log</h3><div className="error">{err}</div></div>;
+  if (!rows) return <div className="card">Loading…</div>;
+  return (
+    <div className="card">
+      <h3>Audit Log — {rows.length}</h3>
+      <p className="muted">Every attendance change made after marking is recorded here with the old status, new status, the reason given, who made it and when. Card reissues and student deactivations are recorded too.</p>
+      <table><thead><tr><th>When</th><th>Action</th><th>Student</th><th>Change</th><th>Reason</th><th>By</th></tr></thead>
+        <tbody>{rows.map((a) => (
+          <tr key={a.id}>
+            <td style={{ whiteSpace: 'nowrap' }}>{new Date(a.at).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</td>
+            <td>{label[a.type] || a.type}</td>
+            <td>{a.studentName ? <>{a.studentName}<br /><span className="muted">{a.collegeRoll}</span></> : '—'}</td>
+            <td>{a.oldStatus ? `${a.oldStatus} → ${a.newStatus}` : '—'}</td>
+            <td>{a.reason || '—'}</td>
+            <td>{a.actorName || a.actorId || a.actorRole || '—'}</td>
+          </tr>))}
+        </tbody></table>
+      {rows.length === 0 && <p className="muted">No audit entries yet — corrections, reissues and deactivations will appear here.</p>}
+    </div>
+  );
+}
 
 /* Super Admin — teacher management: list, reset password, remove.
    (Adding a teacher is done from the Register tab, same as for teachers.) */
@@ -64,7 +101,7 @@ export default function AdminPortal({ data, refresh }) {
   const [msg, setMsg] = useState('');
   const tabs = [
     ['dashboard', 'Dashboard'], ['teachers', 'Teachers'], ['register', 'Register'],
-    ['cards', 'QR Cards'], ['reports', 'Reports'], ['leaves', 'Leaves'],
+    ['cards', 'QR Cards'], ['reports', 'Reports'], ['leaves', 'Leaves'], ['audit', 'Audit Log'],
   ];
 
   async function resetDemo() {
@@ -91,10 +128,11 @@ export default function AdminPortal({ data, refresh }) {
       <div key={epoch}>
         {tab === 'dashboard' && <Dashboard data={data} />}
         {tab === 'teachers' && <TeacherManagement data={data} refresh={refresh} />}
-        {tab === 'register' && <Register data={data} refresh={refresh} />}
-        {tab === 'cards' && <QrCards data={data} />}
+        {tab === 'register' && <Register data={data} refresh={refresh} role="admin" />}
+        {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
         {tab === 'reports' && <Reports data={data} />}
         {tab === 'leaves' && <Leaves approverName="Super Admin" />}
+        {tab === 'audit' && <AuditLog />}
       </div>
     </div>
   );

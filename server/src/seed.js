@@ -87,6 +87,8 @@ function buildSeed() {
     ],
   };
 
+  students.forEach((s) => { s.active = true; s.cardVersion = 1; });
+
   const scopeOf = (s) => `${s.department}|${s.session}|${s.shift}`;
   const scopes = [...new Set(students.map(scopeOf))];
 
@@ -176,7 +178,8 @@ function buildSeed() {
     lectures,
     attendance,
     leaves,
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length },
+    audit: [],
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0 },
   };
 }
 

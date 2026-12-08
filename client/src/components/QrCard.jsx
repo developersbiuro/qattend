@@ -11,24 +11,13 @@ import { COLLEGE_EMBLEM } from '../assets/collegeEmblem.js';
 // text inside it ever wraps.
 export default function QrCard({ student }) {
   const p = student;
-  const isTeacher = !p.collegeRoll && !!p.teacherId;
   const [qr, setQr] = useState('');
   useEffect(() => {
-    const text = isTeacher
-      ? [
-          'SMART ATTENDANCE',
-          'TEACHER',
-          `Name: ${p.name}`,
-          `Teacher ID: ${p.teacherId}`,
-          `Department: ${p.department}`,
-          `Shift: ${p.shift}`,
-          `Code: QR-${p.teacherId}`,
-        ].join(' | ')
-      : qrTextForStudent(p);
-    QRCode.toDataURL(text, { width: 220, margin: 1 })
+    // QR payload = the College Roll No. ONLY (see qrTextForStudent).
+    QRCode.toDataURL(qrTextForStudent(p), { width: 220, margin: 1 })
       .then(setQr)
       .catch(() => setQr(''));
-  }, [p, isTeacher]);
+  }, [p]);
 
   const initials = p.name.split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();
   // Long names step down one size instead of ever wrapping (see .nm-* rules).
@@ -50,21 +39,12 @@ export default function QrCard({ student }) {
         </div>
         <div className="info">
           <div className={nmCls}>{p.name}</div>
-          {isTeacher ? (
-            <>
-              <div className="v"><span className="lab">Teacher ID</span>{p.teacherId}</div>
-              <div className="v">{p.department}</div>
-              <div className="v">{p.shift}</div>
-            </>
-          ) : (
-            <>
-              <div className="v">{p.collegeRoll}</div>
-              <div className="v"><span className="lab">GC Roll</span>{p.gcRoll}</div>
-              <div className="v">{p.department}</div>
-              <div className="v">{p.session}</div>
-              <div className="v">{p.shift}</div>
-            </>
-          )}
+          <div className="v">{p.collegeRoll}</div>
+          <div className="v"><span className="lab">GC Roll</span>{p.gcRoll}</div>
+          <div className="v">{p.department}</div>
+          <div className="v">{p.session}</div>
+          <div className="v">{p.shift}</div>
+          {p.active === false && <div className="v" style={{ color: '#b91c1c' }}>INACTIVE</div>}
         </div>
         <div className="qr">
           {qr ? <img src={qr} alt="QR code" /> : <div className="muted">QR…</div>}

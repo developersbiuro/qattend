@@ -32,6 +32,7 @@ async function init() {
     if (existing && existing.data && Array.isArray(existing.data.students)) {
       db = existing.data;
       if (!Array.isArray(db.admins)) db.admins = buildSeed().admins; // older data has no Super Admin yet
+      if (!Array.isArray(db.audit)) db.audit = []; // older data has no audit log yet
       console.log('[QAttend] MongoDB Atlas connected — data loaded from database.');
     } else {
       await DocModel.create({ key: 'main', data: db });

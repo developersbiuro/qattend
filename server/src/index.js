@@ -17,6 +17,36 @@ const inScope = (x, f) =>
   (!f.shift || x.shift === f.shift);
 const studentById = (id) => db().students.find((s) => s.id === id);
 const lectureById = (id) => db().lectures.find((l) => l.id === id);
+const studentByRoll = (roll) => db().students.find((s) => s.collegeRoll === roll);
+const isActive = (s) => s && s.active !== false;
+
+/* The client sends the signed-in actor's role/id/name on every request
+   (from its login session). Permissions are enforced here on the server —
+   e.g. only the Super Admin may deactivate or delete a student. */
+function actor(req) {
+  const role = String(req.headers['x-actor-role'] || '').toLowerCase();
+  return {
+    role: ['admin', 'teacher', 'student'].includes(role) ? role : '',
+    id: String(req.headers['x-actor-id'] || ''),
+    name: String(req.headers['x-actor-name'] || ''),
+  };
+}
+function requireAdmin(req, res) {
+  if (actor(req).role === 'admin') return true;
+  res.status(403).json({ ok: false, error: 'Forbidden — only the Super Admin can do this.' });
+  return false;
+}
+
+/* Attendance / card audit trail: who did what, when, and (for attendance
+   corrections) the old status, new status and the required reason. */
+function addAudit(entry) {
+  if (!Array.isArray(db().audit)) db().audit = [];
+  if (!db().counters) db().counters = {};
+  db().counters.audit = (db().counters.audit || 0) + 1;
+  const e = { id: `AUD-${db().counters.audit}`, at: new Date().toISOString(), ...entry };
+  db().audit.push(e);
+  return e;
+}
 
 function pct(present, total) {
   return total ? Math.round((present / total) * 1000) / 10 : 0;
@@ -81,16 +111,64 @@ app.post('/api/students', (req, res) => {
     department: String(b.department).trim(),
     session: String(b.session).trim(),
     shift: String(b.shift).trim(),
+    active: true,
+    cardVersion: 1,
   };
   db().students.push(st);
   store.persist();
   res.json({ ok: true, student: st });
 });
 
-// Teacher / Super Admin: remove a student (left the college, or registered by
-// mistake). His QR card disappears with his record, and his attendance records
-// and leave applications are deleted with him.
+/* Bulk CSV import. The client previews and flags rows first; this endpoint
+   re-validates every row on the server, imports the valid ones and reports
+   each skipped row — duplicates (existing or repeated inside the file) and
+   incomplete rows never corrupt the student list. */
+app.post('/api/students/bulk', (req, res) => {
+  const rows = Array.isArray(req.body && req.body.students) ? req.body.students : [];
+  const required = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
+  const seen = new Set(db().students.map((s) => s.collegeRoll));
+  const results = [];
+  let imported = 0;
+  rows.forEach((b, i) => {
+    const row = i + 1;
+    const missing = required.filter((f) => !b || !String(b[f] ?? '').trim());
+    if (missing.length) {
+      results.push({ row, ok: false, error: `Missing field(s): ${missing.join(', ')}` });
+      return;
+    }
+    const roll = String(b.collegeRoll).trim();
+    if (seen.has(roll)) {
+      results.push({ row, collegeRoll: roll, ok: false, error: `Duplicate College Roll No. ${roll} — already registered or repeated in this file` });
+      return;
+    }
+    seen.add(roll);
+    const st = {
+      id: `ST-${++db().counters.student}`,
+      name: String(b.name).trim(),
+      collegeRoll: roll,
+      gcRoll: String(b.gcRoll).trim(),
+      phone: String(b.phone).trim(),
+      department: String(b.department).trim(),
+      session: String(b.session).trim(),
+      shift: String(b.shift).trim(),
+      active: true,
+      cardVersion: 1,
+    };
+    db().students.push(st);
+    imported++;
+    results.push({ row, collegeRoll: roll, ok: true, student: st });
+  });
+  if (imported) store.persist();
+  res.json({ ok: true, imported, skipped: results.length - imported, results });
+});
+
+/* Super Admin only: permanently remove a student (left the college, or
+   registered by mistake). His QR card disappears with his record, and his
+   attendance records and leave applications are deleted with him.
+   Teachers cannot do this — they ask the Super Admin. Prefer deactivation
+   (below), which keeps the student's history intact. */
 app.delete('/api/students/:id', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
   db().students = db().students.filter((s) => s.id !== st.id);
@@ -98,6 +176,60 @@ app.delete('/api/students/:id', (req, res) => {
   db().leaves = db().leaves.filter((l) => l.studentId !== st.id);
   store.persist();
   res.json({ ok: true, removed: { id: st.id, name: st.name, collegeRoll: st.collegeRoll } });
+});
+
+/* Super Admin only: deactivate a student. The record and all history stay;
+   a deactivated student is clearly labelled and cannot be marked present
+   or absent, and his QR card no longer marks attendance. */
+app.post('/api/students/:id/deactivate', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  st.active = false;
+  const a = actor(req);
+  addAudit({
+    type: 'student-deactivate', actorRole: a.role, actorId: a.id, actorName: a.name,
+    studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+    reason: (req.body && req.body.reason) || '',
+  });
+  store.persist();
+  res.json({ ok: true, student: st });
+});
+
+/* Super Admin only: reactivate a previously deactivated student. */
+app.post('/api/students/:id/reactivate', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  st.active = true;
+  const a = actor(req);
+  addAudit({
+    type: 'student-reactivate', actorRole: a.role, actorId: a.id, actorName: a.name,
+    studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+  });
+  store.persist();
+  res.json({ ok: true, student: st });
+});
+
+/* Super Admin / authorized Teacher: reissue a student's QR ID card (lost or
+   damaged card). The QR payload never changes — it is still only the
+   student's College Roll No. — the reissue is recorded in the audit log. */
+app.post('/api/students/:id/reissue-card', (req, res) => {
+  const a = actor(req);
+  if (!['admin', 'teacher'].includes(a.role)) {
+    return res.status(403).json({ ok: false, error: 'Forbidden — only the Super Admin or a Teacher can reissue a card.' });
+  }
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  st.cardVersion = (st.cardVersion || 1) + 1;
+  st.cardReissuedAt = new Date().toISOString();
+  addAudit({
+    type: 'card-reissue', actorRole: a.role, actorId: a.id, actorName: a.name,
+    studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+    reason: `Card reissued (version ${st.cardVersion})`,
+  });
+  store.persist();
+  res.json({ ok: true, student: st, cardVersion: st.cardVersion });
 });
 
 app.post('/api/teachers', (req, res) => {
@@ -205,18 +337,84 @@ app.post('/api/attendance/mark', (req, res) => {
   const b = req.body || {};
   const student = studentById(b.studentId);
   if (!student) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (!isActive(student))
+    return res.status(400).json({ ok: false, error: `${student.name} is deactivated and cannot be marked. Ask the Super Admin to reactivate the student first.` });
   if (student.department !== b.department || student.session !== b.session || student.shift !== b.shift)
     return res.status(400).json({ ok: false, error: 'This student is not in the selected class (Department + Session + Shift)' });
+  const newStatus = b.status || 'Present';
   const lecture = findOrCreateLecture({
     date: b.date || todayStr(), department: b.department, session: b.session,
     shift: b.shift, subject: b.subject, teacherId: b.teacherId,
   });
   let rec = db().attendance.find((a) => a.lectureId === lecture.id && a.studentId === student.id);
-  if (rec) rec.status = b.status || 'Present';
-  else {
-    rec = { id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: b.status || 'Present' };
-    db().attendance.push(rec);
+  if (rec) {
+    if (rec.status === newStatus) {
+      // Same status again — no second record, no change.
+      return res.json({ ok: true, lecture, record: rec, studentName: student.name, alreadyMarked: true });
+    }
+    // Changing attendance that is already marked is a CORRECTION: a reason
+    // is required and the change is written to the audit log.
+    const reason = String(b.reason || '').trim();
+    if (!reason)
+      return res.status(400).json({ ok: false, error: 'A reason is required to change attendance that is already marked.' });
+    const oldStatus = rec.status;
+    rec.status = newStatus;
+    const a = actor(req);
+    addAudit({
+      type: 'attendance-correction', actorRole: a.role || 'teacher', actorId: b.teacherId || a.id, actorName: a.name,
+      studentId: student.id, studentName: student.name, collegeRoll: student.collegeRoll,
+      lectureId: lecture.id, oldStatus, newStatus, reason,
+    });
+    store.persist();
+    return res.json({ ok: true, lecture, record: rec, studentName: student.name, corrected: true });
   }
+  rec = { id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: newStatus, markedBy: b.teacherId || actor(req).id };
+  db().attendance.push(rec);
+  store.persist();
+  res.json({ ok: true, lecture, record: rec, studentName: student.name });
+});
+
+/* QR scan marking. The QR code contains ONLY the student's College Roll
+   No. — the server resolves it against the student records. Unknown or
+   deactivated rolls are rejected; a second scan in the same lecture
+   reports "already marked" and never creates a duplicate record. */
+app.post('/api/attendance/scan', (req, res) => {
+  const b = req.body || {};
+  let roll = String(b.roll ?? b.text ?? '').trim();
+  // Tolerate cards printed with the old multi-field format: pull the roll out.
+  const legacy = roll.match(/College Roll No:\s*([0-9A-Za-z-]+)/);
+  if (legacy) roll = legacy[1];
+  const student = roll ? studentByRoll(roll) : null;
+  if (!student)
+    return res.status(404).json({ ok: false, error: `QR code not recognised — no student with College Roll No. "${roll || '?'}" is registered. Attendance not marked.` });
+  if (!isActive(student))
+    return res.status(400).json({ ok: false, error: `${student.name} (College Roll ${student.collegeRoll}) is deactivated — attendance cannot be marked for this student.` });
+  if (student.department !== b.department || student.session !== b.session || student.shift !== b.shift)
+    return res.status(400).json({ ok: false, error: `${student.name} is not in the selected class (Department + Session + Shift) — scan refused.` });
+  const lecture = findOrCreateLecture({
+    date: b.date || todayStr(), department: b.department, session: b.session,
+    shift: b.shift, subject: b.subject, teacherId: b.teacherId,
+  });
+  let rec = db().attendance.find((a) => a.lectureId === lecture.id && a.studentId === student.id);
+  if (rec && rec.status === 'Present') {
+    return res.json({ ok: true, alreadyMarked: true, lecture, record: rec, studentName: student.name, message: `${student.name} is already marked present for this lecture.` });
+  }
+  if (rec) {
+    // Was marked something else earlier (e.g. Absent) and the student has
+    // now presented his card — correct it and audit the change.
+    const oldStatus = rec.status;
+    rec.status = 'Present';
+    const a = actor(req);
+    addAudit({
+      type: 'attendance-correction', actorRole: a.role || 'teacher', actorId: b.teacherId || a.id, actorName: a.name,
+      studentId: student.id, studentName: student.name, collegeRoll: student.collegeRoll,
+      lectureId: lecture.id, oldStatus, newStatus: 'Present', reason: 'Student presented QR card in the lecture (scan)',
+    });
+    store.persist();
+    return res.json({ ok: true, corrected: true, lecture, record: rec, studentName: student.name });
+  }
+  rec = { id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: 'Present', markedBy: b.teacherId || actor(req).id };
+  db().attendance.push(rec);
   store.persist();
   res.json({ ok: true, lecture, record: rec, studentName: student.name });
 });
@@ -229,13 +427,20 @@ app.post('/api/attendance/mark-all-absent', (req, res) => {
   });
   let marked = 0;
   rosterFor(lecture).forEach((s) => {
-    if (!s.status) {
+    if (!s.status && isActive(s)) {
       db().attendance.push({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: s.id, status: 'Absent' });
       marked++;
     }
   });
   store.persist();
   res.json({ ok: true, lecture, marked });
+});
+
+/* Audit log — Super Admin only. */
+app.get('/api/audit', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const list = Array.isArray(db().audit) ? [...db().audit].reverse() : [];
+  res.json({ ok: true, audit: list });
 });
 
 /* ----------------------------- Overview ----------------------------- */

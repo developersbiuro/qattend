@@ -111,8 +111,133 @@ export function Dashboard({ data }) {
   );
 }
 
+/* ---------------------------- CSV import ------------------------------- */
+/* Minimal CSV parser (handles quoted fields and commas inside quotes). */
+function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQ = false;
+  const push = () => { row.push(cell); cell = ''; };
+  const endRow = () => { push(); rows.push(row); row = []; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inQ) {
+      if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else inQ = false; }
+      else cell += c;
+    } else if (c === '"') inQ = true;
+    else if (c === ',') push();
+    else if (c === '\n') endRow();
+    else if (c !== '\r') cell += c;
+  }
+  if (cell !== '' || row.length) endRow();
+  return rows.filter((r) => r.some((c) => String(c).trim() !== ''));
+}
+
+const CSV_FIELDS = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
+
+/* Bulk import with PREVIEW: rows are parsed and validated on screen first —
+   duplicates (against the system and inside the file) and incomplete rows
+   are flagged with row-level errors. Nothing is saved until the user
+   confirms, and only the valid rows are sent. */
+export function CsvImport({ data, refresh, onDone }) {
+  const [preview, setPreview] = useState(null); // [{ values, ok, error }]
+  const [result, setResult] = useState(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  function onFile(e) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    setErr(''); setResult(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const rows = parseCsv(String(reader.result || ''));
+        if (rows.length < 2) { setErr('That CSV has no data rows. The first row must be the header: name, collegeRoll, gcRoll, phone, department, session, shift'); return; }
+        const header = rows[0].map((h) => String(h).toLowerCase().replace(/[^a-z]/g, ''));
+        const colFor = (f) => header.findIndex((h) => h === f.toLowerCase() || h.includes(f.toLowerCase()));
+        const idx = {};
+        CSV_FIELDS.forEach((f) => { idx[f] = colFor(f); });
+        if (idx.name < 0 || idx.collegeRoll < 0) { setErr('Could not find the "name" and "collegeRoll" columns in that CSV header.'); return; }
+        const existing = new Set(data.students.map((s) => s.collegeRoll));
+        const seenInFile = new Set();
+        const parsed = rows.slice(1).map((r, i) => {
+          const values = {};
+          CSV_FIELDS.forEach((f) => { values[f] = idx[f] >= 0 ? String(r[idx[f]] ?? '').trim() : ''; });
+          const missing = CSV_FIELDS.filter((f) => !values[f]);
+          let error = '';
+          if (missing.length) error = `Missing: ${missing.join(', ')}`;
+          else if (existing.has(values.collegeRoll)) error = `College Roll ${values.collegeRoll} is already registered`;
+          else if (seenInFile.has(values.collegeRoll)) error = `College Roll ${values.collegeRoll} is repeated in this file`;
+          if (!error) seenInFile.add(values.collegeRoll);
+          return { row: i + 2, values, ok: !error, error };
+        });
+        setPreview(parsed);
+      } catch { setErr('Could not read that file — please choose a valid .csv file.'); }
+    };
+    reader.readAsText(file);
+  }
+
+  async function confirmImport() {
+    const good = (preview || []).filter((p) => p.ok);
+    if (!good.length) return;
+    setBusy(true); setErr('');
+    try {
+      const r = await api.post('/api/students/bulk', { students: good.map((p) => p.values) });
+      setResult(r);
+      setPreview(null);
+      refresh();
+      if (onDone) onDone(`CSV import finished — ${r.imported} student(s) imported, ${r.skipped} skipped.`);
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+
+  const readyCount = (preview || []).filter((p) => p.ok).length;
+  const badCount = (preview || []).length - readyCount;
+
+  return (
+    <div style={{ marginTop: 22, borderTop: '1px solid var(--border)', paddingTop: 14 }}>
+      <h3>Import Students from CSV</h3>
+      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
+      {err && <div className="error">{err}</div>}
+      <label className="btn ghost" style={{ textAlign: 'center', margin: 0, display: 'inline-block' }}>
+        📄 Choose CSV file<input type="file" accept=".csv,text/csv" style={{ display: 'none' }} onChange={onFile} />
+      </label>
+      {result && (
+        <div className="success" style={{ marginTop: 10 }}>
+          Import complete: <b>{result.imported}</b> imported, <b>{result.skipped}</b> skipped.
+          {result.results.filter((x) => !x.ok).map((x) => <div key={x.row}>Row {x.row}: {x.error}</div>)}
+        </div>
+      )}
+      {preview && (
+        <div style={{ marginTop: 12 }}>
+          <p><b>{readyCount}</b> row(s) ready to import, <b>{badCount}</b> row(s) with errors (these will be skipped).</p>
+          <div style={{ maxHeight: 320, overflow: 'auto' }}>
+            <table><thead><tr><th>Row</th><th>Name</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Session</th><th>Shift</th><th>Status</th></tr></thead>
+              <tbody>{preview.map((p) => (
+                <tr key={p.row} style={p.ok ? {} : { background: '#fef2f2' }}>
+                  <td>{p.row}</td><td>{p.values.name}</td><td>{p.values.collegeRoll}</td><td>{p.values.gcRoll}</td>
+                  <td>{p.values.department}</td><td>{p.values.session}</td><td>{p.values.shift}</td>
+                  <td>{p.ok ? <span className="chip present">Ready</span> : <span className="chip absent">{p.error}</span>}</td>
+                </tr>))}
+              </tbody></table>
+          </div>
+          <div className="row" style={{ marginTop: 10 }}>
+            <button type="button" className="btn amber" disabled={busy || readyCount === 0} onClick={confirmImport}>
+              {busy ? 'Importing…' : `✔ Confirm Import — ${readyCount} student(s)`}
+            </button>
+            <button type="button" className="btn ghost" onClick={() => setPreview(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ------------------------------ Register ------------------------------- */
-export function Register({ data, refresh }) {
+export function Register({ data, refresh, role = 'teacher' }) {
   const [kind, setKind] = useState('student');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -120,13 +245,20 @@ export function Register({ data, refresh }) {
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   const deptOptions = useMemo(() => [...new Set([...DEPARTMENTS, ...data.students.map((s) => s.department), ...data.teachers.map((t) => t.department), ...data.subjects.map((s) => s.department)])], [data]);
   const sessionOptions = useMemo(() => [...new Set([...SESSIONS, ...data.students.map((s) => s.session)])], [data]);
+  const isAdmin = role === 'admin';
 
-  async function removeStudent(s) {
-    if (!window.confirm(`Remove student "${s.name}" (College Roll ${s.collegeRoll})?\n\nHis QR ID card, attendance records and leave applications will be permanently deleted. This is for a student who left the college or was registered by mistake.`)) return;
+  /* Super Admin only: deactivate keeps the student's record and history but
+     blocks all marking; reactivate restores him fully. Teachers cannot
+     remove or deactivate students at all (server enforces this too). */
+  async function setStudentActive(s, active) {
+    const verb = active ? 'Reactivate' : 'Deactivate';
+    if (!window.confirm(`${verb} student "${s.name}" (College Roll ${s.collegeRoll})?\n\n${active
+      ? 'He will be able to be marked again and his QR card will work.'
+      : 'His record, QR card and full attendance history are KEPT, but he cannot be marked and his card will not scan until reactivated.'}`)) return;
     setMsg(''); setErr('');
     try {
-      await api.del(`/api/students/${s.id}`);
-      setMsg(`Student "${s.name}" removed — his QR card and all his records are deleted.`);
+      await api.post(`/api/students/${s.id}/${active ? 'reactivate' : 'deactivate'}`, {});
+      setMsg(`Student "${s.name}" ${active ? 'reactivated' : 'deactivated'}.`);
       refresh();
     } catch (ex) { setErr(ex.message); }
   }
@@ -185,14 +317,24 @@ export function Register({ data, refresh }) {
         <button className="btn amber" style={{ marginTop: 14 }}>Register {kind}</button>
       </form>
 
+      {kind === 'student' && <CsvImport data={data} refresh={refresh} onDone={(m) => { setMsg(m); setErr(''); }} />}
+
       <h3 style={{ marginTop: 22 }}>Registered Students — {data.students.length}</h3>
-      <p className="muted">Remove a student who left the college or was registered by mistake. Removal deletes his QR ID card and all his attendance records.</p>
-      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Session</th><th>Shift</th><th>Action</th></tr></thead>
+      {isAdmin
+        ? <p className="muted">Deactivate a student who has left the college: his record and attendance history are kept, but he can no longer be marked and his QR card stops working. You can reactivate him any time.</p>
+        : <p className="muted">Only the Super Admin can deactivate or remove a student. If a student has left the college, please ask the Super Admin — his history is never deleted by teachers.</p>}
+      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Session</th><th>Shift</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead>
         <tbody>{data.students.map((s) => (
-          <tr key={s.id}>
+          <tr key={s.id} style={s.active === false ? { opacity: 0.65 } : {}}>
             <td><b>{s.name}</b><br /><span className="muted">{s.phone}</span></td>
             <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.session}</td><td>{s.shift}</td>
-            <td><button type="button" className="btn small red" onClick={() => removeStudent(s)}>Remove</button></td>
+            <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
+            {isAdmin && (
+              <td>{s.active === false
+                ? <button type="button" className="btn small green" onClick={() => setStudentActive(s, true)}>Reactivate</button>
+                : <button type="button" className="btn small red" onClick={() => setStudentActive(s, false)}>Deactivate</button>}
+              </td>
+            )}
           </tr>))}
         </tbody></table>
       {data.students.length === 0 && <p className="muted">No students registered yet.</p>}
@@ -201,9 +343,24 @@ export function Register({ data, refresh }) {
 }
 
 /* ------------------------------ QR Cards ------------------------------- */
-export function QrCards({ data }) {
+export function QrCards({ data, refresh }) {
   const [f, setF] = useState({ department: '', shift: '' });
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
   const list = data.students.filter((s) => (!f.department || s.department === f.department) && (!f.shift || s.shift === f.shift));
+
+  /* Reissue = regenerate the same card for a lost/damaged one. The QR still
+     carries only the College Roll No.; the reissue is audit-logged. */
+  async function reissue(s) {
+    if (!window.confirm(`Reissue the QR ID card for "${s.name}" (College Roll ${s.collegeRoll})?\n\nUse this when the student's card is lost or damaged. The new card has the same QR (College Roll No. only) and the reissue is recorded.`)) return;
+    setMsg(''); setErr('');
+    try {
+      const r = await api.post(`/api/students/${s.id}/reissue-card`, {});
+      setMsg(`Card reissued for ${s.name} — card version ${r.cardVersion}. The student can print the fresh card from his portal.`);
+      if (refresh) refresh();
+    } catch (ex) { setErr(ex.message); }
+  }
+
   return (
     <div className="card">
       <h3>QR ID Cards</h3>
@@ -217,9 +374,20 @@ export function QrCards({ data }) {
             <option value="">All</option>{SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
           </select></div>
       </div>
-      <p className="muted" style={{ marginTop: 8 }}>Printing is the student's own action — each student prints his own card from the Student Portal.</p>
+      <p className="muted" style={{ marginTop: 8 }}>Printing is the student's own action — each student prints his own card from the Student Portal. Every QR code contains only the student's College Roll No.</p>
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
       <div className="cards-grid" style={{ marginTop: 14 }}>
-        {list.map((s) => <QrCard key={s.id} student={s} />)}
+        {list.map((s) => (
+          <div key={s.id}>
+            <QrCard student={s} />
+            <div className="no-print" style={{ display: 'flex', gap: 6, marginTop: 6, alignItems: 'center' }}>
+              <button type="button" className="btn small ghost" onClick={() => reissue(s)}>↻ Reissue Card</button>
+              {s.active === false && <span className="chip absent">Inactive — will not scan</span>}
+              {(s.cardVersion || 1) > 1 && <span className="muted">Card v{s.cardVersion}</span>}
+            </div>
+          </div>
+        ))}
         {list.length === 0 && <p className="muted">No students in this filter.</p>}
       </div>
     </div>
@@ -248,23 +416,44 @@ function Scanner({ data, teacher }) {
   useEffect(() => { loadRoster().catch(() => {}); }, [scope.department, scope.session, scope.shift, scope.subject]);
 
   async function mark(student, st) {
-    const r = await api.post('/api/attendance/mark', { ...scope, teacherId: teacher.teacherId, date: today(), studentId: student.id, status: st });
-    setStatus(`✔ ${r.studentName} — ${st} (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`);
-    if (navigator.vibrate) navigator.vibrate(120);
+    // Changing a status that is already marked is a correction: the server
+    // requires a reason and writes it to the audit log.
+    let reason = '';
+    if (student.status && student.status !== st) {
+      reason = window.prompt(`Change ${student.name}'s attendance from ${student.status} to ${st}?\n\nA reason is required — it is saved in the audit log for the Super Admin.`, '') || '';
+      if (!reason.trim()) { setErr('Correction cancelled — a reason is required to change marked attendance.'); return; }
+    }
+    try {
+      const r = await api.post('/api/attendance/mark', { ...scope, teacherId: teacher.teacherId, date: today(), studentId: student.id, status: st, reason });
+      setErr('');
+      setStatus(r.alreadyMarked
+        ? `ℹ ${r.studentName} — already marked ${st} for this lecture (no change).`
+        : `✔ ${r.studentName} — ${st} (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`);
+      if (navigator.vibrate) navigator.vibrate(120);
+    } catch (ex) { setErr(ex.message); }
     loadRoster();
   }
 
-  function handleScanText(text) {
-    const m = text.match(/College Roll No:\s*([0-9]+)/);
-    const roll = m ? m[1] : text.trim();
-    const student = roster.find((s) => s.collegeRoll === roll) || data.students.find((s) => s.collegeRoll === roll);
-    if (!student) { setErr(`Scanned code not recognised for this class: ${text.slice(0, 60)}`); return; }
-    if (student.department !== scope.department || student.session !== scope.session || student.shift !== scope.shift) {
-      setErr(`${student.name} is not in this class (${scope.department} / ${scope.session} / ${scope.shift}) — scan refused.`);
-      return;
+  /* The QR contains ONLY the College Roll No. The server resolves it:
+     unknown roll → rejection, deactivated student → rejection, second
+     scan in the same lecture → "Already marked present". */
+  async function handleScanText(text) {
+    const roll = String(text || '').trim();
+    if (!roll) return;
+    try {
+      const r = await api.post('/api/attendance/scan', { ...scope, teacherId: teacher.teacherId, date: today(), roll });
+      setErr('');
+      if (r.alreadyMarked) {
+        setStatus(`ℹ ${r.studentName} — Already marked present for this lecture.`);
+      } else {
+        setStatus(`✔ ${r.studentName} — Present (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`);
+        if (navigator.vibrate) navigator.vibrate(120);
+      }
+    } catch (ex) {
+      setStatus('');
+      setErr(ex.message);
     }
-    setErr('');
-    mark(student, 'Present');
+    loadRoster();
   }
 
   async function startCamera() {
@@ -324,8 +513,14 @@ function Scanner({ data, teacher }) {
   }
 
   async function markAllAbsent() {
+    const unmarked = roster.filter((s) => !s.status && s.active !== false).length;
+    if (unmarked === 0) { setStatus('No unmarked students left in this lecture — nothing to mark absent.'); return; }
+    // Closing the lecture this way is a deliberate, bulk action — it always
+    // needs an explicit confirmation first. It never touches students who
+    // are already marked, and deactivated students are never marked.
+    if (!window.confirm(`Mark All Absent — close this lecture?\n\n${unmarked} unmarked student(s) will be marked ABSENT for this lecture (${scope.subject}). Students already marked keep their status.\n\nLater corrections need a reason and are audit-logged.\n\nContinue?`)) return;
     await api.post('/api/attendance/mark-all-absent', { ...scope, teacherId: teacher.teacherId, date: today() });
-    setStatus('All unmarked students marked Absent for this lecture.');
+    setStatus('Lecture closed — all unmarked students marked Absent for this lecture.');
     loadRoster();
   }
 
@@ -352,12 +547,16 @@ function Scanner({ data, teacher }) {
           {camOn && <div style={{ marginTop: 12 }}><video ref={videoRef} className="scan-video" muted playsInline /></div>}
           <h3 style={{ marginTop: 18 }}>Class Roster — {presentCount}/{roster.length} present</h3>
           {roster.map((s) => (
-            <div className="roster-item" key={s.id}>
+            <div className="roster-item" key={s.id} style={s.active === false ? { opacity: 0.6 } : {}}>
               <div><b>{s.name}</b> <span className="muted">({s.collegeRoll})</span></div>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                {s.status ? <span className={`chip ${s.status.toLowerCase()}`}>{s.status}</span> : <span className="chip none">Not marked</span>}
-                <button className="btn small green" onClick={() => mark(s, 'Present')}>Present</button>
-                <button className="btn small red" onClick={() => mark(s, 'Absent')}>Absent</button>
+                {s.active === false
+                  ? <span className="chip absent">Inactive — cannot be marked</span>
+                  : (<>
+                    {s.status ? <span className={`chip ${s.status.toLowerCase()}`}>{s.status}</span> : <span className="chip none">Not marked</span>}
+                    <button className="btn small green" onClick={() => mark(s, 'Present')}>Present</button>
+                    <button className="btn small red" onClick={() => mark(s, 'Absent')}>Absent</button>
+                  </>)}
               </div>
             </div>
           ))}
@@ -494,8 +693,8 @@ export default function TeacherPortal({ teacher, data, refresh }) {
         {tabs.map(([k, lbl]) => <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{lbl}</button>)}
       </div>
       {tab === 'dashboard' && <Dashboard data={data} />}
-      {tab === 'register' && <Register data={data} refresh={refresh} />}
-      {tab === 'cards' && <QrCards data={data} />}
+      {tab === 'register' && <Register data={data} refresh={refresh} role="teacher" />}
+      {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
       {tab === 'scanner' && <Scanner data={data} teacher={teacher} />}
       {tab === 'reports' && <Reports data={data} />}
       {tab === 'leaves' && <Leaves approverName={teacher.name} />}
