@@ -132,8 +132,11 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 .idcard .head .t2 { font-size: 3.4cqw; color: #dbe2ff; margin-top: .4cqw; line-height: 1.15; white-space: nowrap; }
 .idcard .body { position: relative; flex: 1 1 auto; display: flex; align-items: stretch; gap: 2cqw; padding: 2.6cqw; }
 .idcard .wm {
-  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-  width: 36cqw; height: 36cqw; object-fit: contain; opacity: .045; pointer-events: none;
+  /* Ghost emblem on the RIGHT of the body, centred behind the QR column —
+     deliberately NOT behind the details text (on the real card the seal is
+     an extremely faint ghost at centre-right). At .02 it is barely visible. */
+  position: absolute; top: 50%; right: 0; transform: translateY(-50%);
+  width: 36cqw; height: 36cqw; object-fit: contain; opacity: .02; pointer-events: none;
 }
 .idcard .phcol { flex: 0 0 auto; position: relative; display: flex; }
 .idcard .photo {

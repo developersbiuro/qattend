@@ -5,7 +5,8 @@ import { COLLEGE_EMBLEM } from '../assets/collegeEmblem.js';
 
 // ID card that mirrors the real college card: royal-navy band with the
 // college emblem, light-blue photo box, centred serif details, QR on the
-// right and a very faint emblem watermark behind the details. The card
+// right and an extremely faint emblem ghost behind the QR area only (the
+// details sit on clean white, like the real card). The card
 // keeps the real card's landscape proportions and scales as ONE unit
 // (all inner sizes are in cqw — see .idcard-wrap in styles.css), so no
 // text inside it ever wraps.
