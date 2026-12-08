@@ -11,6 +11,25 @@ const exportLib = require('./exports');
 
 const app = express();
 
+/* INIT GATE — the FIRST middleware, before CORS, body parsing and
+   every route (health and logins included). store.init() is async
+   (mongoose connect + document load) and the serverless entry
+   (api/index.js) exports this app WITHOUT awaiting it, so without
+   this gate a cold instance serves requests while its initialisation
+   is still in flight: getDB() already returns the seed (assigned
+   synchronously), so a login can "succeed" against demo data while
+   the sessions backend is not yet bound to Mongo — the token lands in
+   that instance's private memory and the next request, handled by an
+   initialised instance reading the real sessions collection, 401s.
+   That was the production login bounce. init() never rejects (it
+   catches internally and settles into demo mode), so awaiting the
+   ready promise per request is safe; once settled it is a resolved
+   promise and the await costs a microtask. */
+app.use(async (req, res, next) => {
+  try { await store.ready; } catch { /* init never rejects */ }
+  next();
+});
+
 /* CORS: only the app's own origins (and local dev) may call the API
    from a browser. Non-browser callers send no Origin and are unaffected. */
 const ALLOWED_ORIGINS = [
@@ -57,10 +76,23 @@ const MARK_STATUSES = ['Present', 'Late', 'Absent'];
    against the main document's records — the X-Actor-* headers the old
    client sent are not trusted. */
 
+/* Returns the token, or null when the session could not be created.
+   When Mongo is expected, sessions.create() PROPAGATES backend errors
+   (it must never fall back to memory — see sessions.js); the login
+   handlers turn the null into a 500, so a login either yields a token
+   that is durable in the real sessions store or fails loudly — never
+   a phantom token stranded in one instance's memory. */
 async function issueSession(role, id, name) {
-  const sess = await sessions.create({ role, id, name });
-  return sess.token;
+  try {
+    const sess = await sessions.create({ role, id, name });
+    return sess.token;
+  } catch (err) {
+    console.error(`[RollSync] could not create session (${err.message}).`);
+    return null;
+  }
 }
+
+const SESSION_CREATE_FAILED = { ok: false, error: 'Could not create a session — please try again shortly.' };
 
 /* Public endpoints (health + the three logins) must NEVER be gated by
    this middleware. The public routes are registered before the global
@@ -91,7 +123,20 @@ async function requireAuth(req, res, next) {
      be arbitrarily stale, and sessions are not in the document at all
      any more. No reload-on-miss, no spacing limiter — a miss here is a
      genuinely unknown or expired token. */
-  const sess = token ? await sessions.get(token) : null;
+  let sess = null;
+  if (token) {
+    try {
+      sess = await sessions.get(token);
+    } catch (err) {
+      /* The session STORE failed (e.g. Mongo unreachable while
+         MONGO_URI is set). That is a server problem, not a bad token:
+         answer 503 — never a 401 (which would make the client drop a
+         possibly-valid session) and never a memory lookup (which
+         would strand/validate tokens per-instance). */
+      console.error(`[RollSync] session lookup failed (${err.message}).`);
+      return res.status(503).json({ ok: false, error: 'Session store unavailable — please try again shortly.' });
+    }
+  }
   if (!sess) {
     return res.status(401).json({ ok: false, error: 'Not signed in — please log in again.' });
   }
@@ -150,7 +195,7 @@ function defaulterThreshold() {
 
 /* --------------------------- Public routes -------------------------- */
 
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date: todayStr() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date: todayStr(), db: store.useMongo() ? 'mongo' : 'demo' }));
 
 /* Every login awaits issueSession() BEFORE responding: the session
    write to the sessions collection must be durable first, otherwise
@@ -169,6 +214,7 @@ app.post(['/api/auth/teacher-login', '/api/auth/teacher/login'], async (req, res
   }
   const { password: _pw, ...safe } = t;
   const token = await issueSession('teacher', t.teacherId, t.name);
+  if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
   res.json({ ok: true, teacher: safe, token });
 });
 
@@ -180,6 +226,7 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
   }
   const { password: _pw, ...safe } = a;
   const token = await issueSession('admin', a.id, a.name);
+  if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
   res.json({ ok: true, admin: { ...safe, role: 'superadmin' }, token });
 });
 
@@ -190,6 +237,7 @@ app.post(['/api/auth/student-login', '/api/auth/student/login'], async (req, res
   );
   if (!s) return res.status(401).json({ ok: false, error: 'Student not found — check both roll numbers' });
   const token = await issueSession('student', s.id, s.name);
+  if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
   res.json({ ok: true, student: s, token });
 });
 
@@ -475,6 +523,7 @@ app.post('/api/admin/reset-demo', async (req, res) => {
   // Super Admin so his console keeps working.
   await sessions.clear();
   const token = await issueSession('admin', adminRecord.id, adminRecord.name);
+  if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
   // The wiped main document must be durable before the client starts
   // working against the fresh seed (the fresh session is already
   // durable — it lives in the sessions collection, not this document).

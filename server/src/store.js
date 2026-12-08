@@ -46,39 +46,75 @@ let DocModel = null;
 let useMongo = false;
 let saveTimer = null;
 let saveInFlight = null; // promise of the currently running Mongo write, if any
+let readyPromise = Promise.resolve();
 
-async function init() {
-  db = buildSeed();
-  const uri = process.env.MONGO_URI;
-  if (!uri) {
-    console.log('[RollSync] MONGO_URI not set — DEMO mode (in-memory seed data).');
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* One connect + load attempt. Throws on any failure; init() owns the
+   retry policy. */
+async function connectAndLoad(uri) {
+  const mongoose = require('mongoose');
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
+  const schema = new mongoose.Schema({ key: String, data: Object }, { strict: false });
+  DocModel = mongoose.models.QAttendDB || mongoose.model('QAttendDB', schema);
+  const existing = await DocModel.findOne({ key: 'main' }).lean();
+  if (existing && existing.data && Array.isArray(existing.data.students)) {
+    db = existing.data;
+    if (!Array.isArray(db.admins)) db.admins = buildSeed().admins; // older data has no Super Admin yet
+    if (!Array.isArray(db.audit)) db.audit = []; // older data has no audit log yet
+    const migrated = migrate(db);
+    console.log('[RollSync] MongoDB Atlas connected — data loaded from database.');
+    useMongo = true;
+    sessions.bindMongo(mongoose); // sessions live in their own collection on this connection
+    if (migrated) { persist(); console.log('[RollSync] Stored data migrated to the current shape (passwords hashed, defaults added).'); }
     return;
   }
-  try {
-    const mongoose = require('mongoose');
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 6000 });
-    const schema = new mongoose.Schema({ key: String, data: Object }, { strict: false });
-    DocModel = mongoose.models.QAttendDB || mongoose.model('QAttendDB', schema);
-    const existing = await DocModel.findOne({ key: 'main' }).lean();
-    if (existing && existing.data && Array.isArray(existing.data.students)) {
-      db = existing.data;
-      if (!Array.isArray(db.admins)) db.admins = buildSeed().admins; // older data has no Super Admin yet
-      if (!Array.isArray(db.audit)) db.audit = []; // older data has no audit log yet
-      const migrated = migrate(db);
-      console.log('[RollSync] MongoDB Atlas connected — data loaded from database.');
-      useMongo = true;
-      sessions.bindMongo(mongoose); // sessions live in their own collection on this connection
-      if (migrated) { persist(); console.log('[RollSync] Stored data migrated to the current shape (passwords hashed, defaults added).'); }
+  await DocModel.create({ key: 'main', data: db });
+  console.log('[RollSync] MongoDB Atlas connected — database seeded.');
+  useMongo = true;
+  sessions.bindMongo(mongoose);
+}
+
+/* Initialise the store. NEVER rejects: every failure is caught here,
+   so callers (including the per-request gate in index.js) can safely
+   `await store.ready`. The returned promise is also published as
+   `store.ready` synchronously, before the first await inside, so the
+   serverless entry — which exports the app without awaiting anything —
+   can gate every request on it.
+   With MONGO_URI set, the connect + load is retried up to 3 attempts
+   (~1.5 s apart) before the main document settles into demo mode: a
+   single transient Atlas hiccup on a cold instance must not strand
+   that instance on the seed document. Sessions are told Mongo is
+   expected the moment the URI is seen — from then on they refuse
+   their in-memory fallback entirely (see sessions.js), because a
+   token written to one instance's private memory is exactly the
+   stranded-token failure this gate + retry exist to prevent. */
+function init() {
+  const p = (async () => {
+    db = buildSeed();
+    const uri = process.env.MONGO_URI;
+    if (!uri) {
+      sessions.setMongoExpected(false);
+      console.log('[RollSync] MONGO_URI not set — DEMO mode (in-memory seed data).');
       return;
-    } else {
-      await DocModel.create({ key: 'main', data: db });
-      console.log('[RollSync] MongoDB Atlas connected — database seeded.');
     }
-    useMongo = true;
-    sessions.bindMongo(mongoose);
-  } catch (err) {
-    console.warn('[RollSync] MongoDB unavailable (' + err.message + ') — DEMO mode (in-memory).');
-  }
+    sessions.setMongoExpected(true);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await connectAndLoad(uri);
+        return;
+      } catch (err) {
+        console.warn(`[RollSync] MongoDB connect/load attempt ${attempt}/3 failed (${err.message}).`);
+        if (attempt < 3) await delay(1500);
+      }
+    }
+    db = buildSeed();
+    DocModel = null;
+    useMongo = false;
+    console.warn('[RollSync] MongoDB unavailable after 3 attempts — DEMO mode (in-memory) for the main document.');
+  })();
+  readyPromise = p;
+  return p;
 }
 
 /* One full-document write to Mongo. Never rejects — a failed write is
@@ -165,6 +201,15 @@ function reset() {
    the login-flush / cross-instance race can be exercised without a live
    database; production code never calls it either. */
 module.exports = {
+  /* The promise of the current init() run. index.js gates EVERY
+     request on it: a serverless instance must never serve a request
+     (above all a login) while its connect/load is still in flight.
+     The setter exists so tests can stand in a delayed init. */
+  get ready() { return readyPromise; },
+  set ready(p) { readyPromise = p; },
+  /* 'mongo' vs 'demo' for the main document — surfaced on /api/health
+     so production can be verified with a single curl. */
+  useMongo: () => useMongo,
   init, getDB, persist, saveNow, reload, reset, migrate,
   _replaceDB: (data) => { db = data; },
   _setPersistenceForTest: (model) => {

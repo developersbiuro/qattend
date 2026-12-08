@@ -24,9 +24,14 @@
  * Every session operation is awaited, so it is durable BEFORE the
  * response that depends on it is sent.
  *
- * In demo mode (no MONGO_URI) — and as a fallback if Mongo is
- * unreachable — an in-memory Map provides identical semantics for the
- * single in-process instance.
+ * In demo mode (no MONGO_URI) an in-memory Map provides identical
+ * semantics for the single in-process instance. When MONGO_URI IS
+ * set, memory is never a fallback (see setMongoExpected below): a
+ * token written to one instance's private memory is stranded there,
+ * which — combined with requests being served before store.init()
+ * had finished — was the definitive production login bounce. The
+ * request gate in index.js (every request awaits store.ready) plus
+ * the no-fallback rule below remove both halves of that failure.
  *
  * Legacy note: older main documents may still carry a `sessions[]`
  * array. It is ignored (store.migrate strips it); those tokens are
@@ -120,18 +125,32 @@ const mongoBackend = {
 /* Default: Mongo once bound, memory otherwise. Tests may inject a fake
    backend with snapshot semantics via _setBackendForTest. */
 let testBackend = null;
+let mongoExpected = false;
 const backend = () => testBackend || (SessionModel ? mongoBackend : memoryBackend);
 
-/* Every operation is non-rejecting, matching the store layer's style:
-   a Mongo failure is logged and the operation falls back to the
-   in-memory backend so a transient database hiccup never locks a user
-   out mid-request (the session then lives on this instance, exactly
-   like demo mode). */
+/* Called by store.init() as soon as it sees MONGO_URI. Once Mongo is
+   expected, the memory Map is NEVER a silent fallback: a token written
+   there would live only in this serverless instance's private memory
+   and be stranded the moment init completed or another instance
+   handled the next request (the production login-bounce root cause).
+   In that mode an unbound/failed Mongo backend is an ERROR, surfaced
+   to the caller — requireAuth turns it into a 503 and the login
+   handlers into a 500 — never a memory write and never a 401. Only in
+   true demo mode (no MONGO_URI) does a failure fall back to memory,
+   matching the store layer's non-rejecting style. */
+function setMongoExpected(value) {
+  mongoExpected = !!value;
+}
+
 async function run(op, ...args) {
+  if (!testBackend && mongoExpected && !SessionModel) {
+    throw new Error('Mongo session store is not bound yet — refusing to use in-memory sessions when MONGO_URI is set.');
+  }
   const b = backend();
   try {
     return await b[op](...args);
   } catch (err) {
+    if (mongoExpected) throw err;
     console.warn(`[RollSync] session ${op} failed (${err.message}) — falling back to in-memory sessions.`);
     if (b !== memoryBackend) return memoryBackend[op](...args);
     return null;
@@ -153,7 +172,11 @@ async function create({ role, id, name }) {
     expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
   };
   await run('create', sess);
-  run('prune', now); // opportunistic cleanup of expired sessions (not awaited)
+  // Opportunistic cleanup of expired sessions (not awaited). A prune
+  // failure must not fail the login that just succeeded — but it is
+  // logged, and the catch keeps the floating promise from becoming an
+  // unhandled rejection when Mongo is expected (where run() throws).
+  run('prune', now).catch((err) => console.warn(`[RollSync] session prune failed (${err.message}).`));
   return sess;
 }
 
@@ -180,6 +203,7 @@ const clear = () => run('clear');
 module.exports = {
   SESSION_TTL_MS,
   bindMongo,
+  setMongoExpected,
   create,
   get,
   remove,

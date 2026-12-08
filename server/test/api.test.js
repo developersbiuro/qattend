@@ -736,3 +736,96 @@ test('sessions live outside the main document: stale whole-document overwrite ca
     await resetAll();
   }
 });
+
+/* ------------- init gate + no memory fallback for sessions ------------ */
+/* Regression test for the DEFINITIVE production root cause of the
+   login bounce. The previous group proved sessions survive stale
+   whole-document overwrites; this one covers the other half, found by
+   reading the serverless path end to end: index.js did
+   `const ready = store.init()` and exported the app IMMEDIATELY —
+   nothing in api/index.js ever awaited `ready`. store.init() is
+   async (mongoose connect + document load), so a cold instance served
+   requests while initialisation was still in flight — and forever,
+   on instances whose connect failed and which silently settled into
+   demo mode. On such an instance getDB() already returns the seed
+   (assigned synchronously), so logins "worked" against demo
+   credentials, while sessions.bindMongo() had not yet run, so the
+   token was written into that instance's private in-memory Map. Once
+   init completed — or the next request landed on an initialised
+   instance — sessions.get() queried the real Mongo sessions
+   collection, found nothing, and returned 401. Sequential calls
+   passed (one warm instance); parallel bursts flip-flopped.
+   THE FIX, exercised here:
+   - index.js gates EVERY request on store.ready (first middleware);
+   - store.init() retries connect+load 3 times before demo mode;
+   - with MONGO_URI set (mongoExpected), sessions NEVER fall back to
+     the memory Map: backend errors propagate — logins answer 500 and
+     requireAuth answers 503, never a phantom token and never a 401.
+   (a) A login issued while init is still in flight (store.ready
+       replaced by a delayed promise standing in for the delayed
+       connect/load, and a fake backend standing in for the Mongo
+       sessions collection) must WAIT for the gate, then land its
+       token in the Mongo-side backend — memory stays empty — and
+       the token must validate afterwards.
+   (b) With mongoExpected set and the sessions backend forced to
+       throw, a login must surface an error (500) and write NOTHING
+       to the memory Map; a protected call must answer 503, not 401.
+   (c) /api/health reports the store mode (`db`). */
+test('init gate: logins wait for store.ready; mongo-expected sessions never fall back to memory', async () => {
+  const store = require('../src/store');
+  const sessions = require('../src/sessions');
+  const originalReady = store.ready;
+  try {
+    // Start from a genuinely empty memory Map (demo backend active).
+    sessions.setMongoExpected(false);
+    sessions._setBackendForTest(null);
+    await sessions.clear();
+    assert.equal(sessions._memorySizeForTest(), 0, 'precondition: memory sessions empty');
+
+    // (c) Health reports the mode — this harness runs the demo store.
+    const health = await req('GET', '/api/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.json.db, 'demo', 'health must report the store mode');
+    assert.equal(store.useMongo(), false);
+
+    // (a) Delayed init: the gate must hold the login until ready
+    // resolves; the token then lands in the Mongo-side backend only.
+    const fakeMongoSessions = makeFakeSessionBackend();
+    let releaseInit;
+    store.ready = new Promise((resolve) => { releaseInit = resolve; });
+    sessions.setMongoExpected(true);
+    sessions._setBackendForTest(fakeMongoSessions);
+    let loginSettled = false;
+    const loginPromise = req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } })
+      .then((r) => { loginSettled = true; return r; });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(loginSettled, false, 'login must be held by the init gate while init is in flight');
+    assert.equal(fakeMongoSessions.cell.docs.size, 0, 'no session may be created before init settles');
+    releaseInit();
+    const login = await loginPromise;
+    assert.equal(login.status, 200, `login after init settles: ${JSON.stringify(login.json)}`);
+    assert.ok(login.json.token, 'login returns a token');
+    assert.ok(fakeMongoSessions.cell.docs.has(login.json.token), 'token must be stored in the Mongo-side sessions backend');
+    assert.equal(sessions._memorySizeForTest(), 0, 'token must NOT be stranded in the in-memory Map');
+    assert.equal((await req('GET', '/api/bootstrap', { token: login.json.token })).status, 200, 'token validates after init settles');
+
+    // (b) Backend forced to throw, mongoExpected still set: the
+    // failure propagates — login 500, auth 503 — and memory stays
+    // empty (no silent fallback write, no phantom token).
+    const boom = async () => { throw new Error('mongo sessions backend forced to throw (test)'); };
+    sessions._setBackendForTest({ create: boom, get: boom, remove: boom, removeForUser: boom, clear: boom, prune: boom });
+    const failedLogin = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'Ayesha#101' } });
+    assert.equal(failedLogin.status, 500, `login must surface the session-store failure, got ${failedLogin.status}: ${JSON.stringify(failedLogin.json)}`);
+    assert.ok(!failedLogin.json.token, 'a failed session create must not yield a token');
+    assert.equal(sessions._memorySizeForTest(), 0, 'failed Mongo session create must NOT write to the memory Map');
+    const unavailable = await req('GET', '/api/bootstrap', { token: login.json.token });
+    assert.equal(unavailable.status, 503, 'session-store failure in requireAuth must be a 503, not a 401');
+    assert.match(unavailable.json.error, /unavailable/i);
+  } finally {
+    sessions._setBackendForTest(null);
+    sessions.setMongoExpected(false);
+    store.ready = originalReady;
+    store.reset();
+    await resetAll();
+  }
+});
