@@ -102,63 +102,57 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 .login-card .logo .q span { color: var(--amber); }
 .demo-box { background: var(--cream); border: 1px dashed var(--amber); border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-top: 14px; }
 
-/* College ID card — matches the real college card: royal-navy band with
-   the college emblem, red border, light-blue photo box, centred serif
-   details, QR on the right, faint emblem watermark behind the details. */
+/* College ID card — a fixed-proportion replica of the real college card
+   (landscape ~85×54mm): royal-navy band with the college emblem, red
+   border, large light-blue photo box, centred serif details, QR on the
+   right, signature bottom-right, very faint emblem watermark.
+   The wrapper is a size container and EVERY measurement inside the card
+   is in cqw units (1cqw = 1% of the card's own width), so the whole card
+   scales as ONE unit at any screen width — text is sized to fit on one
+   line at design width and simply scales down, it never wraps. */
+.idcard-wrap { container-type: inline-size; width: 340px; max-width: 100%; }
 .idcard {
-  width: 340px; max-width: 100%; background: #fff; border: 3px solid #cf2e2e;
-  border-radius: 8px; overflow: hidden; font-size: 13px; page-break-inside: avoid;
+  width: 100%; aspect-ratio: 17 / 10.8; background: #fff; border: 3px solid #cf2e2e;
+  border-radius: 8px; overflow: hidden; page-break-inside: avoid;
+  display: flex; flex-direction: column;
   -webkit-print-color-adjust: exact; print-color-adjust: exact;
 }
 .idcard * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-.idcard .head { background: #182a7d; color: #fff; display: flex; align-items: center; gap: 10px; padding: 8px 12px; }
-.idcard .head .emblem { width: 46px; height: 46px; object-fit: contain; flex: 0 0 auto; }
+.idcard .head { background: #182a7d; color: #fff; display: flex; align-items: center; gap: 2.6cqw; padding: 2.1cqw 3cqw; flex: 0 0 auto; }
+.idcard .head .emblem { width: 11.5cqw; height: 11.5cqw; object-fit: contain; flex: 0 0 auto; }
 .idcard .head .htxt { min-width: 0; }
-.idcard .head .t1 { font-weight: 800; font-size: 15.5px; letter-spacing: .3px; line-height: 1.15; overflow-wrap: break-word; }
-.idcard .head .t2 { font-size: 11.5px; color: #dbe2ff; margin-top: 1px; }
-.idcard .body { position: relative; display: flex; gap: 10px; padding: 12px 12px 10px; }
+.idcard .head .t1 { font-weight: 800; font-size: 4.4cqw; letter-spacing: .01em; line-height: 1.15; white-space: nowrap; }
+.idcard .head .t2 { font-size: 3.4cqw; color: #dbe2ff; margin-top: .4cqw; line-height: 1.15; white-space: nowrap; }
+.idcard .body { position: relative; flex: 1 1 auto; display: flex; align-items: stretch; gap: 2cqw; padding: 2.6cqw; }
 .idcard .wm {
   position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-  width: 150px; height: 150px; object-fit: contain; opacity: .07; pointer-events: none;
+  width: 36cqw; height: 36cqw; object-fit: contain; opacity: .045; pointer-events: none;
 }
-.idcard .phcol { flex: 0 0 auto; position: relative; }
+.idcard .phcol { flex: 0 0 auto; position: relative; display: flex; }
 .idcard .photo {
-  width: 76px; height: 96px; background: #8ecdf5; border: 1px solid #b6c2cc; border-radius: 6px;
+  width: 23.5cqw; height: 100%; background: #8ecdf5; border: 1px solid #b6c2cc; border-radius: 1.8cqw;
   display: flex; align-items: center; justify-content: center;
-  font-family: Georgia, 'Times New Roman', serif; font-size: 27px; font-weight: 700; color: #182a7d;
+  font-family: Georgia, 'Times New Roman', serif; font-size: 8cqw; font-weight: 700; color: #182a7d;
 }
 .idcard .info {
   flex: 1 1 auto; min-width: 0; position: relative; text-align: center; color: #111;
-  font-family: Georgia, 'Times New Roman', serif;
-  display: flex; flex-direction: column; justify-content: center; gap: 1px;
+  font-family: 'Times New Roman', Times, Georgia, serif;
+  display: flex; flex-direction: column; justify-content: center; gap: .8cqw;
 }
-.idcard .info .nm { font-size: 20px; font-weight: 700; line-height: 1.15; overflow-wrap: break-word; }
-.idcard .info .v { font-size: 14.5px; font-weight: 700; overflow-wrap: anywhere; }
+.idcard .info .nm { font-size: 4.5cqw; font-weight: 700; line-height: 1.1; white-space: nowrap; }
+.idcard .info .nm-long { font-size: 3.9cqw; }
+.idcard .info .nm-xl { font-size: 3.3cqw; }
+.idcard .info .v { font-size: 3.9cqw; font-weight: 700; line-height: 1.15; white-space: nowrap; }
 .idcard .info .lab {
-  font-size: 8.5px; font-weight: 700; letter-spacing: .6px; text-transform: uppercase;
-  color: #555; margin-right: 4px; vertical-align: 2px;
+  font-size: 2.4cqw; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+  color: #555; margin-right: 1.2cqw; vertical-align: .5cqw;
 }
-.idcard .qr { flex: 0 1 auto; min-width: 0; position: relative; text-align: center; padding: 0 2px; }
-.idcard .qr img { width: 92px; height: auto; max-width: 100%; }
-.idcard .qr .cap { margin-top: 2px; font-size: 10px; font-weight: 700; line-height: 1.3; overflow-wrap: break-word; }
-.idcard .foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 12px 8px; }
-.idcard .foot .auth { color: #1e7d32; font-weight: 700; font-size: 12px; }
-.idcard .foot .brand { color: #8a8a8a; font-size: 9.5px; font-weight: 600; }
-
-/* Narrow phones: shrink the band emblem, photo and QR so the whole card
-   stays inside its border (the info column flexes and wraps). */
-@media (max-width: 420px) {
-  .idcard .head { padding: 7px 9px; gap: 8px; }
-  .idcard .head .emblem { width: 38px; height: 38px; }
-  .idcard .head .t1 { font-size: 13px; }
-  .idcard .head .t2 { font-size: 10.5px; }
-  .idcard .body { gap: 8px; padding: 10px 9px 8px; }
-  .idcard .photo { width: 60px; height: 78px; font-size: 21px; }
-  .idcard .info .nm { font-size: 17px; }
-  .idcard .info .v { font-size: 13px; }
-  .idcard .qr img { width: 25vw; max-width: 84px; }
-  .idcard .wm { width: 120px; height: 120px; }
-}
+.idcard .qr { flex: 0 0 auto; position: relative; display: flex; align-items: center; justify-content: center; }
+.idcard .qr img { width: 25cqw; height: 25cqw; }
+.idcard .foot { flex: 0 0 auto; display: flex; justify-content: space-between; align-items: flex-end; gap: 2cqw; padding: 0 3cqw 2.2cqw; }
+.idcard .foot .auth { color: #1e7d32; font-weight: 700; font-size: 3.4cqw; white-space: nowrap; }
+.idcard .foot .sign { display: block; width: 24cqw; flex: 0 0 auto; }
+.idcard .foot .sign svg { display: block; width: 100%; height: auto; }
 .badge-shift { background: var(--maroon); color: #fff; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
 .cards-grid { display: flex; flex-wrap: wrap; gap: 16px; }
 
