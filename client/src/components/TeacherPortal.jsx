@@ -3,6 +3,10 @@ import jsQR from 'jsqr';
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, downloadCsv } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
+import {
+  I, HeroRow, StatCard, AttendanceChart, QuickActions, TodayLectures, RecentActivity,
+  fetchDailySeries, weekDates, monthDates, todayLocal, lectureProgress, relDay,
+} from './Dashboard.jsx';
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -73,40 +77,213 @@ function ScopeFilters({ data, scope, setScope, includeSubject, allowAll }) {
 }
 
 /* ------------------------------ Dashboard ------------------------------ */
-export function Dashboard({ data }) {
+/* Mockup-style home for staff: personalised hero + live clock, real-data
+   stat cards, daily present-% chart, quick actions, today's lectures and
+   a recent-activity feed. The previous scope-filter overview (department /
+   subject tables) is kept below as the "College Overview" section.
+   Admin passes teacher=null (whole college); a teacher sees his own day. */
+export function Dashboard({ data, teacher = null, goTo }) {
+  const isAdmin = !teacher;
   const [scope, setScope] = useState({ department: '', session: '', shift: '', subject: '' });
   const [ov, setOv] = useState(null);
+  const [ovAll, setOvAll] = useState(null);
+  const [absentToday, setAbsentToday] = useState(0);
+  const [todayLecs, setTodayLecs] = useState([]);
+  const [series, setSeries] = useState([]);
+  const [range, setRange] = useState('week');
+  const [activity, setActivity] = useState([]);
+
   useEffect(() => {
     const q = new URLSearchParams(scope).toString();
     api.get(`/api/overview?${q}`).then(setOv).catch(() => setOv(null));
   }, [scope.department, scope.session, scope.shift, scope.subject]);
-  if (!ov) return <div className="card">Loading…</div>;
+
+  useEffect(() => {
+    api.get('/api/overview').then(setOvAll).catch(() => {});
+    api.get('/api/reports/absent-today').then((r) => setAbsentToday((r.absent || []).length)).catch(() => {});
+    api.get(`/api/reports/register?date=${todayLocal()}`).then((r) => {
+      let lectures = r.lectures || [];
+      if (teacher) lectures = lectures.filter((l) => l.teacherId === teacher.teacherId);
+      setTodayLecs(lectures);
+    }).catch(() => {});
+  }, [teacher, data]);
+
+  useEffect(() => {
+    fetchDailySeries(range === 'week' ? weekDates() : monthDates(), teacher ? teacher.teacherId : null)
+      .then(setSeries).catch(() => setSeries([]));
+  }, [range, teacher, data]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const items = [];
+      try {
+        const r = await api.get('/api/leaves');
+        (r.leaves || []).slice()
+          .sort((a, b) => String(b.signedAt || b.appliedOn || '').localeCompare(String(a.signedAt || a.appliedOn || '')))
+          .slice(0, 4)
+          .forEach((l) => items.push({
+            id: `lv-${l.id}`,
+            color: l.status === 'Pending' ? 'gold' : l.status === 'Approved' ? 'green' : 'red',
+            icon: I.send(16),
+            text: `${l.studentName} — leave ${String(l.status).toLowerCase()}`,
+            sub: `${relDay(l.signedAt || (l.appliedOn ? `${l.appliedOn}T09:00:00` : ''))} • ${l.leaveType} • ${l.reason}`,
+            ts: new Date(l.signedAt || l.appliedOn || 0).getTime() || 0,
+          }));
+      } catch { /* leaves feed is optional */ }
+      if (isAdmin) {
+        const label = {
+          'attendance-correction': 'Attendance corrected',
+          'card-reissue': 'Card reissued',
+          'student-deactivate': 'Student deactivated',
+          'student-reactivate': 'Student reactivated',
+        };
+        try {
+          const r = await api.get('/api/audit');
+          (r.audit || []).slice(0, 3).forEach((a) => items.push({
+            id: `au-${a.id}`, color: 'navy', icon: I.info(16),
+            text: `${label[a.type] || a.type}${a.studentName ? ` — ${a.studentName}` : ''}`,
+            sub: `${relDay(a.at)}${a.actorName ? ` • by ${a.actorName}` : ''}`,
+            ts: new Date(a.at).getTime() || 0,
+          }));
+        } catch { /* audit feed is admin-only and optional */ }
+      }
+      todayLecs.forEach((l) => {
+        const p = lectureProgress(l);
+        if (p.marked > 0) items.push({
+          id: `lec-${l.id}`, color: p.status === 'Completed' ? 'teal' : 'navy', icon: I.checkCircle(16),
+          text: `${l.subject} — ${p.present}/${p.total} present`,
+          sub: `Today • ${l.teacherName || ''} • ${p.status}`,
+          ts: 0,
+        });
+      });
+      items.sort((a, b) => b.ts - a.ts);
+      if (!cancelled) setActivity(items.slice(0, 6));
+    })();
+    return () => { cancelled = true; };
+  }, [todayLecs, isAdmin]);
+
+  const lectureRows = todayLecs.map((l) => ({ ...l, ...lectureProgress(l) }));
+  const classStudents = new Set();
+  let presentToday = 0;
+  todayLecs.forEach((l) => (l.roster || []).forEach((s) => {
+    classStudents.add(s.id);
+    if (s.status === 'Present') presentToday++;
+  }));
+  const seriesPresent = series.reduce((a, d) => a + d.present, 0);
+  const seriesMarked = series.reduce((a, d) => a + d.marked, 0);
+  const myRate = seriesMarked ? `${Math.round((seriesPresent / seriesMarked) * 1000) / 10}%` : '–';
+
+  const quick = [
+    { label: 'Scan Student Card', icon: I.qr(26), onClick: () => goTo && goTo('scanner') },
+    { label: 'Add Student', icon: I.userPlus(26), onClick: () => goTo && goTo('register', isAdmin ? { kind: 'student' } : null) },
+    { label: 'Create Report', icon: I.chart(26), onClick: () => goTo && goTo('reports') },
+    { label: 'Leave Requests', icon: I.calendar(26), onClick: () => goTo && goTo('leaves') },
+  ];
+
   return (
     <div>
+      <HeroRow
+        heading={isAdmin ? <>Welcome to <span>RollSync</span></> : <>Welcome back, <span>{teacher.name}</span></>}
+        showReports goTo={goTo}
+      />
+      <div className="stat-row">
+        {isAdmin ? (
+          <>
+            <StatCard color="navy" icon={I.users(26)} label="Total Students" value={ovAll ? ovAll.counts.students : '–'} />
+            <StatCard color="green" icon={I.cap(26)} label="Total Teachers" value={ovAll ? ovAll.counts.teachers : '–'} />
+            <StatCard color="red" icon={I.xCircle(26)} label="Absent Today" value={absentToday} />
+            <StatCard color="gold" icon={I.checkCircle(26)} label="Attendance Rate" value={ovAll ? `${ovAll.overall.percentage}%` : '–'} />
+          </>
+        ) : (
+          <>
+            <StatCard color="navy" icon={I.clock(26)} label="My Lectures Today" value={todayLecs.length} />
+            <StatCard color="green" icon={I.users(26)} label="Students in My Classes" value={classStudents.size} />
+            <StatCard color="teal" icon={I.checkCircle(26)} label="Present Today" value={presentToday} />
+            <StatCard color="gold" icon={I.chart(26)} label={`My Attendance Rate (${range === 'week' ? 'This Week' : 'This Month'})`} value={myRate} />
+          </>
+        )}
+      </div>
+      <div className="dash-mid">
+        <AttendanceChart
+          series={series}
+          tabs={[{ key: 'week', label: 'This Week' }, { key: 'month', label: 'This Month' }]}
+          activeTab={range}
+          onTabChange={setRange}
+          emptyText="No marked attendance in this range yet — the chart fills in as lectures are marked."
+        />
+        <QuickActions items={quick} />
+      </div>
+      <div className="dash-low">
+        <TodayLectures lectures={lectureRows} onViewAll={() => goTo && goTo('lectures')} />
+        <RecentActivity items={activity} onViewAll={() => goTo && goTo(isAdmin ? 'settings' : 'leaves')} />
+      </div>
+
       <div className="card">
-        <h3>Dashboard</h3>
+        <h3>College Overview</h3>
         <ScopeFilters data={data} scope={scope} setScope={setScope} includeSubject allowAll />
       </div>
-      <div className="grid stats">
-        <div className="stat"><div className="num">{ov.counts.students}</div><div className="lbl">Students</div></div>
-        <div className="stat"><div className="num">{ov.counts.teachers}</div><div className="lbl">Teachers</div></div>
-        <div className="stat"><div className="num">{ov.counts.subjects}</div><div className="lbl">Subjects</div></div>
-        <div className="stat"><div className="num">{ov.counts.todayLectures}</div><div className="lbl">Lectures Today</div></div>
-        <div className="stat"><div className="num">{ov.today.percentage}%</div><div className="lbl">Present Today</div></div>
-        <div className="stat"><div className="num">{ov.overall.percentage}%</div><div className="lbl">Overall Attendance</div></div>
-      </div>
-      <div className="grid two" style={{ marginTop: 14 }}>
-        <div className="card">
-          <h3>Department-wise Attendance</h3>
-          <table><thead><tr><th>Department</th><th>Lectures</th><th>Present</th><th>%</th></tr></thead>
-            <tbody>{ov.byDepartment.map((d) => <tr key={d.name}><td>{d.name}</td><td>{d.lectures}</td><td>{d.present}/{d.total}</td><td><b>{d.percentage}%</b></td></tr>)}</tbody></table>
+      {!ov ? <div className="card">Loading…</div> : (
+        <>
+          <div className="grid stats">
+            <div className="stat"><div className="num">{ov.counts.students}</div><div className="lbl">Students</div></div>
+            <div className="stat"><div className="num">{ov.counts.teachers}</div><div className="lbl">Teachers</div></div>
+            <div className="stat"><div className="num">{ov.counts.subjects}</div><div className="lbl">Subjects</div></div>
+            <div className="stat"><div className="num">{ov.counts.todayLectures}</div><div className="lbl">Lectures Today</div></div>
+            <div className="stat"><div className="num">{ov.today.percentage}%</div><div className="lbl">Present Today</div></div>
+            <div className="stat"><div className="num">{ov.overall.percentage}%</div><div className="lbl">Overall Attendance</div></div>
+          </div>
+          <div className="grid two" style={{ marginTop: 14 }}>
+            <div className="card">
+              <h3>Department-wise Attendance</h3>
+              <table><thead><tr><th>Department</th><th>Lectures</th><th>Present</th><th>%</th></tr></thead>
+                <tbody>{ov.byDepartment.map((d) => <tr key={d.name}><td>{d.name}</td><td>{d.lectures}</td><td>{d.present}/{d.total}</td><td><b>{d.percentage}%</b></td></tr>)}</tbody></table>
+            </div>
+            <div className="card">
+              <h3>Subject-wise Attendance</h3>
+              <table><thead><tr><th>Subject</th><th>Lectures</th><th>Present</th><th>%</th></tr></thead>
+                <tbody>{ov.bySubject.map((d) => <tr key={d.name}><td>{d.name}</td><td>{d.lectures}</td><td>{d.present}/{d.total}</td><td><b>{d.percentage}%</b></td></tr>)}</tbody></table>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------ Lectures ------------------------------ */
+/* Read-only lecture list for one date (from the real register data).
+   Teachers see only their own lectures; the Super Admin sees all. */
+export function LecturesView({ teacher = null }) {
+  const [date, setDate] = useState(todayLocal());
+  const [lectures, setLectures] = useState(null);
+  useEffect(() => {
+    setLectures(null);
+    api.get(`/api/reports/register?date=${date}`).then((r) => {
+      let ls = r.lectures || [];
+      if (teacher) ls = ls.filter((l) => l.teacherId === teacher.teacherId);
+      setLectures(ls);
+    }).catch(() => setLectures([]));
+  }, [date, teacher]);
+  const rows = (lectures || []).map((l) => ({ ...l, ...lectureProgress(l) }));
+  return (
+    <div>
+      <div className="card" style={{ marginBottom: 16 }}>
+        <h3>{teacher ? 'My Lectures' : 'Lectures'}</h3>
+        <div className="row">
+          <div style={{ maxWidth: 220 }}>
+            <label>Date</label>
+            <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+          </div>
         </div>
-        <div className="card">
-          <h3>Subject-wise Attendance</h3>
-          <table><thead><tr><th>Subject</th><th>Lectures</th><th>Present</th><th>%</th></tr></thead>
-            <tbody>{ov.bySubject.map((d) => <tr key={d.name}><td>{d.name}</td><td>{d.lectures}</td><td>{d.present}/{d.total}</td><td><b>{d.percentage}%</b></td></tr>)}</tbody></table>
-        </div>
+        <p className="muted" style={{ marginTop: 8 }}>
+          A lecture appears here once its class roster has been opened for marking.
+          Status follows marking progress: Upcoming (nothing marked), Ongoing (partly marked), Completed (whole class marked).
+        </p>
       </div>
+      {lectures === null
+        ? <div className="card">Loading…</div>
+        : <TodayLectures lectures={rows} title={`Lectures — ${date}`} />}
     </div>
   );
 }
@@ -240,11 +417,27 @@ export function CsvImport({ data, refresh, onDone }) {
 }
 
 /* ------------------------------ Register ------------------------------- */
-export function Register({ data, refresh, role = 'teacher' }) {
+export function Register({ data, refresh, role = 'teacher', preset = null }) {
   const [kind, setKind] = useState('student');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
+  const [filter, setFilter] = useState('');
   const [form, setForm] = useState({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, session: '', shift: '', teacherId: '', password: '' });
+
+  /* Shell navigation presets: the sidebar's Students/Subjects items and the
+     topbar search land here with a form kind and/or a student-list filter. */
+  useEffect(() => {
+    if (!preset) return;
+    if (preset.kind) setKind(preset.kind);
+    if (preset.search !== undefined) setFilter(preset.search || '');
+  }, [preset]);
+
+  const shownStudents = data.students.filter((s) => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return true;
+    return [s.name, s.collegeRoll, s.gcRoll, s.phone, s.department, s.program, s.session]
+      .some((v) => String(v || '').toLowerCase().includes(q));
+  });
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   const deptOptions = useMemo(() => [...new Set([...DEPARTMENTS, ...data.students.map((s) => s.department), ...data.teachers.map((t) => t.department), ...data.subjects.map((s) => s.department)])], [data]);
   const programOptions = useMemo(() => [...new Set([...PROGRAMS, ...data.students.map((s) => s.program).filter(Boolean)])], [data]);
@@ -324,12 +517,18 @@ export function Register({ data, refresh, role = 'teacher' }) {
 
       {kind === 'student' && <CsvImport data={data} refresh={refresh} onDone={(m) => { setMsg(m); setErr(''); }} />}
 
-      <h3 style={{ marginTop: 22 }}>Registered Students — {data.students.length}</h3>
+      <h3 style={{ marginTop: 22 }}>Registered Students — {shownStudents.length}</h3>
+      {filter.trim() && (
+        <div className="filter-note">
+          <span className="chip none">Search: “{filter.trim()}” — {shownStudents.length} match{shownStudents.length === 1 ? '' : 'es'}</span>
+          <button type="button" className="btn small ghost" onClick={() => setFilter('')}>Clear search</button>
+        </div>
+      )}
       {isAdmin
         ? <p className="muted">Deactivate a student who has left the college: his record and attendance history are kept, but he can no longer be marked and his QR card stops working. You can reactivate him any time.</p>
         : <p className="muted">Only the Super Admin can deactivate or remove a student. If a student has left the college, please ask the Super Admin — his history is never deleted by teachers.</p>}
       <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Session</th><th>Shift</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead>
-        <tbody>{data.students.map((s) => (
+        <tbody>{shownStudents.map((s) => (
           <tr key={s.id} style={s.active === false ? { opacity: 0.65 } : {}}>
             <td><b>{s.name}</b><br /><span className="muted">{s.phone}</span></td>
             <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.session}</td><td>{s.shift}</td>
@@ -343,6 +542,7 @@ export function Register({ data, refresh, role = 'teacher' }) {
           </tr>))}
         </tbody></table>
       {data.students.length === 0 && <p className="muted">No students registered yet.</p>}
+      {data.students.length > 0 && shownStudents.length === 0 && <p className="muted">No students match that search.</p>}
     </div>
   );
 }
@@ -400,7 +600,7 @@ export function QrCards({ data, refresh }) {
 }
 
 /* ------------------------------- Scanner ------------------------------- */
-function Scanner({ data, teacher }) {
+export function Scanner({ data, teacher }) {
   const [scope, setScope] = useState({ department: teacher.department || '', session: '', shift: teacher.shift || '', subject: '' });
   const [roster, setRoster] = useState([]);
   const [status, setStatus] = useState('');
@@ -686,21 +886,16 @@ export function Leaves({ approverName = '' }) {
 }
 
 /* ------------------------------- Portal -------------------------------- */
-export default function TeacherPortal({ teacher, data, refresh }) {
-  const [tab, setTab] = useState('dashboard');
-  const tabs = [
-    ['dashboard', 'Dashboard'], ['register', 'Register'], ['cards', 'QR Cards'],
-    ['scanner', 'Scanner'], ['reports', 'Reports'], ['leaves', 'Leaves'],
-  ];
+/* Tab state lives in the app shell (sidebar navigation); this component
+   simply renders the view the shell selected. */
+export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard', preset = null, goTo }) {
   return (
     <div>
-      <div className="tabs no-print">
-        {tabs.map(([k, lbl]) => <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{lbl}</button>)}
-      </div>
-      {tab === 'dashboard' && <Dashboard data={data} />}
-      {tab === 'register' && <Register data={data} refresh={refresh} role="teacher" />}
+      {tab === 'dashboard' && <Dashboard data={data} teacher={teacher} goTo={goTo} />}
+      {tab === 'register' && <Register data={data} refresh={refresh} role="teacher" preset={preset} />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
       {tab === 'scanner' && <Scanner data={data} teacher={teacher} />}
+      {tab === 'lectures' && <LecturesView teacher={teacher} />}
       {tab === 'reports' && <Reports data={data} />}
       {tab === 'leaves' && <Leaves approverName={teacher.name} />}
     </div>

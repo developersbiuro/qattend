@@ -1,23 +1,74 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { api } from './api.js';
 import Login from './components/Login.jsx';
 import TeacherPortal from './components/TeacherPortal.jsx';
 import AdminPortal from './components/AdminPortal.jsx';
 import StudentPortal from './components/StudentPortal.jsx';
+import { I } from './components/Dashboard.jsx';
+import { COLLEGE_EMBLEM } from './assets/collegeEmblem.js';
+import { COLLEGE_BUILDING } from './assets/collegeBuilding.js';
 
 const KEY = 'qattend_session';
+
+/* Sidebar navigation per role. `tab` is the portal view key; `kind` presets
+   the Register form (Students vs Subjects share the Register view). */
+const NAV = {
+  admin: [
+    { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
+    { id: 'scanner', tab: 'scanner', label: 'Mark Attendance', icon: 'check' },
+    { id: 'teachers', tab: 'teachers', label: 'Teachers', icon: 'users' },
+    { id: 'students', tab: 'register', kind: 'student', label: 'Students', icon: 'userPlus' },
+    { id: 'subjects', tab: 'register', kind: 'subject', label: 'Subjects', icon: 'book' },
+    { id: 'lectures', tab: 'lectures', label: 'Lectures', icon: 'clock' },
+    { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
+    { id: 'leaves', tab: 'leaves', label: 'Leave Requests', icon: 'send', badge: 'pendingLeaves' },
+    { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
+    { id: 'settings', tab: 'settings', label: 'Settings', icon: 'sliders' },
+  ],
+  teacher: [
+    { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
+    { id: 'scanner', tab: 'scanner', label: 'Mark Attendance', icon: 'check' },
+    { id: 'register', tab: 'register', label: 'Register', icon: 'userPlus' },
+    { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
+    { id: 'lectures', tab: 'lectures', label: 'My Lectures', icon: 'clock' },
+    { id: 'leaves', tab: 'leaves', label: 'Leaves', icon: 'send', badge: 'pendingLeaves' },
+    { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
+  ],
+  student: [
+    { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
+    { id: 'card', tab: 'card', label: 'My QR Card', icon: 'idCard' },
+    { id: 'attendance', tab: 'attendance', label: 'My Attendance', icon: 'list' },
+    { id: 'apply', tab: 'apply', label: 'Apply Leave', icon: 'file' },
+    { id: 'myleaves', tab: 'leaves', label: 'My Leaves', icon: 'send' },
+  ],
+};
+
+const initials = (name) => String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
 
 export default function App() {
   const [session, setSession] = useState(() => {
     try { return JSON.parse(localStorage.getItem(KEY)) || null; } catch { return null; }
   });
   const [data, setData] = useState({ students: [], teachers: [], subjects: [] });
+  const [nav, setNav] = useState({ tab: 'dashboard', preset: null });
+  const [drawer, setDrawer] = useState(false);
+  const [pendingLeaves, setPendingLeaves] = useState(0);
+  const [query, setQuery] = useState('');
 
-  const refresh = () => api.get('/api/bootstrap').then(setData).catch(() => {});
-  useEffect(() => { if (session) refresh(); }, [session]);
+  const refresh = useCallback(() => api.get('/api/bootstrap').then(setData).catch(() => {}), []);
+  useEffect(() => { if (session) refresh(); }, [session, refresh]);
+
+  const loadPending = useCallback(() => {
+    if (!session || session.type === 'student') { setPendingLeaves(0); return; }
+    api.get('/api/leaves')
+      .then((r) => setPendingLeaves((r.leaves || []).filter((l) => l.status === 'Pending').length))
+      .catch(() => {});
+  }, [session]);
+  useEffect(loadPending, [loadPending, data, nav.tab]);
 
   function onLogin(s) {
     localStorage.setItem(KEY, JSON.stringify(s));
+    setNav({ tab: 'dashboard', preset: null });
     setSession(s);
   }
   function logout() {
@@ -28,23 +79,94 @@ export default function App() {
   if (!session) return <Login onLogin={onLogin} />;
 
   const who = session.type === 'teacher' ? session.teacher : session.type === 'admin' ? session.admin : session.student;
-  const roleLabel = session.type === 'teacher' ? `Teacher • ${who.teacherId}` : session.type === 'admin' ? 'Super Admin — Full Control' : `Student • ${who.collegeRoll}`;
+  const roleLabel = session.type === 'teacher' ? `Teacher • ${who.teacherId}` : session.type === 'admin' ? 'Super Admin' : `Student • ${who.collegeRoll}`;
+  const items = NAV[session.type] || [];
+
+  const goTo = (tab, preset = null) => {
+    setNav({ tab, preset });
+    setDrawer(false);
+    window.scrollTo({ top: 0 });
+  };
+  const isActive = (item) => item.tab === nav.tab && (item.kind || null) === ((nav.preset && nav.preset.kind) || null);
+
+  function submitSearch(e) {
+    e.preventDefault();
+    const q = query.trim();
+    if (!q || session.type === 'student') return;
+    goTo('register', { kind: 'student', search: q });
+  }
+
   return (
-    <div>
-      <div className="topbar no-print">
-        <div>
-          <div className="brand">Roll<span>Sync</span></div>
-          <div className="sub">Smart Attendance System — Govt. Graduate College Samanabad, Faisalabad</div>
+    <div className="shell">
+      {drawer && <div className="drawer-overlay no-print" onClick={() => setDrawer(false)} />}
+      <aside className={`sidebar no-print ${drawer ? 'open' : ''}`}>
+        <div className="side-head">
+          <div className="side-crest"><img src={COLLEGE_EMBLEM} alt="College emblem" /></div>
+          <div className="side-brand">Roll<span>Sync</span></div>
+          <div className="side-tag">College Smart<br />Attendance System</div>
         </div>
-        <div style={{ textAlign: 'right' }}>
-          <div><b>{who.name}</b> <span className="sub">({roleLabel})</span></div>
-          <button className="btn small amber" style={{ marginTop: 4 }} onClick={logout}>Logout</button>
+        <nav className="side-nav">
+          {items.map((item) => (
+            <button key={item.id} className={`side-item ${isActive(item) ? 'active' : ''}`}
+              onClick={() => goTo(item.tab, item.kind ? { kind: item.kind } : null)}>
+              <span className="side-ic">{I[item.icon](20)}</span>
+              <span>{item.label}</span>
+              {item.badge === 'pendingLeaves' && pendingLeaves > 0 && <span className="side-badge">{pendingLeaves}</span>}
+            </button>
+          ))}
+        </nav>
+        <div className="side-foot">
+          <div className="side-photo">
+            <img src={COLLEGE_BUILDING} alt="" />
+            <span className="cap">{I.pin(14)} GGC Samanabad, Faisalabad</span>
+          </div>
         </div>
-      </div>
-      <div className="container">
-        {session.type === 'teacher' && <TeacherPortal teacher={session.teacher} data={data} refresh={refresh} />}
-        {session.type === 'admin' && <AdminPortal data={data} refresh={refresh} />}
-        {session.type === 'student' && <StudentPortal student={session.student} />}
+      </aside>
+
+      <div className="main">
+        <header className="topbar2 no-print">
+          <button className="iconbtn hamb" onClick={() => setDrawer(true)} aria-label="Open menu">{I.menu(20)}</button>
+          {session.type !== 'student' ? (
+            <form className="searchbox" onSubmit={submitSearch} role="search">
+              {I.search(18)}
+              <input value={query} onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search students, teachers, or courses…" aria-label="Search students" />
+            </form>
+          ) : (
+            <div className="brand" style={{ fontWeight: 800, color: 'var(--navy)', fontSize: 18 }}>
+              Roll<span style={{ color: 'var(--gold)' }}>Sync</span>
+            </div>
+          )}
+          <div className="top-actions">
+            <button className="iconbtn" aria-label="Notifications"
+              onClick={() => goTo('leaves')}>
+              {I.bell(19)}
+              {pendingLeaves > 0 && <span className="n-badge">{pendingLeaves}</span>}
+            </button>
+            <div className="userchip">
+              <span className="avatar">{initials(who.name)}</span>
+              <span className="u-meta">
+                <div className="u-name">{who.name}</div>
+                <div className="u-role">{roleLabel}</div>
+              </span>
+            </div>
+            <button className="iconbtn" onClick={logout} aria-label="Logout" title="Logout">{I.logout(19)}</button>
+          </div>
+        </header>
+
+        <div className="page">
+          {session.type === 'teacher' && (
+            <TeacherPortal teacher={session.teacher} data={data} refresh={refresh}
+              tab={nav.tab} preset={nav.preset} goTo={goTo} />
+          )}
+          {session.type === 'admin' && (
+            <AdminPortal data={data} refresh={refresh}
+              tab={nav.tab} preset={nav.preset} goTo={goTo} />
+          )}
+          {session.type === 'student' && (
+            <StudentPortal student={session.student} tab={nav.tab} goTo={goTo} />
+          )}
+        </div>
       </div>
     </div>
   );

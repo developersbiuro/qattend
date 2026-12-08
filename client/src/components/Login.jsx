@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { api } from '../api.js';
+import { COLLEGE_EMBLEM } from '../assets/collegeEmblem.js';
 
 export default function Login({ onLogin }) {
   const [mode, setMode] = useState('teacher');
@@ -37,6 +38,7 @@ export default function Login({ onLogin }) {
     <div className="login-wrap">
       <form className="login-card" onSubmit={submit}>
         <div className="logo">
+          <img className="emblem-img" src={COLLEGE_EMBLEM} alt="College emblem" />
           <div className="q">Roll<span>Sync</span></div>
           <div className="muted">Smart Attendance System</div>
           <div className="muted">Government Graduate College Samanabad, Faisalabad</div>

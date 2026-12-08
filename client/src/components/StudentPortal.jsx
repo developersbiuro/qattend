@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { api, DEPARTMENTS, SESSIONS, LEAVE_REASONS, SEMESTERS } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
+import { I, HeroRow, StatCard, AttendanceChart, QuickActions, RecentActivity } from './Dashboard.jsx';
 
 function Calendar({ history }) {
   const [cursor, setCursor] = useState(() => {
@@ -58,7 +59,9 @@ function Calendar({ history }) {
   );
 }
 
-export default function StudentPortal({ student }) {
+/* Student portal — tab state lives in the app shell (sidebar navigation):
+   dashboard / card / attendance / apply / leaves. */
+export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
   const [sum, setSum] = useState(null);
   const blankLeave = () => ({
     fromDate: '', toDate: '', leaveType: 'Casual Leave',
@@ -94,6 +97,55 @@ export default function StudentPortal({ student }) {
   });
   const dates = Object.keys(byDate).sort().reverse();
 
+  /* Own daily present-% for the last 5 class days with marked lectures. */
+  const mySeries = Object.keys(byDate).sort()
+    .map((date) => {
+      const day = byDate[date].filter((l) => l.status !== 'Not Marked');
+      if (!day.length) return null;
+      const present = day.filter((l) => l.status === 'Present' || l.status === 'Leave').length;
+      const d = new Date(`${date}T12:00:00`);
+      return {
+        date,
+        present,
+        marked: day.length,
+        pct: Math.round((present / day.length) * 1000) / 10,
+        l1: d.toLocaleDateString('en', { weekday: 'short' }),
+        l2: `(${d.toLocaleDateString('en', { month: 'short' })} ${d.getDate()})`,
+      };
+    })
+    .filter(Boolean)
+    .slice(-5);
+
+  const absentCount = Math.max(0, sum.overall.total - sum.overall.present - (sum.overall.leave || 0));
+
+  const activity = [];
+  sum.history
+    .filter((l) => l.status !== 'Not Marked')
+    .slice()
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+    .slice(0, 4)
+    .forEach((l) => activity.push({
+      id: `h-${l.id}`,
+      color: l.status === 'Present' ? 'teal' : l.status === 'Absent' ? 'red' : 'gold',
+      icon: l.status === 'Present' ? I.checkCircle(16) : l.status === 'Absent' ? I.xCircle(16) : I.send(16),
+      text: `Marked ${l.status} — ${l.subject}`,
+      sub: `${l.date} • ${l.teacherName || ''}`,
+      ts: new Date(`${l.date}T12:00:00`).getTime(),
+    }));
+  (sum.leaves || []).slice()
+    .sort((a, b) => String(b.signedAt || b.appliedOn || '').localeCompare(String(a.signedAt || a.appliedOn || '')))
+    .slice(0, 3)
+    .forEach((l) => activity.push({
+      id: `lv-${l.id}`,
+      color: l.status === 'Pending' ? 'gold' : l.status === 'Approved' ? 'green' : 'red',
+      icon: I.send(16),
+      text: `Leave ${String(l.status).toLowerCase()} — ${l.leaveType || 'Leave'}`,
+      sub: `${l.fromDate} → ${l.toDate} • ${l.reason}`,
+      ts: new Date(l.signedAt || l.appliedOn || 0).getTime() || 0,
+    }));
+  activity.sort((a, b) => b.ts - a.ts);
+  const recentActivity = activity.slice(0, 6);
+
   async function applyLeave(e) {
     e.preventDefault();
     setMsg(''); setErr('');
@@ -105,12 +157,63 @@ export default function StudentPortal({ student }) {
     } catch (ex) { setErr(ex.message); }
   }
 
+  const quick = [
+    { label: 'My QR Card', icon: I.idCard(26), onClick: () => goTo && goTo('card') },
+    { label: 'Apply Leave', icon: I.file(26), onClick: () => goTo && goTo('apply') },
+    { label: 'My Attendance', icon: I.list(26), onClick: () => goTo && goTo('attendance') },
+    { label: 'My Leaves', icon: I.send(26), onClick: () => goTo && goTo('leaves') },
+  ];
+
   return (
     <div>
       {sum.student.active === false && (
         <div className="error">Your student account is currently <b>deactivated</b>. You can still view your record and history, but your QR card will not mark attendance. Please contact the college office or the Super Admin.</div>
       )}
-      <div className="grid two">
+
+      {tab === 'dashboard' && (
+        <div>
+          <HeroRow heading={<>Welcome back, <span>{sum.student.name}</span></>} goTo={goTo} />
+          <div className="stat-row">
+            <StatCard color="gold" icon={I.checkCircle(26)} label="My Attendance" value={`${sum.overall.percentage}%`} />
+            <StatCard color="teal" icon={I.check(26)} label="Present Lectures" value={sum.overall.present} />
+            <StatCard color="red" icon={I.xCircle(26)} label="Absent Lectures" value={absentCount} />
+            <StatCard color="navy" icon={I.book(26)} label="Total Lectures" value={sum.overall.total} />
+          </div>
+          <div className="dash-mid">
+            <AttendanceChart
+              series={mySeries}
+              emptyText="No marked lectures yet — your chart appears once your attendance starts being marked."
+            />
+            <QuickActions items={quick} />
+          </div>
+          <div className="dash-low">
+            <div className="card dash-card">
+              <div className="dash-head">
+                <h3><span className="dash-ic">{I.book(20)}</span> Today's Lectures</h3>
+                <button className="link-btn" onClick={() => goTo && goTo('attendance')}>View All →</button>
+              </div>
+              {sum.todayLectures.length === 0 && <p className="muted">No lectures recorded today for your class.</p>}
+              {sum.todayLectures.map((l) => (
+                <div className="roster-item" key={l.id}>
+                  <div><b>{l.subject}</b><br /><span className="muted">{l.teacherName}</span></div>
+                  <span className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.status}</span>
+                </div>
+              ))}
+            </div>
+            <RecentActivity items={recentActivity} onViewAll={() => goTo && goTo('attendance')} />
+          </div>
+          <div className="card">
+            <h3>Subject-wise Attendance</h3>
+            <table><thead><tr><th>Subject</th><th>Present</th><th>%</th></tr></thead>
+              <tbody>{sum.subjects.map((s) => (
+                <tr key={s.name}><td>{s.name}</td><td>{s.present}/{s.total}</td>
+                  <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
+              </tbody></table>
+          </div>
+        </div>
+      )}
+
+      {tab === 'card' && (
         <div>
           <h3>My QR ID Card</h3>
           <div className={printLeaveId ? '' : 'print-area'}>
@@ -119,13 +222,11 @@ export default function StudentPortal({ student }) {
           <button className="btn amber no-print" style={{ marginTop: 10 }} onClick={printCard}>🖨 Print My ID Card</button>
           <p className="muted" style={{ marginTop: 8 }}>Show this card to your teacher — scanning it marks your attendance for that lecture. You can also print it and keep the paper copy in your pocket.</p>
         </div>
+      )}
+
+      {tab === 'attendance' && (
         <div>
-          <div className="grid stats">
-            <div className="stat"><div className="num">{sum.overall.percentage}%</div><div className="lbl">My Attendance</div></div>
-            <div className="stat"><div className="num">{sum.overall.present}</div><div className="lbl">Present Lectures</div></div>
-            <div className="stat"><div className="num">{sum.overall.total}</div><div className="lbl">Total Lectures</div></div>
-          </div>
-          <div className="card" style={{ marginTop: 14 }}>
+          <div className="card">
             <h3>Subject-wise Attendance</h3>
             <table><thead><tr><th>Subject</th><th>Present</th><th>%</th></tr></thead>
               <tbody>{sum.subjects.map((s) => (
@@ -133,102 +234,93 @@ export default function StudentPortal({ student }) {
                   <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
               </tbody></table>
           </div>
+          <Calendar history={sum.history} />
           <div className="card">
-            <h3>Today's Lectures</h3>
-            {sum.todayLectures.length === 0 && <p className="muted">No lectures recorded today for your class.</p>}
-            {sum.todayLectures.map((l) => (
-              <div className="roster-item" key={l.id}>
-                <div><b>{l.subject}</b><br /><span className="muted">{l.teacherName}</span></div>
-                <span className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.status}</span>
+            <h3>History (lecture-by-lecture)</h3>
+            {dates.map((d) => (
+              <div key={d} style={{ marginBottom: 10 }}>
+                <b>{d}</b>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                  {byDate[d].map((l) => (
+                    <span key={l.id} className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.subject}: {l.status}</span>
+                  ))}
+                </div>
               </div>
             ))}
           </div>
         </div>
-      </div>
+      )}
 
-      <Calendar history={sum.history} />
-
-      <div className="grid two">
+      {tab === 'apply' && (
         <div className="card">
-          <h3>History (lecture-by-lecture)</h3>
-          {dates.map((d) => (
-            <div key={d} style={{ marginBottom: 10 }}>
-              <b>{d}</b>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
-                {byDate[d].map((l) => (
-                  <span key={l.id} className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.subject}: {l.status}</span>
-                ))}
+          <h3>Leave Application</h3>
+          <p className="muted" style={{ marginBottom: 8 }}>
+            <b>{sum.student.name}</b> • College Roll {sum.student.collegeRoll} • GC Roll {sum.student.gcRoll}<br />
+            {sum.student.department} • Session {sum.student.session} • {sum.student.shift} Shift
+          </p>
+          {msg && <div className="success">{msg}</div>}
+          {err && <div className="error">{err}</div>}
+          <form onSubmit={applyLeave}>
+            <div className="row">
+              <div><label>Department</label>
+                <select value={leave.department} onChange={(e) => setLeave({ ...leave, department: e.target.value })} required>
+                  {deptOptions.map((d) => <option key={d} value={d}>{d}</option>)}
+                </select>
+              </div>
+              <div><label>Session</label>
+                <select value={leave.session} onChange={(e) => setLeave({ ...leave, session: e.target.value })} required>
+                  {sessionOptions.map((s) => <option key={s} value={s}>{s}</option>)}
+                </select>
+              </div>
+              <div><label>Semester</label>
+                <select value={leave.semester} onChange={(e) => setLeave({ ...leave, semester: e.target.value })} required>
+                  <option value="" disabled>Select Semester</option>
+                  {SEMESTERS.map((s) => <option key={s} value={s}>{s}</option>)}
+                </select>
               </div>
             </div>
+            <label>Leave Type</label>
+            <select value={leave.leaveType} onChange={(e) => setLeave({ ...leave, leaveType: e.target.value })} required>
+              {['Sick Leave', 'Casual Leave', 'Emergency Leave', 'Other'].map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+            <div className="row">
+              <div><label>From Date</label><input type="date" value={leave.fromDate} onChange={(e) => setLeave({ ...leave, fromDate: e.target.value })} required /></div>
+              <div><label>To Date</label><input type="date" value={leave.toDate} onChange={(e) => setLeave({ ...leave, toDate: e.target.value })} required /></div>
+              <div><label>Total Days</label>
+                <input value={leave.fromDate && leave.toDate ? Math.max(0, Math.round((new Date(leave.toDate) - new Date(leave.fromDate)) / 86400000) + 1) : ''} placeholder="Auto" readOnly />
+              </div>
+            </div>
+            <label>Reason for Leave</label>
+            <select value={leave.reason} onChange={(e) => setLeave({ ...leave, reason: e.target.value })} required>
+              {LEAVE_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+            </select>
+            <label>Details (optional)</label>
+            <input value={leave.reasonDetail} onChange={(e) => setLeave({ ...leave, reasonDetail: e.target.value })} placeholder="Any extra detail about the reason…" />
+            <label>Contact Number (during leave)</label>
+            <input value={leave.contact} onChange={(e) => setLeave({ ...leave, contact: e.target.value })} required />
+            <p className="muted" style={{ marginTop: 6 }}>Date of Application: {new Date().toISOString().slice(0, 10)} — set automatically when you submit online, and your name ({student.name}) is applied as your electronic signature automatically. On the printed copy, the Date and Signature lines are left blank so you can write and sign by hand.</p>
+            <button className="btn amber" style={{ marginTop: 6 }}>Submit Application</button>
+          </form>
+        </div>
+      )}
+
+      {tab === 'leaves' && (
+        <div className="card">
+          <h3>My Leave Applications</h3>
+          {sum.leaves.map((l) => (
+            <div className="roster-item" key={l.id}>
+              <div><b>{l.leaveType || 'Leave'}</b> — {l.fromDate} → {l.toDate} ({l.totalDays || 1} day{(l.totalDays || 1) > 1 ? 's' : ''})<br />
+                <span className="muted">{l.reason}{l.reasonDetail ? ` — ${l.reasonDetail}` : ''}{l.semester ? ` • ${l.semester}` : ''}{l.decidedBy ? ` • Decided by: ${l.decidedBy}` : ''}</span></div>
+              <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <span className={`chip ${l.status === 'Approved' ? 'present' : l.status === 'Rejected' ? 'absent' : 'leave'}`}>{l.status}</span>
+                <button type="button" className="btn small no-print" onClick={() => printLeave(l.id)}>🖨 Print</button>
+              </span>
+            </div>
           ))}
+          {sum.leaves.length === 0 && <p className="muted">No applications yet.</p>}
         </div>
-        <div>
-          <div className="card">
-            <h3>Leave Application</h3>
-            <p className="muted" style={{ marginBottom: 8 }}>
-              <b>{sum.student.name}</b> • College Roll {sum.student.collegeRoll} • GC Roll {sum.student.gcRoll}<br />
-              {sum.student.department} • Session {sum.student.session} • {sum.student.shift} Shift
-            </p>
-            {msg && <div className="success">{msg}</div>}
-            {err && <div className="error">{err}</div>}
-            <form onSubmit={applyLeave}>
-              <div className="row">
-                <div><label>Department</label>
-                  <select value={leave.department} onChange={(e) => setLeave({ ...leave, department: e.target.value })} required>
-                    {deptOptions.map((d) => <option key={d} value={d}>{d}</option>)}
-                  </select>
-                </div>
-                <div><label>Session</label>
-                  <select value={leave.session} onChange={(e) => setLeave({ ...leave, session: e.target.value })} required>
-                    {sessionOptions.map((s) => <option key={s} value={s}>{s}</option>)}
-                  </select>
-                </div>
-                <div><label>Semester</label>
-                  <select value={leave.semester} onChange={(e) => setLeave({ ...leave, semester: e.target.value })} required>
-                    <option value="" disabled>Select Semester</option>
-                    {SEMESTERS.map((s) => <option key={s} value={s}>{s}</option>)}
-                  </select>
-                </div>
-              </div>
-              <label>Leave Type</label>
-              <select value={leave.leaveType} onChange={(e) => setLeave({ ...leave, leaveType: e.target.value })} required>
-                {['Sick Leave', 'Casual Leave', 'Emergency Leave', 'Other'].map((t) => <option key={t} value={t}>{t}</option>)}
-              </select>
-              <div className="row">
-                <div><label>From Date</label><input type="date" value={leave.fromDate} onChange={(e) => setLeave({ ...leave, fromDate: e.target.value })} required /></div>
-                <div><label>To Date</label><input type="date" value={leave.toDate} onChange={(e) => setLeave({ ...leave, toDate: e.target.value })} required /></div>
-                <div><label>Total Days</label>
-                  <input value={leave.fromDate && leave.toDate ? Math.max(0, Math.round((new Date(leave.toDate) - new Date(leave.fromDate)) / 86400000) + 1) : ''} placeholder="Auto" readOnly />
-                </div>
-              </div>
-              <label>Reason for Leave</label>
-              <select value={leave.reason} onChange={(e) => setLeave({ ...leave, reason: e.target.value })} required>
-                {LEAVE_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
-              </select>
-              <label>Details (optional)</label>
-              <input value={leave.reasonDetail} onChange={(e) => setLeave({ ...leave, reasonDetail: e.target.value })} placeholder="Any extra detail about the reason…" />
-              <label>Contact Number (during leave)</label>
-              <input value={leave.contact} onChange={(e) => setLeave({ ...leave, contact: e.target.value })} required />
-              <p className="muted" style={{ marginTop: 6 }}>Date of Application: {new Date().toISOString().slice(0, 10)} — set automatically when you submit online, and your name ({student.name}) is applied as your electronic signature automatically. On the printed copy, the Date and Signature lines are left blank so you can write and sign by hand.</p>
-              <button className="btn amber" style={{ marginTop: 6 }}>Submit Application</button>
-            </form>
-          </div>
-          <div className="card">
-            <h3>My Leave Applications</h3>
-            {sum.leaves.map((l) => (
-              <div className="roster-item" key={l.id}>
-                <div><b>{l.leaveType || 'Leave'}</b> — {l.fromDate} → {l.toDate} ({l.totalDays || 1} day{(l.totalDays || 1) > 1 ? 's' : ''})<br />
-                  <span className="muted">{l.reason}{l.reasonDetail ? ` — ${l.reasonDetail}` : ''}{l.semester ? ` • ${l.semester}` : ''}{l.decidedBy ? ` • Decided by: ${l.decidedBy}` : ''}</span></div>
-                <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <span className={`chip ${l.status === 'Approved' ? 'present' : l.status === 'Rejected' ? 'absent' : 'leave'}`}>{l.status}</span>
-                  <button type="button" className="btn small no-print" onClick={() => printLeave(l.id)}>🖨 Print</button>
-                </span>
-              </div>
-            ))}
-            {sum.leaves.length === 0 && <p className="muted">No applications yet.</p>}
-          </div>
-        </div>
-      </div>
+      )}
+
       {printLeaveId && sum.leaves.some((x) => x.id === printLeaveId) && (
         <div className="print-area print-leave-block">
           <LeaveLetter leave={sum.leaves.find((x) => x.id === printLeaveId)} />

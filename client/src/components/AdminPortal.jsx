@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
-import { Dashboard, Register, QrCards, Reports, Leaves } from './TeacherPortal.jsx';
+import { Dashboard, Register, QrCards, Reports, Leaves, Scanner, LecturesView } from './TeacherPortal.jsx';
 
 /* Super Admin: the audit trail — attendance corrections (with old/new
    status and the required reason), card reissues and student
@@ -92,17 +92,56 @@ function TeacherManagement({ data, refresh }) {
   );
 }
 
+/* Super Admin marking attendance: the same scanner console teachers use,
+   opened on behalf of a chosen teacher (lectures are recorded under that
+   teacher, exactly as when the teacher marks them himself). */
+function AdminScanner({ data }) {
+  const [teacherId, setTeacherId] = useState('');
+  const teacher = data.teachers.find((t) => t.teacherId === teacherId) || null;
+  return (
+    <div>
+      <div className="card" style={{ marginBottom: 16 }}>
+        <h3>Mark Attendance — Super Admin</h3>
+        <p className="muted">Choose the teacher whose lecture you are marking. The scanner console below is the teacher's own console — the lecture is recorded under the selected teacher.</p>
+        <div style={{ maxWidth: 340 }}>
+          <label>Teacher</label>
+          <select value={teacherId} onChange={(e) => setTeacherId(e.target.value)}>
+            <option value="">Select a teacher…</option>
+            {data.teachers.map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId}) — {t.department} • {t.shift}</option>)}
+          </select>
+        </div>
+      </div>
+      {teacher
+        ? <Scanner key={teacher.teacherId} data={data} teacher={teacher} />
+        : <div className="card"><p className="muted">Select a teacher above to open the scanner console.</p></div>}
+    </div>
+  );
+}
+
+/* Settings: demo-data reset + the audit log. */
+function Settings({ onReset, msg }) {
+  return (
+    <div>
+      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <div>
+          <h3 style={{ margin: 0 }}>Demo Data</h3>
+          <span className="muted">Restore the original demo seed — every registration, attendance record and leave added since will be lost.</span>
+        </div>
+        <button className="btn red" onClick={onReset}>↺ Reset Demo Data</button>
+      </div>
+      {msg && <div className="success">{msg}</div>}
+      <AuditLog />
+    </div>
+  );
+}
+
 /* Super Admin portal: everything a teacher sees (unrestricted — Dashboard and
    Reports already span all departments/sessions/shifts), plus teacher
-   management and the demo-data reset. */
-export default function AdminPortal({ data, refresh }) {
-  const [tab, setTab] = useState('dashboard');
+   management, the scanner, lectures and settings. Tab state lives in the
+   app shell (sidebar navigation). */
+export default function AdminPortal({ data, refresh, tab = 'dashboard', preset = null, goTo }) {
   const [epoch, setEpoch] = useState(0);
   const [msg, setMsg] = useState('');
-  const tabs = [
-    ['dashboard', 'Dashboard'], ['teachers', 'Teachers'], ['register', 'Register'],
-    ['cards', 'QR Cards'], ['reports', 'Reports'], ['leaves', 'Leaves'], ['audit', 'Audit Log'],
-  ];
 
   async function resetDemo() {
     if (!window.confirm('Reset ALL demo data back to the original seed?\n\nEvery registration, attendance record and leave added since will be lost.')) return;
@@ -113,27 +152,16 @@ export default function AdminPortal({ data, refresh }) {
   }
 
   return (
-    <div>
-      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-        <div>
-          <h3 style={{ margin: 0 }}>Super Admin — Whole College</h3>
-          <span className="muted">All departments, sessions, shifts, subjects and lectures — no restriction.</span>
-        </div>
-        <button className="btn red" onClick={resetDemo}>↺ Reset Demo Data</button>
-      </div>
-      {msg && <div className="success">{msg}</div>}
-      <div className="tabs no-print">
-        {tabs.map(([k, lbl]) => <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{lbl}</button>)}
-      </div>
-      <div key={epoch}>
-        {tab === 'dashboard' && <Dashboard data={data} />}
-        {tab === 'teachers' && <TeacherManagement data={data} refresh={refresh} />}
-        {tab === 'register' && <Register data={data} refresh={refresh} role="admin" />}
-        {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
-        {tab === 'reports' && <Reports data={data} />}
-        {tab === 'leaves' && <Leaves approverName="Super Admin" />}
-        {tab === 'audit' && <AuditLog />}
-      </div>
+    <div key={epoch}>
+      {tab === 'dashboard' && <Dashboard data={data} goTo={goTo} />}
+      {tab === 'scanner' && <AdminScanner data={data} />}
+      {tab === 'teachers' && <TeacherManagement data={data} refresh={refresh} />}
+      {tab === 'register' && <Register data={data} refresh={refresh} role="admin" preset={preset} />}
+      {tab === 'lectures' && <LecturesView />}
+      {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
+      {tab === 'reports' && <Reports data={data} />}
+      {tab === 'leaves' && <Leaves approverName="Super Admin" />}
+      {tab === 'settings' && <Settings onReset={resetDemo} msg={msg} />}
     </div>
   );
 }
