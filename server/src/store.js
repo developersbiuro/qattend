@@ -10,6 +10,31 @@
  */
 
 const { buildSeed } = require('./seed');
+const { isHashed, hashPassword } = require('./passwords');
+
+/* Bring older stored data up to the current shape. Returns true when
+   anything changed (so the caller can persist the migrated data).
+   - sessions / exports / settings collections added
+   - student `program` (older data) and `semester` defaulted
+   - any PLAINTEXT admin/teacher password is replaced by its scrypt
+     hash — plaintext never survives a load. */
+function migrate(data) {
+  let changed = false;
+  if (!Array.isArray(data.sessions)) { data.sessions = []; changed = true; }
+  if (!Array.isArray(data.exports)) { data.exports = []; changed = true; }
+  if (!data.settings || typeof data.settings !== 'object') { data.settings = { defaulterThreshold: 75 }; changed = true; }
+  if (!Number.isFinite(Number(data.settings.defaulterThreshold))) { data.settings.defaulterThreshold = 75; changed = true; }
+  if (!data.counters) data.counters = {};
+  if (!Number.isFinite(Number(data.counters.export))) { data.counters.export = 0; changed = true; }
+  (data.students || []).forEach((s) => {
+    if (!s.program) { s.program = 'BS-IT'; changed = true; }
+    if (!s.semester) { s.semester = '7th'; changed = true; }
+  });
+  [...(data.admins || []), ...(data.teachers || [])].forEach((u) => {
+    if (u.password && !isHashed(u.password)) { u.password = hashPassword(u.password); changed = true; }
+  });
+  return changed;
+}
 
 let db = null;
 let DocModel = null;
@@ -33,10 +58,11 @@ async function init() {
       db = existing.data;
       if (!Array.isArray(db.admins)) db.admins = buildSeed().admins; // older data has no Super Admin yet
       if (!Array.isArray(db.audit)) db.audit = []; // older data has no audit log yet
-      // Older data has no `program` on students yet — the ID card used to
-      // show the department; programmes default to BS-IT.
-      if (Array.isArray(db.students)) db.students.forEach((s) => { if (!s.program) s.program = 'BS-IT'; });
+      const migrated = migrate(db);
       console.log('[RollSync] MongoDB Atlas connected — data loaded from database.');
+      useMongo = true;
+      if (migrated) { persist(); console.log('[RollSync] Stored data migrated to the current shape (passwords hashed, defaults added).'); }
+      return;
     } else {
       await DocModel.create({ key: 'main', data: db });
       console.log('[RollSync] MongoDB Atlas connected — database seeded.');

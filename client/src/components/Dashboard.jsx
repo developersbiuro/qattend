@@ -76,7 +76,7 @@ export async function fetchDailySeries(dates, teacherId) {
       if (teacherId) lectures = lectures.filter((l) => l.teacherId === teacherId);
       let present = 0; let marked = 0;
       lectures.forEach((l) => (l.roster || []).forEach((s) => {
-        if (s.status) { marked++; if (s.status === 'Present') present++; }
+        if (s.status) { marked++; if (s.status === 'Present' || s.status === 'Late') present++; }
       }));
       return { date, present, marked, pct: marked ? Math.round((present / marked) * 1000) / 10 : null, ...dayLabel(date) };
     } catch { return { date, present: 0, marked: 0, pct: null, ...dayLabel(date) }; }
@@ -90,7 +90,7 @@ export function lectureProgress(lecture) {
   const roster = lecture.roster || [];
   const total = roster.length;
   const marked = roster.filter((s) => s.status).length;
-  const present = roster.filter((s) => s.status === 'Present').length;
+  const present = roster.filter((s) => s.status === 'Present' || s.status === 'Late').length;
   const status = total > 0 && marked >= total ? 'Completed' : marked > 0 ? 'Ongoing' : 'Upcoming';
   return { total, marked, present, status };
 }

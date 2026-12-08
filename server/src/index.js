@@ -3,10 +3,29 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const store = require('./store');
+const { hashPassword, verifyPassword } = require('./passwords');
+const stats = require('./stats');
+const exportLib = require('./exports');
 
 const app = express();
-app.use(cors());
+
+/* CORS: only the app's own origins (and local dev) may call the API
+   from a browser. Non-browser callers send no Origin and are unaffected. */
+const ALLOWED_ORIGINS = [
+  'https://qattend.malac.pp.ua',
+  'https://qattend.vercel.app',
+  'https://rollsync.malac.pp.ua',
+];
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin) return cb(null, true);
+    if (ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
+    if (/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)) return cb(null, true);
+    return cb(null, false);
+  },
+}));
 app.use(express.json({ limit: '2mb' }));
 
 const db = () => store.getDB();
@@ -19,26 +38,75 @@ const studentById = (id) => db().students.find((s) => s.id === id);
 const lectureById = (id) => db().lectures.find((l) => l.id === id);
 const studentByRoll = (roll) => db().students.find((s) => s.collegeRoll === roll);
 const isActive = (s) => s && s.active !== false;
+const SEMESTER_VALUES = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
+const MARK_STATUSES = ['Present', 'Late', 'Absent'];
 
-/* The client sends the signed-in actor's role/id/name on every request
-   (from its login session). Permissions are enforced here on the server —
-   e.g. only the Super Admin may deactivate or delete a student. */
-function actor(req) {
-  const role = String(req.headers['x-actor-role'] || '').toLowerCase();
-  return {
-    role: ['admin', 'teacher', 'student'].includes(role) ? role : '',
-    id: String(req.headers['x-actor-id'] || ''),
-    name: String(req.headers['x-actor-name'] || ''),
+/* ------------------------- Sessions / auth ------------------------- */
+/* Login issues an opaque random token. Sessions live in the store
+   document (so they persist through the existing Mongo save path) and
+   the actor is ALWAYS resolved from the token against stored records —
+   the X-Actor-* headers the old client sent are no longer trusted. */
+
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+function issueSession(role, id, name) {
+  if (!Array.isArray(db().sessions)) db().sessions = [];
+  const now = Date.now();
+  db().sessions = db().sessions.filter((s) => new Date(s.expiresAt).getTime() > now);
+  const sess = {
+    token: crypto.randomBytes(32).toString('hex'),
+    role, id, name,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
   };
+  db().sessions.push(sess);
+  store.persist();
+  return sess.token;
 }
+
+function requireAuth(req, res, next) {
+  const m = /^Bearer\s+(.+)$/.exec(String(req.headers.authorization || ''));
+  const sess = m ? (db().sessions || []).find((s) => s.token === m[1]) : null;
+  if (!sess || new Date(sess.expiresAt) <= new Date()) {
+    return res.status(401).json({ ok: false, error: 'Not signed in — please log in again.' });
+  }
+  let record = null;
+  if (sess.role === 'admin') record = (db().admins || []).find((a) => a.id === sess.id);
+  else if (sess.role === 'teacher') record = db().teachers.find((t) => t.teacherId === sess.id);
+  else if (sess.role === 'student') record = db().students.find((s) => s.id === sess.id);
+  if (!record) return res.status(401).json({ ok: false, error: 'Session no longer valid — please log in again.' });
+  req.actor = { role: sess.role, id: sess.id, name: record.name || sess.name, record, token: sess.token };
+  next();
+}
+
 function requireAdmin(req, res) {
-  if (actor(req).role === 'admin') return true;
+  if (req.actor && req.actor.role === 'admin') return true;
   res.status(403).json({ ok: false, error: 'Forbidden — only the Super Admin can do this.' });
   return false;
 }
+function requireStaff(req, res) {
+  if (req.actor && (req.actor.role === 'admin' || req.actor.role === 'teacher')) return true;
+  res.status(403).json({ ok: false, error: 'Forbidden — staff only.' });
+  return false;
+}
+
+/* For marking endpoints: a teacher always marks as himself (the token
+   decides — any teacherId in the body is ignored); the Super Admin acts
+   on behalf of the teacher he explicitly chose in the console. */
+function markingTeacherId(req, res) {
+  if (req.actor.role === 'teacher') return req.actor.id;
+  const tid = String((req.body && req.body.teacherId) || '').trim();
+  if (!tid || !db().teachers.some((t) => t.teacherId === tid)) {
+    res.status(400).json({ ok: false, error: 'Select a teacher first — the Super Admin marks on behalf of a chosen teacher.' });
+    return null;
+  }
+  return tid;
+}
 
 /* Attendance / card audit trail: who did what, when, and (for attendance
-   corrections) the old status, new status and the required reason. */
+   corrections) the old status, new status and the required reason.
+   Correction entries also carry a snapshot of the lecture (subject,
+   date, teacher) so the log stays meaningful if data changes later. */
 function addAudit(entry) {
   if (!Array.isArray(db().audit)) db().audit = [];
   if (!db().counters) db().counters = {};
@@ -47,31 +115,36 @@ function addAudit(entry) {
   db().audit.push(e);
   return e;
 }
+const lectureSnapshot = (lec) => (lec ? { subject: lec.subject, date: lec.date, teacherName: lec.teacherName || '' } : {});
+const auditActor = (req) => ({ actorRole: req.actor.role, actorId: req.actor.id, actorName: req.actor.name });
 
-function pct(present, total) {
-  return total ? Math.round((present / total) * 1000) / 10 : 0;
+function defaulterThreshold() {
+  const t = Number(db().settings && db().settings.defaulterThreshold);
+  return Number.isFinite(t) && t > 0 ? t : 75;
 }
 
-/* ------------------------------- Auth ------------------------------- */
+/* --------------------------- Public routes -------------------------- */
+
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date: todayStr() }));
 
 app.post('/api/auth/teacher-login', (req, res) => {
   const { teacherId, password } = req.body || {};
   const t = db().teachers.find((x) => x.teacherId === String(teacherId || '').trim());
-  if (!t || t.password !== password) {
+  if (!t || !verifyPassword(password, t.password)) {
     return res.status(401).json({ ok: false, error: 'Invalid Teacher ID or password' });
   }
   const { password: _pw, ...safe } = t;
-  res.json({ ok: true, teacher: safe });
+  res.json({ ok: true, teacher: safe, token: issueSession('teacher', t.teacherId, t.name) });
 });
 
 app.post('/api/auth/admin-login', (req, res) => {
   const { adminId, password } = req.body || {};
   const a = (db().admins || []).find((x) => x.id === String(adminId || '').trim());
-  if (!a || a.password !== password) {
+  if (!a || !verifyPassword(password, a.password)) {
     return res.status(401).json({ ok: false, error: 'Invalid Super Admin ID or password' });
   }
   const { password: _pw, ...safe } = a;
-  res.json({ ok: true, admin: { ...safe, role: 'superadmin' } });
+  res.json({ ok: true, admin: { ...safe, role: 'superadmin' }, token: issueSession('admin', a.id, a.name) });
 });
 
 app.post('/api/auth/student-login', (req, res) => {
@@ -80,23 +153,46 @@ app.post('/api/auth/student-login', (req, res) => {
     (x) => x.collegeRoll === String(collegeRoll || '').trim() && x.gcRoll === String(gcRoll || '').trim()
   );
   if (!s) return res.status(401).json({ ok: false, error: 'Student not found — check both roll numbers' });
-  res.json({ ok: true, student: s });
+  res.json({ ok: true, student: s, token: issueSession('student', s.id, s.name) });
+});
+
+/* Everything below this line requires a valid session token. */
+app.use(requireAuth);
+
+app.post('/api/auth/logout', (req, res) => {
+  db().sessions = (db().sessions || []).filter((s) => s.token !== req.actor.token);
+  store.persist();
+  res.json({ ok: true });
 });
 
 /* ---------------------------- Bootstrap ----------------------------- */
-
+/* Scoped per role: a student receives only his own record; a teacher
+   receives students WITHOUT GC Roll numbers (the GC Roll is half of the
+   student login, so it is never broadcast); the Super Admin sees all. */
 app.get('/api/bootstrap', (req, res) => {
   const { teachers, subjects, students } = db();
-  res.json({
-    teachers: teachers.map(({ password, ...t }) => t),
+  const a = req.actor;
+  if (a.role === 'admin') {
+    return res.json({ teachers: teachers.map(({ password, ...t }) => t), subjects, students });
+  }
+  if (a.role === 'teacher') {
+    return res.json({
+      teachers: teachers.map((t) => ({ id: t.id, teacherId: t.teacherId, name: t.name, department: t.department, shift: t.shift })),
+      subjects,
+      students: students.map(({ gcRoll, ...s }) => s),
+    });
+  }
+  return res.json({
+    teachers: teachers.map((t) => ({ id: t.id, teacherId: t.teacherId, name: t.name })),
     subjects,
-    students,
+    students: students.filter((s) => s.id === a.id),
   });
 });
 
 /* --------------------------- Registration --------------------------- */
 
 app.post('/api/students', (req, res) => {
+  if (!requireStaff(req, res)) return;
   const b = req.body || {};
   const required = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
   for (const f of required) if (!b[f] || !String(b[f]).trim()) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
@@ -110,6 +206,7 @@ app.post('/api/students', (req, res) => {
     phone: String(b.phone).trim(),
     department: String(b.department).trim(),
     program: String(b.program || '').trim() || 'BS-IT',
+    semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th',
     session: String(b.session).trim(),
     shift: String(b.shift).trim(),
     active: true,
@@ -125,6 +222,7 @@ app.post('/api/students', (req, res) => {
    each skipped row — duplicates (existing or repeated inside the file) and
    incomplete rows never corrupt the student list. */
 app.post('/api/students/bulk', (req, res) => {
+  if (!requireStaff(req, res)) return;
   const rows = Array.isArray(req.body && req.body.students) ? req.body.students : [];
   const required = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
   const seen = new Set(db().students.map((s) => s.collegeRoll));
@@ -151,6 +249,7 @@ app.post('/api/students/bulk', (req, res) => {
       phone: String(b.phone).trim(),
       department: String(b.department).trim(),
       program: String(b.program || '').trim() || 'BS-IT', // optional in CSV — defaults to BS-IT
+      semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th', // optional in CSV
       session: String(b.session).trim(),
       shift: String(b.shift).trim(),
       active: true,
@@ -176,6 +275,7 @@ app.delete('/api/students/:id', (req, res) => {
   db().students = db().students.filter((s) => s.id !== st.id);
   db().attendance = db().attendance.filter((a) => a.studentId !== st.id);
   db().leaves = db().leaves.filter((l) => l.studentId !== st.id);
+  db().sessions = (db().sessions || []).filter((s) => !(s.role === 'student' && s.id === st.id));
   store.persist();
   res.json({ ok: true, removed: { id: st.id, name: st.name, collegeRoll: st.collegeRoll } });
 });
@@ -188,9 +288,9 @@ app.post('/api/students/:id/deactivate', (req, res) => {
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
   st.active = false;
-  const a = actor(req);
+  st.deactivatedAt = new Date().toISOString();
   addAudit({
-    type: 'student-deactivate', actorRole: a.role, actorId: a.id, actorName: a.name,
+    type: 'student-deactivate', ...auditActor(req),
     studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
     reason: (req.body && req.body.reason) || '',
   });
@@ -204,9 +304,9 @@ app.post('/api/students/:id/reactivate', (req, res) => {
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
   st.active = true;
-  const a = actor(req);
+  delete st.deactivatedAt;
   addAudit({
-    type: 'student-reactivate', actorRole: a.role, actorId: a.id, actorName: a.name,
+    type: 'student-reactivate', ...auditActor(req),
     studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
   });
   store.persist();
@@ -217,16 +317,13 @@ app.post('/api/students/:id/reactivate', (req, res) => {
    damaged card). The QR payload never changes — it is still only the
    student's College Roll No. — the reissue is recorded in the audit log. */
 app.post('/api/students/:id/reissue-card', (req, res) => {
-  const a = actor(req);
-  if (!['admin', 'teacher'].includes(a.role)) {
-    return res.status(403).json({ ok: false, error: 'Forbidden — only the Super Admin or a Teacher can reissue a card.' });
-  }
+  if (!requireStaff(req, res)) return;
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
   st.cardVersion = (st.cardVersion || 1) + 1;
   st.cardReissuedAt = new Date().toISOString();
   addAudit({
-    type: 'card-reissue', actorRole: a.role, actorId: a.id, actorName: a.name,
+    type: 'card-reissue', ...auditActor(req),
     studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
     reason: `Card reissued (version ${st.cardVersion})`,
   });
@@ -234,7 +331,10 @@ app.post('/api/students/:id/reissue-card', (req, res) => {
   res.json({ ok: true, student: st, cardVersion: st.cardVersion });
 });
 
+/* Teacher creation is a Super Admin action (audit P0). The password is
+   stored only as a scrypt hash. */
 app.post('/api/teachers', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   const b = req.body || {};
   const required = ['name', 'teacherId', 'department', 'shift', 'password'];
   for (const f of required) if (!b[f] || !String(b[f]).trim()) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
@@ -246,7 +346,7 @@ app.post('/api/teachers', (req, res) => {
     name: String(b.name).trim(),
     department: String(b.department).trim(),
     shift: String(b.shift).trim(),
-    password: String(b.password),
+    password: hashPassword(String(b.password)),
   };
   db().teachers.push(t);
   store.persist();
@@ -257,33 +357,44 @@ app.post('/api/teachers', (req, res) => {
 /* --------------------- Super Admin: teacher control -------------------- */
 
 app.get('/api/admin/teachers', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   res.json({ ok: true, teachers: db().teachers.map(({ password, ...t }) => t) });
 });
 
 app.delete('/api/teachers/:id', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   const t = db().teachers.find((x) => x.id === req.params.id || x.teacherId === req.params.id);
   if (!t) return res.status(404).json({ ok: false, error: 'Teacher not found' });
   db().teachers = db().teachers.filter((x) => x.teacherId !== t.teacherId);
+  db().sessions = (db().sessions || []).filter((s) => !(s.role === 'teacher' && s.id === t.teacherId));
   store.persist();
   res.json({ ok: true, removed: { teacherId: t.teacherId, name: t.name } });
 });
 
 app.post('/api/teachers/:id/reset-password', (req, res) => {
+  if (!requireAdmin(req, res)) return;
   const t = db().teachers.find((x) => x.id === req.params.id || x.teacherId === req.params.id);
   if (!t) return res.status(404).json({ ok: false, error: 'Teacher not found' });
   const password = req.body && req.body.password;
   if (!password || !String(password).trim()) return res.status(400).json({ ok: false, error: 'New password is required' });
-  t.password = String(password);
+  t.password = hashPassword(String(password));
   store.persist();
   res.json({ ok: true, teacherId: t.teacherId });
 });
 
 app.post('/api/admin/reset-demo', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const adminRecord = req.actor.record;
   store.reset();
-  res.json({ ok: true, message: 'Demo data has been reset to the original seed.' });
+  // The reset wipes all sessions (including the caller's) — hand back a
+  // fresh token for the same Super Admin so his console keeps working.
+  const token = issueSession('admin', adminRecord.id, adminRecord.name);
+  const { password: _pw, ...safe } = (db().admins || [])[0] || adminRecord;
+  res.json({ ok: true, message: 'Demo data has been reset to the original seed.', token, admin: { ...safe, role: 'superadmin' } });
 });
 
 app.post('/api/subjects', (req, res) => {
+  if (!requireStaff(req, res)) return;
   const b = req.body || {};
   if (!b.name || !b.department) return res.status(400).json({ ok: false, error: 'Missing field: name/department' });
   const sub = { id: `SUB-${++db().counters.subject}`, name: String(b.name).trim(), department: String(b.department).trim() };
@@ -292,7 +403,41 @@ app.post('/api/subjects', (req, res) => {
   res.json({ ok: true, subject: sub });
 });
 
+/* ----------------------------- Settings ----------------------------- */
+
+app.get('/api/settings', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  res.json({ ok: true, defaulterThreshold: defaulterThreshold() });
+});
+
+app.post('/api/settings', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const t = Number(req.body && req.body.defaulterThreshold);
+  if (!Number.isFinite(t) || t < 1 || t > 100) return res.status(400).json({ ok: false, error: 'Defaulter threshold must be a number between 1 and 100.' });
+  if (!db().settings) db().settings = {};
+  db().settings.defaulterThreshold = t;
+  store.persist();
+  res.json({ ok: true, defaulterThreshold: t });
+});
+
 /* ----------------------------- Lectures ----------------------------- */
+
+function approvedLeaveCovers(studentId, date) {
+  return db().leaves.some((l) => l.studentId === studentId && l.status === 'Approved' && l.fromDate <= date && date <= l.toDate);
+}
+
+/* When a lecture comes into existence, students of that class who are on
+   APPROVED leave for that date immediately get their Leave record — the
+   approval may have happened before the lecture was ever opened. */
+function backfillLeaveForLecture(lecture) {
+  db().students
+    .filter((s) => s.department === lecture.department && s.session === lecture.session && s.shift === lecture.shift && isActive(s))
+    .forEach((s) => {
+      if (!approvedLeaveCovers(s.id, lecture.date)) return;
+      const exists = db().attendance.some((a) => a.lectureId === lecture.id && a.studentId === s.id);
+      if (!exists) db().attendance.push({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: s.id, status: 'Leave' });
+    });
+}
 
 function findOrCreateLecture({ date, department, session, shift, subject, teacherId }) {
   let lec = db().lectures.find(
@@ -307,6 +452,7 @@ function findOrCreateLecture({ date, department, session, shift, subject, teache
       teacherId, teacherName: t ? t.name : '',
     };
     db().lectures.push(lec);
+    backfillLeaveForLecture(lec);
   }
   return lec;
 }
@@ -320,22 +466,38 @@ function rosterFor(lecture) {
     });
 }
 
+/* Teachers never receive GC Roll numbers (half of the student login). */
+function scopeRosterForActor(lecture, actorRole) {
+  const roster = rosterFor(lecture);
+  if (actorRole !== 'teacher') return roster;
+  return roster.map(({ gcRoll, ...s }) => s);
+}
+
 // Roster for one lecture (teacher selects Department + Session + Shift + Subject).
 app.post('/api/lectures/roster', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const teacherId = markingTeacherId(req, res);
+  if (!teacherId) return;
   const b = req.body || {};
   const date = b.date || todayStr();
   const existing = db().lectures.find(
     (l) => l.date === date && l.department === b.department && l.session === b.session &&
-      l.shift === b.shift && l.subject === b.subject && l.teacherId === b.teacherId
+      l.shift === b.shift && l.subject === b.subject && l.teacherId === teacherId
   );
   const scopeStudents = db().students.filter(
     (s) => s.department === b.department && s.session === b.session && s.shift === b.shift
   );
-  if (!existing) return res.json({ ok: true, lecture: null, roster: scopeStudents.map((s) => ({ ...s, status: null })) });
-  res.json({ ok: true, lecture: existing, roster: rosterFor(existing) });
+  if (!existing) {
+    const roster = scopeStudents.map((s) => ({ ...s, status: null }));
+    return res.json({ ok: true, lecture: null, roster: req.actor.role === 'teacher' ? roster.map(({ gcRoll, ...s }) => s) : roster });
+  }
+  res.json({ ok: true, lecture: existing, roster: scopeRosterForActor(existing, req.actor.role) });
 });
 
 app.post('/api/attendance/mark', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const teacherId = markingTeacherId(req, res);
+  if (!teacherId) return;
   const b = req.body || {};
   const student = studentById(b.studentId);
   if (!student) return res.status(404).json({ ok: false, error: 'Student not found' });
@@ -344,9 +506,11 @@ app.post('/api/attendance/mark', (req, res) => {
   if (student.department !== b.department || student.session !== b.session || student.shift !== b.shift)
     return res.status(400).json({ ok: false, error: 'This student is not in the selected class (Department + Session + Shift)' });
   const newStatus = b.status || 'Present';
+  if (!MARK_STATUSES.includes(newStatus))
+    return res.status(400).json({ ok: false, error: `Invalid attendance status "${newStatus}" — use Present, Late or Absent.` });
   const lecture = findOrCreateLecture({
     date: b.date || todayStr(), department: b.department, session: b.session,
-    shift: b.shift, subject: b.subject, teacherId: b.teacherId,
+    shift: b.shift, subject: b.subject, teacherId,
   });
   let rec = db().attendance.find((a) => a.lectureId === lecture.id && a.studentId === student.id);
   if (rec) {
@@ -361,16 +525,15 @@ app.post('/api/attendance/mark', (req, res) => {
       return res.status(400).json({ ok: false, error: 'A reason is required to change attendance that is already marked.' });
     const oldStatus = rec.status;
     rec.status = newStatus;
-    const a = actor(req);
     addAudit({
-      type: 'attendance-correction', actorRole: a.role || 'teacher', actorId: b.teacherId || a.id, actorName: a.name,
+      type: 'attendance-correction', ...auditActor(req),
       studentId: student.id, studentName: student.name, collegeRoll: student.collegeRoll,
-      lectureId: lecture.id, oldStatus, newStatus, reason,
+      lectureId: lecture.id, ...lectureSnapshot(lecture), oldStatus, newStatus, reason,
     });
     store.persist();
     return res.json({ ok: true, lecture, record: rec, studentName: student.name, corrected: true });
   }
-  rec = { id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: newStatus, markedBy: b.teacherId || actor(req).id };
+  rec = { id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: newStatus, markedBy: teacherId };
   db().attendance.push(rec);
   store.persist();
   res.json({ ok: true, lecture, record: rec, studentName: student.name });
@@ -381,6 +544,9 @@ app.post('/api/attendance/mark', (req, res) => {
    deactivated rolls are rejected; a second scan in the same lecture
    reports "already marked" and never creates a duplicate record. */
 app.post('/api/attendance/scan', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const teacherId = markingTeacherId(req, res);
+  if (!teacherId) return;
   const b = req.body || {};
   let roll = String(b.roll ?? b.text ?? '').trim();
   // Tolerate cards printed with the old multi-field format: pull the roll out.
@@ -395,7 +561,7 @@ app.post('/api/attendance/scan', (req, res) => {
     return res.status(400).json({ ok: false, error: `${student.name} is not in the selected class (Department + Session + Shift) — scan refused.` });
   const lecture = findOrCreateLecture({
     date: b.date || todayStr(), department: b.department, session: b.session,
-    shift: b.shift, subject: b.subject, teacherId: b.teacherId,
+    shift: b.shift, subject: b.subject, teacherId,
   });
   let rec = db().attendance.find((a) => a.lectureId === lecture.id && a.studentId === student.id);
   if (rec && rec.status === 'Present') {
@@ -406,34 +572,43 @@ app.post('/api/attendance/scan', (req, res) => {
     // now presented his card — correct it and audit the change.
     const oldStatus = rec.status;
     rec.status = 'Present';
-    const a = actor(req);
     addAudit({
-      type: 'attendance-correction', actorRole: a.role || 'teacher', actorId: b.teacherId || a.id, actorName: a.name,
+      type: 'attendance-correction', ...auditActor(req),
       studentId: student.id, studentName: student.name, collegeRoll: student.collegeRoll,
-      lectureId: lecture.id, oldStatus, newStatus: 'Present', reason: 'Student presented QR card in the lecture (scan)',
+      lectureId: lecture.id, ...lectureSnapshot(lecture), oldStatus, newStatus: 'Present', reason: 'Student presented QR card in the lecture (scan)',
     });
     store.persist();
     return res.json({ ok: true, corrected: true, lecture, record: rec, studentName: student.name });
   }
-  rec = { id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: 'Present', markedBy: b.teacherId || actor(req).id };
+  rec = { id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: 'Present', markedBy: teacherId };
   db().attendance.push(rec);
   store.persist();
   res.json({ ok: true, lecture, record: rec, studentName: student.name });
 });
 
 app.post('/api/attendance/mark-all-absent', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const teacherId = markingTeacherId(req, res);
+  if (!teacherId) return;
   const b = req.body || {};
   const lecture = findOrCreateLecture({
     date: b.date || todayStr(), department: b.department, session: b.session,
-    shift: b.shift, subject: b.subject, teacherId: b.teacherId,
+    shift: b.shift, subject: b.subject, teacherId,
   });
   let marked = 0;
   rosterFor(lecture).forEach((s) => {
     if (!s.status && isActive(s)) {
-      db().attendance.push({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: s.id, status: 'Absent' });
+      db().attendance.push({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: s.id, status: 'Absent', markedBy: teacherId });
       marked++;
     }
   });
+  if (marked > 0) {
+    addAudit({
+      type: 'mark-all-absent', ...auditActor(req),
+      lectureId: lecture.id, ...lectureSnapshot(lecture), count: marked,
+      reason: `Lecture closed — ${marked} unmarked student(s) marked Absent`,
+    });
+  }
   store.persist();
   res.json({ ok: true, lecture, marked });
 });
@@ -446,29 +621,37 @@ app.get('/api/audit', (req, res) => {
 });
 
 /* ----------------------------- Overview ----------------------------- */
-
+/* Staff only. All percentages come from the shared stats helper, so the
+   overview, defaulters, student summary and reports always agree.
+   A teacher's overview is scoped to his own lectures. */
 app.get('/api/overview', (req, res) => {
+  if (!requireStaff(req, res)) return;
   const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
   const subject = req.query.subject || '';
+  const teacherId = req.actor.role === 'teacher' ? req.actor.id : '';
+  const idx = stats.buildIndex(db());
   const students = db().students.filter((s) => inScope(s, f));
-  const studentIds = new Set(students.map((s) => s.id));
-  const lectures = db().lectures.filter((l) => inScope(l, f) && (!subject || l.subject === subject));
-  const lectureIds = new Set(lectures.map((l) => l.id));
-  const recs = db().attendance.filter((a) => lectureIds.has(a.lectureId) && studentIds.has(a.studentId));
-  const present = recs.filter((a) => a.status === 'Present').length;
+  const lectures = db().lectures.filter((l) => inScope(l, f) && (!subject || l.subject === subject) && (!teacherId || l.teacherId === teacherId));
+
+  const aggregate = (lecs) => {
+    let attended = 0; let eligible = 0;
+    students.forEach((s) => {
+      const agg = stats.studentStats(db(), idx, s, lecs);
+      attended += agg.attended; eligible += agg.eligible;
+    });
+    return { present: attended, total: eligible, percentage: stats.pct(attended, eligible) };
+  };
 
   const today = todayStr();
-  const todayLectures = db().lectures.filter((l) => l.date === today && inScope(l, f) && (!subject || l.subject === subject));
-  const todayIds = new Set(todayLectures.map((l) => l.id));
-  const todayRecs = db().attendance.filter((a) => todayIds.has(a.lectureId) && studentIds.has(a.studentId));
+  const todayLectures = lectures.filter((l) => l.date === today);
+  const overall = aggregate(lectures);
+  const todayAgg = aggregate(todayLectures);
 
-  const groupSummary = (keyFn, items) =>
-    items.map((key) => {
+  const groupSummary = (keyFn, keys) =>
+    keys.map((key) => {
       const ls = lectures.filter((l) => keyFn(l) === key);
-      const ids = new Set(ls.map((l) => l.id));
-      const rs = recs.filter((a) => ids.has(a.lectureId));
-      const p = rs.filter((a) => a.status === 'Present').length;
-      return { name: key, lectures: ls.length, present: p, total: rs.length, percentage: pct(p, rs.length) };
+      const agg = aggregate(ls);
+      return { name: key, lectures: ls.length, present: agg.present, total: agg.total, percentage: agg.percentage };
     }).filter((x) => x.lectures > 0);
 
   res.json({
@@ -480,12 +663,8 @@ app.get('/api/overview', (req, res) => {
       lectures: lectures.length,
       todayLectures: todayLectures.length,
     },
-    overall: { present, total: recs.length, percentage: pct(present, recs.length) },
-    today: {
-      present: todayRecs.filter((a) => a.status === 'Present').length,
-      total: todayRecs.length,
-      percentage: pct(todayRecs.filter((a) => a.status === 'Present').length, todayRecs.length),
-    },
+    overall,
+    today: todayAgg,
     byDepartment: groupSummary((l) => l.department, [...new Set(db().lectures.map((l) => l.department))]),
     bySubject: groupSummary((l) => l.subject, [...new Set(db().lectures.map((l) => l.subject))]),
   });
@@ -494,46 +673,53 @@ app.get('/api/overview', (req, res) => {
 /* ------------------------------ Reports ----------------------------- */
 
 app.get('/api/reports/register', (req, res) => {
+  if (!requireStaff(req, res)) return;
   const date = req.query.date || todayStr();
   const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
   const subject = req.query.subject || '';
+  const teacherId = req.actor.role === 'teacher' ? req.actor.id : '';
   const lectures = db().lectures
-    .filter((l) => l.date === date && inScope(l, f) && (!subject || l.subject === subject))
+    .filter((l) => l.date === date && inScope(l, f) && (!subject || l.subject === subject) && (!teacherId || l.teacherId === teacherId))
     .sort((a, b) => a.subject.localeCompare(b.subject));
   res.json({
     ok: true,
     date,
-    lectures: lectures.map((l) => ({ ...l, roster: rosterFor(l) })),
+    lectures: lectures.map((l) => ({ ...l, roster: scopeRosterForActor(l, req.actor.role) })),
   });
 });
 
-function studentPercentages(f, subject) {
-  const students = db().students.filter((s) => inScope(s, f));
-  return students.map((s) => {
+function scopedStudentPercentages(f, subject, teacherId) {
+  const idx = stats.buildIndex(db());
+  return db().students.filter((s) => inScope(s, f)).map((s) => {
     const lectures = db().lectures.filter(
-      (l) => l.department === s.department && l.session === s.session && l.shift === s.shift && (!subject || l.subject === subject)
+      (l) => stats.sameScope(l, s) && (!subject || l.subject === subject) && (!teacherId || l.teacherId === teacherId)
     );
-    const ids = new Set(lectures.map((l) => l.id));
-    const rs = db().attendance.filter((a) => a.studentId === s.id && ids.has(a.lectureId));
-    const p = rs.filter((a) => a.status === 'Present').length;
-    const lv = rs.filter((a) => a.status === 'Leave').length;
-    return { student: s, present: p, leave: lv, total: rs.length, percentage: pct(p + lv, rs.length) };
+    const agg = stats.studentStats(db(), idx, s, lectures);
+    return {
+      student: s, present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
+      notMarked: agg.notMarked, total: agg.eligible, percentage: agg.percentage,
+    };
   });
 }
 
 app.get('/api/reports/defaulters', (req, res) => {
+  if (!requireStaff(req, res)) return;
   const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
   const subject = req.query.subject || '';
-  const list = studentPercentages(f, subject)
-    .filter((x) => x.total > 0 && x.percentage < 75)
+  const teacherId = req.actor.role === 'teacher' ? req.actor.id : '';
+  const threshold = defaulterThreshold();
+  const list = scopedStudentPercentages(f, subject, teacherId)
+    .filter((x) => x.total > 0 && x.percentage < threshold)
     .sort((a, b) => a.percentage - b.percentage);
-  res.json({ ok: true, defaulters: list });
+  res.json({ ok: true, defaulters: list, threshold });
 });
 
 app.get('/api/reports/absent-today', (req, res) => {
+  if (!requireStaff(req, res)) return;
   const today = todayStr();
   const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
-  const todayLectures = db().lectures.filter((l) => l.date === today && inScope(l, f));
+  const teacherId = req.actor.role === 'teacher' ? req.actor.id : '';
+  const todayLectures = db().lectures.filter((l) => l.date === today && inScope(l, f) && (!teacherId || l.teacherId === teacherId));
   const ids = new Set(todayLectures.map((l) => l.id));
   const absentRecs = db().attendance.filter((a) => ids.has(a.lectureId) && a.status === 'Absent');
   const seen = new Map();
@@ -544,32 +730,138 @@ app.get('/api/reports/absent-today', (req, res) => {
   res.json({ ok: true, date: today, absent: [...seen.values()] });
 });
 
+/* Range report behind the Reports Center: detailed rows (one per student
+   per eligible lecture, "Not Marked" rows synthesised), per-student
+   summary, teacher-wise and monthly aggregates — all filters combined
+   server-side. Teachers are scoped to their own lectures by the token. */
+app.get('/api/reports/query', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const actorTeacherId = req.actor.role === 'teacher' ? req.actor.id : null;
+  const filters = {
+    from: req.query.from || '', to: req.query.to || '',
+    department: req.query.department || '', session: req.query.session || '',
+    semester: req.query.semester || '', shift: req.query.shift || '',
+    subject: req.query.subject || '', teacherId: req.query.teacherId || '',
+    status: req.query.status || '', collegeRoll: req.query.collegeRoll || '',
+    threshold: defaulterThreshold(),
+  };
+  const result = stats.runReportQuery(db(), filters, actorTeacherId);
+  const { allRows, ...pub } = result; // allRows is an internal aggregate input — not sent twice
+  res.json({ ok: true, ...pub });
+});
+
+/* ------------------------------ Exports ----------------------------- */
+/* Server-side, so role scoping applies: staff only (a student token
+   gets 403), teachers export only their own lectures' data. Every
+   download is written to the export history. */
+
+function exportFiltersFrom(req) {
+  return {
+    from: req.query.from || '', to: req.query.to || '',
+    department: req.query.department || '', session: req.query.session || '',
+    semester: req.query.semester || '', shift: req.query.shift || '',
+    subject: req.query.subject || '', teacherId: req.query.teacherId || '',
+    status: req.query.status || '', collegeRoll: req.query.collegeRoll || '',
+    threshold: defaulterThreshold(),
+  };
+}
+
+app.get('/api/exports/preview', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const type = String(req.query.type || 'summary');
+  const actorTeacherId = req.actor.role === 'teacher' ? req.actor.id : null;
+  const prepared = exportLib.prepareExport(db(), type, exportFiltersFrom(req), actorTeacherId);
+  if (!prepared) return res.status(400).json({ ok: false, error: `Unknown export type "${type}"` });
+  res.json({ ok: true, type, count: prepared.count, sample: prepared.sample, headers: prepared.headers, filename: prepared.filename, filtersLine: prepared.filtersLine });
+});
+
+app.get('/api/exports/download', async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const type = String(req.query.type || 'summary');
+  const format = String(req.query.format || 'csv').toLowerCase();
+  if (!['csv', 'xlsx', 'pdf'].includes(format)) return res.status(400).json({ ok: false, error: `Unknown export format "${format}"` });
+  const actorTeacherId = req.actor.role === 'teacher' ? req.actor.id : null;
+  const prepared = exportLib.prepareExport(db(), type, exportFiltersFrom(req), actorTeacherId);
+  if (!prepared) return res.status(400).json({ ok: false, error: `Unknown export type "${type}"` });
+
+  if (!Array.isArray(db().exports)) db().exports = [];
+  if (!db().counters) db().counters = {};
+  db().counters.export = (db().counters.export || 0) + 1;
+  db().exports.push({
+    id: `EXP-${db().counters.export}`,
+    at: new Date().toISOString(),
+    byRole: req.actor.role, byId: req.actor.id, byName: req.actor.name,
+    type, format, filters: prepared.filtersLine, rowCount: prepared.count,
+  });
+  store.persist();
+
+  const filename = `${prepared.filename}.${format}`;
+  try {
+    if (format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      return res.send(exportLib.csvBuffer(prepared));
+    }
+    if (format === 'xlsx') {
+      const buf = await exportLib.xlsxBuffer(prepared);
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      return res.send(buf);
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return exportLib.pdfToResponse(prepared, res, {
+      byName: req.actor.name, byRole: req.actor.role,
+      at: new Date().toLocaleString('en-GB', { timeZone: 'Asia/Karachi' }),
+    });
+  } catch (err) {
+    if (!res.headersSent) return res.status(500).json({ ok: false, error: `Export failed: ${err.message}` });
+    res.end();
+  }
+});
+
+app.get('/api/exports/history', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const all = Array.isArray(db().exports) ? [...db().exports].reverse() : [];
+  const list = req.actor.role === 'admin' ? all : all.filter((e) => e.byId === req.actor.id && e.byRole === req.actor.role);
+  res.json({ ok: true, history: list.slice(0, 200) });
+});
+
 /* --------------------------- Student view --------------------------- */
 
 app.get('/api/student/:id/summary', (req, res) => {
+  // A student may read only his own summary; staff may read any.
+  if (req.actor.role === 'student' && req.actor.id !== req.params.id) {
+    return res.status(403).json({ ok: false, error: 'Forbidden — students can only view their own attendance.' });
+  }
   const s = studentById(req.params.id);
   if (!s) return res.status(404).json({ ok: false, error: 'Student not found' });
+  const idx = stats.buildIndex(db());
   const lectures = db().lectures
     .filter((l) => l.department === s.department && l.session === s.session && l.shift === s.shift)
     .sort((a, b) => (a.date < b.date ? 1 : -1));
   const recOf = (lecId) => db().attendance.find((a) => a.lectureId === lecId && a.studentId === s.id);
   const withStatus = lectures.map((l) => ({ ...l, status: (recOf(l.id) || {}).status || 'Not Marked' }));
-  const marked = withStatus.filter((l) => l.status !== 'Not Marked');
-  const p = marked.filter((l) => l.status === 'Present').length;
-  const lv = marked.filter((l) => l.status === 'Leave').length;
+
+  const agg = stats.studentStats(db(), idx, s, lectures);
+  const overall = {
+    present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
+    notMarked: agg.notMarked, total: agg.eligible, percentage: agg.percentage,
+  };
 
   const subjects = [...new Set(lectures.map((l) => l.subject))].map((name) => {
-    const ls = withStatus.filter((l) => l.subject === name && l.status !== 'Not Marked');
-    const pp = ls.filter((l) => l.status === 'Present').length;
-    const ll = ls.filter((l) => l.status === 'Leave').length;
-    return { name, present: pp, leave: ll, total: ls.length, percentage: pct(pp + ll, ls.length) };
+    const sub = stats.studentStats(db(), idx, s, lectures.filter((l) => l.subject === name));
+    return {
+      name, present: sub.present, late: sub.late, absent: sub.absent, leave: sub.leave,
+      total: sub.eligible, percentage: sub.percentage,
+    };
   });
 
   const today = todayStr();
   res.json({
     ok: true,
     student: s,
-    overall: { present: p, leave: lv, total: marked.length, percentage: pct(p + lv, marked.length) },
+    overall,
     subjects,
     todayLectures: withStatus.filter((l) => l.date === today),
     history: withStatus,
@@ -579,16 +871,23 @@ app.get('/api/student/:id/summary', (req, res) => {
 
 /* ------------------------------- Leaves ----------------------------- */
 
-app.get('/api/leaves', (req, res) => res.json({ ok: true, leaves: db().leaves }));
+app.get('/api/leaves', (req, res) => {
+  if (req.actor.role === 'student') {
+    return res.json({ ok: true, leaves: db().leaves.filter((l) => l.studentId === req.actor.id) });
+  }
+  res.json({ ok: true, leaves: db().leaves });
+});
 
 const LEAVE_TYPES = ['Sick Leave', 'Casual Leave', 'Emergency Leave', 'Other'];
 const LEAVE_REASONS = ['Fever / Illness', 'Medical Appointment', 'Family Function', 'Family Emergency', 'Personal Work', 'Other'];
 const SEMESTERS = ['1st Semester', '2nd Semester', '3rd Semester', '4th Semester', '5th Semester', '6th Semester', '7th Semester', '8th Semester'];
 
 app.post('/api/leaves', (req, res) => {
+  // Only a student can apply, and only for himself — the record comes
+  // from the session token, never from the request body.
+  if (req.actor.role !== 'student') return res.status(403).json({ ok: false, error: 'Only students can submit leave applications.' });
   const b = req.body || {};
-  const s = studentById(b.studentId);
-  if (!s) return res.status(404).json({ ok: false, error: 'Student not found' });
+  const s = req.actor.record;
   if (!b.fromDate || !b.toDate || !b.reason) return res.status(400).json({ ok: false, error: 'Fill all leave fields' });
   if (b.toDate < b.fromDate) return res.status(400).json({ ok: false, error: 'To Date cannot be before From Date' });
   // Total days, inclusive of both the first and the last day.
@@ -619,12 +918,19 @@ app.post('/api/leaves', (req, res) => {
 });
 
 app.post('/api/leaves/:id/decision', (req, res) => {
+  if (!requireStaff(req, res)) return;
   const leave = db().leaves.find((l) => l.id === req.params.id);
   if (!leave) return res.status(404).json({ ok: false, error: 'Leave not found' });
   const decision = req.body && req.body.status;
   if (!['Approved', 'Rejected'].includes(decision)) return res.status(400).json({ ok: false, error: 'Invalid decision' });
   leave.status = decision;
-  leave.decidedBy = (req.body && req.body.decidedBy) || '';
+  leave.decidedBy = req.actor.name; // from the token — never the request body
+  addAudit({
+    type: 'leave-decision', ...auditActor(req),
+    leaveId: leave.id, decision,
+    studentId: leave.studentId, studentName: leave.studentName, collegeRoll: leave.collegeRoll,
+    reason: `Leave ${decision.toLowerCase()} (${leave.fromDate} to ${leave.toDate})`,
+  });
   if (decision === 'Approved') {
     const s = studentById(leave.studentId);
     if (s) {
@@ -633,15 +939,24 @@ app.post('/api/leaves/:id/decision', (req, res) => {
           l.date >= leave.fromDate && l.date <= leave.toDate)
         .forEach((l) => {
           const rec = db().attendance.find((a) => a.lectureId === l.id && a.studentId === s.id);
-          if (!rec) db().attendance.push({ id: `ATT-${++db().counters.attendance}`, lectureId: l.id, studentId: s.id, status: 'Leave' });
+          if (!rec) {
+            db().attendance.push({ id: `ATT-${++db().counters.attendance}`, lectureId: l.id, studentId: s.id, status: 'Leave' });
+          } else if (rec.status === 'Absent') {
+            // An Absent recorded before the approval becomes Leave, and
+            // the conversion is written to the audit log.
+            rec.status = 'Leave';
+            addAudit({
+              type: 'leave-conversion', ...auditActor(req),
+              studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll,
+              lectureId: l.id, ...lectureSnapshot(l), oldStatus: 'Absent', newStatus: 'Leave', reason: 'Approved leave',
+            });
+          }
         });
     }
   }
   store.persist();
   res.json({ ok: true, leave });
 });
-
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date: todayStr() }));
 
 /* ------------------------------- Start ------------------------------ */
 

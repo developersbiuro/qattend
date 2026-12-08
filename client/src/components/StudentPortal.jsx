@@ -32,7 +32,7 @@ function Calendar({ history }) {
     if (!st) return 'day';
     const marked = st.filter((x) => x !== 'Not Marked');
     if (!marked.length) return 'day';
-    if (marked.every((x) => x === 'Present')) return 'day present';
+    if (marked.every((x) => x === 'Present' || x === 'Late')) return 'day present';
     if (marked.every((x) => x === 'Absent')) return 'day absent';
     if (marked.every((x) => x === 'Leave')) return 'day leave';
     return 'day mixed';
@@ -102,7 +102,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
     .map((date) => {
       const day = byDate[date].filter((l) => l.status !== 'Not Marked');
       if (!day.length) return null;
-      const present = day.filter((l) => l.status === 'Present' || l.status === 'Leave').length;
+      const present = day.filter((l) => l.status === 'Present' || l.status === 'Late').length;
       const d = new Date(`${date}T12:00:00`);
       return {
         date,
@@ -116,7 +116,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
     .filter(Boolean)
     .slice(-5);
 
-  const absentCount = Math.max(0, sum.overall.total - sum.overall.present - (sum.overall.leave || 0));
+  const absentCount = sum.overall.absent || 0;
 
   const activity = [];
   sum.history
@@ -126,8 +126,8 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
     .slice(0, 4)
     .forEach((l) => activity.push({
       id: `h-${l.id}`,
-      color: l.status === 'Present' ? 'teal' : l.status === 'Absent' ? 'red' : 'gold',
-      icon: l.status === 'Present' ? I.checkCircle(16) : l.status === 'Absent' ? I.xCircle(16) : I.send(16),
+      color: l.status === 'Present' || l.status === 'Late' ? 'teal' : l.status === 'Absent' ? 'red' : 'gold',
+      icon: l.status === 'Present' || l.status === 'Late' ? I.checkCircle(16) : l.status === 'Absent' ? I.xCircle(16) : I.send(16),
       text: `Marked ${l.status} — ${l.subject}`,
       sub: `${l.date} • ${l.teacherName || ''}`,
       ts: new Date(`${l.date}T12:00:00`).getTime(),
@@ -204,9 +204,9 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
           </div>
           <div className="card">
             <h3>Subject-wise Attendance</h3>
-            <table><thead><tr><th>Subject</th><th>Present</th><th>%</th></tr></thead>
+            <table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
               <tbody>{sum.subjects.map((s) => (
-                <tr key={s.name}><td>{s.name}</td><td>{s.present}/{s.total}</td>
+                <tr key={s.name}><td>{s.name}</td><td>{s.present + (s.late || 0)}/{s.total}</td>
                   <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
               </tbody></table>
           </div>
@@ -228,9 +228,9 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
         <div>
           <div className="card">
             <h3>Subject-wise Attendance</h3>
-            <table><thead><tr><th>Subject</th><th>Present</th><th>%</th></tr></thead>
+            <table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
               <tbody>{sum.subjects.map((s) => (
-                <tr key={s.name}><td>{s.name}</td><td>{s.present}/{s.total}</td>
+                <tr key={s.name}><td>{s.name}</td><td>{s.present + (s.late || 0)}/{s.total}</td>
                   <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
               </tbody></table>
           </div>

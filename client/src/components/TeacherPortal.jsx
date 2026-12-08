@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import jsQR from 'jsqr';
-import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, downloadCsv } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
+import ReportsCenter from './ReportsCenter.jsx';
 import {
   I, HeroRow, StatCard, AttendanceChart, QuickActions, TodayLectures, RecentActivity,
   fetchDailySeries, weekDates, monthDates, todayLocal, lectureProgress, relDay,
@@ -137,6 +138,9 @@ export function Dashboard({ data, teacher = null, goTo }) {
           'card-reissue': 'Card reissued',
           'student-deactivate': 'Student deactivated',
           'student-reactivate': 'Student reactivated',
+          'leave-decision': 'Leave decided',
+          'leave-conversion': 'Absent converted to Leave',
+          'mark-all-absent': 'Lecture closed (mark all absent)',
         };
         try {
           const r = await api.get('/api/audit');
@@ -168,7 +172,7 @@ export function Dashboard({ data, teacher = null, goTo }) {
   let presentToday = 0;
   todayLecs.forEach((l) => (l.roster || []).forEach((s) => {
     classStudents.add(s.id);
-    if (s.status === 'Present') presentToday++;
+    if (s.status === 'Present' || s.status === 'Late') presentToday++;
   }));
   const seriesPresent = series.reduce((a, d) => a + d.present, 0);
   const seriesMarked = series.reduce((a, d) => a + d.marked, 0);
@@ -312,7 +316,7 @@ function parseCsv(text) {
 }
 
 const CSV_FIELDS = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
-const CSV_OPTIONAL = ['program']; // optional column — defaults to BS-IT when absent/blank
+const CSV_OPTIONAL = ['program', 'semester']; // optional columns — program defaults to BS-IT, semester to 7th
 
 /* Bulk import with PREVIEW: rows are parsed and validated on screen first —
    duplicates (against the system and inside the file) and incomplete rows
@@ -333,7 +337,7 @@ export function CsvImport({ data, refresh, onDone }) {
     reader.onload = () => {
       try {
         const rows = parseCsv(String(reader.result || ''));
-        if (rows.length < 2) { setErr('That CSV has no data rows. The first row must be the header: name, collegeRoll, gcRoll, phone, department, session, shift (program is optional)'); return; }
+        if (rows.length < 2) { setErr('That CSV has no data rows. The first row must be the header: name, collegeRoll, gcRoll, phone, department, session, shift (program and semester are optional)'); return; }
         const header = rows[0].map((h) => String(h).toLowerCase().replace(/[^a-z]/g, ''));
         const colFor = (f) => header.findIndex((h) => h === f.toLowerCase() || h.includes(f.toLowerCase()));
         const idx = {};
@@ -345,7 +349,10 @@ export function CsvImport({ data, refresh, onDone }) {
         const parsed = rows.slice(1).map((r, i) => {
           const values = {};
           CSV_FIELDS.forEach((f) => { values[f] = idx[f] >= 0 ? String(r[idx[f]] ?? '').trim() : ''; });
-          CSV_OPTIONAL.forEach((f) => { values[f] = idx[f] >= 0 ? String(r[idx[f]] ?? '').trim() || DEFAULT_PROGRAM : DEFAULT_PROGRAM; });
+          CSV_OPTIONAL.forEach((f) => {
+            const raw = idx[f] >= 0 ? String(r[idx[f]] ?? '').trim() : '';
+            values[f] = f === 'program' ? raw || DEFAULT_PROGRAM : (SEMESTER_VALUES.includes(raw) ? raw : '7th');
+          });
           const missing = CSV_FIELDS.filter((f) => !values[f]);
           let error = '';
           if (missing.length) error = `Missing: ${missing.join(', ')}`;
@@ -380,7 +387,7 @@ export function CsvImport({ data, refresh, onDone }) {
   return (
     <div style={{ marginTop: 22, borderTop: '1px solid var(--border)', paddingTop: 14 }}>
       <h3>Import Students from CSV</h3>
-      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). An optional <b>program</b> column (e.g. BS-IT, ADP-CS) is also accepted — students without one are set to {DEFAULT_PROGRAM}. You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
+      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). Optional <b>program</b> (e.g. BS-IT, ADP-CS — defaults to {DEFAULT_PROGRAM}) and <b>semester</b> (1st–8th — defaults to 7th) columns are also accepted. You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
       {err && <div className="error">{err}</div>}
       <label className="btn ghost" style={{ textAlign: 'center', margin: 0, display: 'inline-block' }}>
         📄 Choose CSV file<input type="file" accept=".csv,text/csv" style={{ display: 'none' }} onChange={onFile} />
@@ -395,11 +402,11 @@ export function CsvImport({ data, refresh, onDone }) {
         <div style={{ marginTop: 12 }}>
           <p><b>{readyCount}</b> row(s) ready to import, <b>{badCount}</b> row(s) with errors (these will be skipped).</p>
           <div style={{ maxHeight: 320, overflow: 'auto' }}>
-            <table><thead><tr><th>Row</th><th>Name</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Session</th><th>Shift</th><th>Status</th></tr></thead>
+            <table><thead><tr><th>Row</th><th>Name</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Status</th></tr></thead>
               <tbody>{preview.map((p) => (
                 <tr key={p.row} style={p.ok ? {} : { background: '#fef2f2' }}>
                   <td>{p.row}</td><td>{p.values.name}</td><td>{p.values.collegeRoll}</td><td>{p.values.gcRoll}</td>
-                  <td>{p.values.department}</td><td>{p.values.program}</td><td>{p.values.session}</td><td>{p.values.shift}</td>
+                  <td>{p.values.department}</td><td>{p.values.program}</td><td>{p.values.semester}</td><td>{p.values.session}</td><td>{p.values.shift}</td>
                   <td>{p.ok ? <span className="chip present">Ready</span> : <span className="chip absent">{p.error}</span>}</td>
                 </tr>))}
               </tbody></table>
@@ -422,7 +429,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [filter, setFilter] = useState('');
-  const [form, setForm] = useState({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, session: '', shift: '', teacherId: '', password: '' });
+  const [form, setForm] = useState({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', teacherId: '', password: '' });
 
   /* Shell navigation presets: the sidebar's Students/Subjects items and the
      topbar search land here with a form kind and/or a student-list filter. */
@@ -467,7 +474,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
       if (kind === 'student') { await api.post('/api/students', form); setMsg(`Student "${form.name}" registered — QR ID card is ready in the QR Cards tab.`); }
       if (kind === 'teacher') { await api.post('/api/teachers', form); setMsg(`Teacher "${form.name}" registered with ID ${form.teacherId}.`); }
       if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department }); setMsg(`Subject "${form.name}" added.`); }
-      setForm({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, session: '', shift: '', teacherId: '', password: '' });
+      setForm({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', teacherId: '', password: '' });
       refresh();
     } catch (ex) { setErr(ex.message); }
   }
@@ -476,7 +483,8 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
     <div className="card">
       <h3>Register</h3>
       <div className="tabs">
-        {['student', 'teacher', 'subject'].map((k) => (
+        {/* Teacher accounts are created by the Super Admin only (server-enforced too). */}
+        {(isAdmin ? ['student', 'teacher', 'subject'] : ['student', 'subject']).map((k) => (
           <button key={k} className={kind === k ? 'active' : ''} onClick={() => setKind(k)}>{k[0].toUpperCase() + k.slice(1)}</button>
         ))}
       </div>
@@ -501,6 +509,14 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
         <div className="row">
           <ListDropdown label="Department" value={form.department} onChange={(v) => set('department', v)} options={deptOptions} />
           {kind === 'student' && <ListDropdown label="Program" value={form.program} onChange={(v) => set('program', v)} options={programOptions} />}
+          {kind === 'student' && (
+            <div>
+              <label>Semester</label>
+              <select value={form.semester} onChange={(e) => set('semester', e.target.value)} required>
+                {SEMESTER_VALUES.map((s) => <option key={s} value={s}>{s} Semester</option>)}
+              </select>
+            </div>
+          )}
           {kind === 'student' && <ListDropdown label="Session" value={form.session} onChange={(v) => set('session', v)} options={sessionOptions} />}
           {kind !== 'subject' && (
             <div>
@@ -527,11 +543,11 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
       {isAdmin
         ? <p className="muted">Deactivate a student who has left the college: his record and attendance history are kept, but he can no longer be marked and his QR card stops working. You can reactivate him any time.</p>
         : <p className="muted">Only the Super Admin can deactivate or remove a student. If a student has left the college, please ask the Super Admin — his history is never deleted by teachers.</p>}
-      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Session</th><th>Shift</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead>
+      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead>
         <tbody>{shownStudents.map((s) => (
           <tr key={s.id} style={s.active === false ? { opacity: 0.65 } : {}}>
             <td><b>{s.name}</b><br /><span className="muted">{s.phone}</span></td>
-            <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.session}</td><td>{s.shift}</td>
+            <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.semester || '7th'}</td><td>{s.session}</td><td>{s.shift}</td>
             <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             {isAdmin && (
               <td>{s.active === false
@@ -730,6 +746,7 @@ export function Scanner({ data, teacher }) {
   }
 
   const presentCount = roster.filter((s) => s.status === 'Present').length;
+  const lateCount = roster.filter((s) => s.status === 'Late').length;
   return (
     <div className="card">
       <h3>Scanner Console — {teacher.name} ({teacher.teacherId})</h3>
@@ -750,7 +767,7 @@ export function Scanner({ data, teacher }) {
             <button className="btn ghost" onClick={markAllAbsent}>Mark All Unmarked Absent</button>
           </div>
           {camOn && <div style={{ marginTop: 12 }}><video ref={videoRef} className="scan-video" muted playsInline /></div>}
-          <h3 style={{ marginTop: 18 }}>Class Roster — {presentCount}/{roster.length} present</h3>
+          <h3 style={{ marginTop: 18 }}>Class Roster — {presentCount}/{roster.length} present{lateCount ? ` • ${lateCount} late` : ''}</h3>
           {roster.map((s) => (
             <div className="roster-item" key={s.id} style={s.active === false ? { opacity: 0.6 } : {}}>
               <div><b>{s.name}</b> <span className="muted">({s.collegeRoll})</span></div>
@@ -760,6 +777,7 @@ export function Scanner({ data, teacher }) {
                   : (<>
                     {s.status ? <span className={`chip ${s.status.toLowerCase()}`}>{s.status}</span> : <span className="chip none">Not marked</span>}
                     <button className="btn small green" onClick={() => mark(s, 'Present')}>Present</button>
+                    <button className="btn small amber" onClick={() => mark(s, 'Late')}>Late</button>
                     <button className="btn small red" onClick={() => mark(s, 'Absent')}>Absent</button>
                   </>)}
               </div>
@@ -772,97 +790,14 @@ export function Scanner({ data, teacher }) {
   );
 }
 
-/* ------------------------------- Reports ------------------------------- */
-export function Reports({ data }) {
-  const [date, setDate] = useState(today());
-  const [scope, setScope] = useState({ department: '', session: '', shift: '', subject: '' });
-  const [reg, setReg] = useState(null);
-  const [def, setDef] = useState([]);
-  const [abs, setAbs] = useState([]);
-  const qs = new URLSearchParams({ department: scope.department, session: scope.session, shift: scope.shift, subject: scope.subject }).toString();
-
-  useEffect(() => {
-    api.get(`/api/reports/register?date=${date}&${qs}`).then(setReg).catch(() => setReg(null));
-    api.get(`/api/reports/defaulters?${qs}`).then((r) => setDef(r.defaulters)).catch(() => setDef([]));
-  }, [date, qs]);
-  useEffect(() => {
-    api.get(`/api/reports/absent-today?${new URLSearchParams({ department: scope.department, session: scope.session, shift: scope.shift }).toString()}`)
-      .then((r) => setAbs(r.absent)).catch(() => setAbs([]));
-  }, [scope.department, scope.session, scope.shift]);
-
-  function exportRegister() {
-    if (!reg) return;
-    const rows = [['Date', 'Department', 'Session', 'Shift', 'Subject', 'Teacher', 'Student', 'College Roll', 'Status']];
-    reg.lectures.forEach((l) => l.roster.forEach((s) => rows.push([reg.date, l.department, l.session, l.shift, l.subject, l.teacherName, s.name, s.collegeRoll, s.status || 'Not Marked'])));
-    downloadCsv(`rollsync-register-${reg.date}.csv`, rows);
-  }
-  function exportDefaulters() {
-    const rows = [['Student', 'College Roll', 'GC Roll', 'Phone', 'Department', 'Session', 'Shift', 'Present', 'Total', 'Percentage']];
-    def.forEach((d) => rows.push([d.student.name, d.student.collegeRoll, d.student.gcRoll, d.student.phone, d.student.department, d.student.session, d.student.shift, d.present, d.total, d.percentage + '%']));
-    downloadCsv('rollsync-defaulters.csv', rows);
-  }
-
-  return (
-    <div>
-      <div className="card">
-        <h3>Reports</h3>
-        <div className="row">
-          <div><label>Date</label><input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
-        </div>
-        <div style={{ marginTop: 6 }}><ScopeFilters data={data} scope={scope} setScope={setScope} includeSubject allowAll /></div>
-        <button className="btn" style={{ marginTop: 12 }} onClick={exportRegister}>⬇ Export Register (CSV)</button>
-      </div>
-
-      <div className="card">
-        <h3>Daily Register — {date}{scope.subject ? ` — ${scope.subject}` : ' — All Lectures'}</h3>
-        {reg && reg.lectures.length === 0 && <p className="muted">No lectures on this date for this scope.</p>}
-        {reg && reg.lectures.map((l) => (
-          <div key={l.id} style={{ marginBottom: 14 }}>
-            <b>{l.subject}</b> <span className="muted">— {l.department} • {l.session} • {l.shift} • {l.teacherName}</span>
-            <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              {l.roster.map((s) => (
-                <span key={s.id} className={`chip ${s.status ? s.status.toLowerCase() : 'none'}`}>{s.name}: {s.status || 'Not Marked'}</span>
-              ))}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div className="grid two">
-        <div className="card">
-          <h3>Defaulters — below 75%{scope.subject ? ` in ${scope.subject}` : ''}</h3>
-          <button className="btn small ghost" onClick={exportDefaulters}>⬇ CSV</button>
-          <table><thead><tr><th>Student</th><th>Present</th><th>%</th><th>Status</th></tr></thead>
-            <tbody>{def.map((d) => (
-              <tr key={d.student.id}><td>{d.student.name}<br /><span className="muted">{d.student.department} • {d.student.shift}</span></td>
-                <td>{d.present}/{d.total}</td><td><b>{d.percentage}%</b></td>
-                <td><span className="chip warn">{d.percentage < 50 ? 'Critical' : 'Warning'}</span></td></tr>))}
-            </tbody></table>
-          {def.length === 0 && <p className="muted">No defaulters in this scope. 🎉</p>}
-        </div>
-        <div className="card">
-          <h3>Absent Today — WhatsApp Alerts</h3>
-          {abs.map((a) => (
-            <div className="roster-item" key={a.student.id}>
-              <div><b>{a.student.name}</b><br /><span className="muted">{a.subject} • {a.student.phone}</span></div>
-              <a className="btn small green" target="_blank" rel="noreferrer"
-                href={`https://wa.me/${('92' + a.student.phone.replace(/[^0-9]/g, '').replace(/^0/, '')).replace(/^920/, '92')}`}>WhatsApp</a>
-            </div>
-          ))}
-          {abs.length === 0 && <p className="muted">No absents recorded today in this scope.</p>}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 /* -------------------------------- Leaves ------------------------------- */
 export function Leaves({ approverName = '' }) {
   const [leaves, setLeaves] = useState([]);
   const load = () => api.get('/api/leaves').then((r) => setLeaves(r.leaves)).catch(() => {});
   useEffect(load, []);
   async function decide(id, status) {
-    await api.post(`/api/leaves/${id}/decision`, { status, decidedBy: approverName });
+    // decidedBy is taken from the session token on the server.
+    await api.post(`/api/leaves/${id}/decision`, { status });
     load();
   }
   return (
@@ -896,7 +831,7 @@ export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
       {tab === 'scanner' && <Scanner data={data} teacher={teacher} />}
       {tab === 'lectures' && <LecturesView teacher={teacher} />}
-      {tab === 'reports' && <Reports data={data} />}
+      {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName={teacher.name} />}
     </div>
   );

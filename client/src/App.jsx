@@ -56,6 +56,11 @@ export default function App() {
   const [query, setQuery] = useState('');
 
   const refresh = useCallback(() => api.get('/api/bootstrap').then(setData).catch(() => {}), []);
+  /* Sessions saved before token auth existed have no token — send them
+     back to the login screen instead of a shell that cannot load data. */
+  useEffect(() => {
+    if (session && !session.token) { localStorage.removeItem(KEY); setSession(null); }
+  }, [session]);
   useEffect(() => { if (session) refresh(); }, [session, refresh]);
 
   const loadPending = useCallback(() => {
@@ -72,6 +77,8 @@ export default function App() {
     setSession(s);
   }
   function logout() {
+    // Invalidate the token on the server, then clear the local session.
+    api.post('/api/auth/logout', {}).catch(() => {});
     localStorage.removeItem(KEY);
     setSession(null);
   }

@@ -1,5 +1,7 @@
 'use strict';
 
+const { hashPassword } = require('./passwords');
+
 /**
  * Seed data for RollSync demo mode.
  *
@@ -29,14 +31,15 @@ function iso(d) {
 
 function buildSeed() {
   // Super Admin — one college-wide account, not tied to any department/shift.
+  // Passwords are stored as scrypt hashes from the start (see passwords.js).
   const admins = [
-    { id: 'admin', name: 'Super Admin', role: 'superadmin', password: 'Admin#123' },
+    { id: 'admin', name: 'Super Admin', role: 'superadmin', password: hashPassword('Admin#123') },
   ];
 
   const teachers = [
-    { id: 'T-101', teacherId: 'T-101', name: 'Prof. Ayesha Khan', department: 'Information Technology', shift: 'Morning', password: 'Ayesha#101' },
-    { id: 'T-102', teacherId: 'T-102', name: 'Bilal Ahmed', department: 'Computer Science', shift: 'Morning', password: 'Bilal#102' },
-    { id: 'T-103', teacherId: 'T-103', name: 'Fatima Noor', department: 'Information Technology', shift: 'Evening', password: 'Fatima#103' },
+    { id: 'T-101', teacherId: 'T-101', name: 'Prof. Ayesha Khan', department: 'Information Technology', shift: 'Morning', password: hashPassword('Ayesha#101') },
+    { id: 'T-102', teacherId: 'T-102', name: 'Bilal Ahmed', department: 'Computer Science', shift: 'Morning', password: hashPassword('Bilal#102') },
+    { id: 'T-103', teacherId: 'T-103', name: 'Fatima Noor', department: 'Information Technology', shift: 'Evening', password: hashPassword('Fatima#103') },
   ];
 
   const subjects = [
@@ -87,7 +90,7 @@ function buildSeed() {
     ],
   };
 
-  students.forEach((s) => { s.active = true; s.cardVersion = 1; });
+  students.forEach((s) => { s.active = true; s.cardVersion = 1; s.semester = '7th'; });
 
   const scopeOf = (s) => `${s.department}|${s.session}|${s.shift}`;
   const scopes = [...new Set(students.map(scopeOf))];
@@ -179,7 +182,10 @@ function buildSeed() {
     attendance,
     leaves,
     audit: [],
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0 },
+    sessions: [], // login tokens (see index.js auth) — persisted with the data
+    exports: [], // export history
+    settings: { defaulterThreshold: 75 },
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0 },
   };
 }
 

@@ -19,13 +19,13 @@ export default function Login({ onLogin }) {
     try {
       if (mode === 'admin') {
         const r = await api.post('/api/auth/admin-login', { adminId: teacherId, password });
-        onLogin({ type: 'admin', admin: r.admin });
+        onLogin({ type: 'admin', admin: r.admin, token: r.token });
       } else if (mode === 'teacher') {
         const r = await api.post('/api/auth/teacher-login', { teacherId, password });
-        onLogin({ type: 'teacher', teacher: r.teacher });
+        onLogin({ type: 'teacher', teacher: r.teacher, token: r.token });
       } else {
         const r = await api.post('/api/auth/student-login', { collegeRoll, gcRoll });
-        onLogin({ type: 'student', student: r.student });
+        onLogin({ type: 'student', student: r.student, token: r.token });
       }
     } catch (err) {
       setError(err.message);

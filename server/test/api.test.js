@@ -1,0 +1,372 @@
+'use strict';
+
+/* Integration tests for the RollSync API (demo mode, in-memory seed).
+   Run with: npm test   (Node's built-in test runner — no extra deps). */
+
+delete process.env.MONGO_URI; // force demo mode before the app loads
+
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+
+const app = require('../src/index');
+
+let server;
+let base;
+const tokens = {};
+
+async function req(method, path, { token, body, headers = {} } = {}) {
+  const res = await fetch(`${base}${path}`, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...headers,
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* binary downloads */ }
+  return { status: res.status, json, text, headers: res.headers, buffer: Buffer.from(text, 'binary') };
+}
+
+async function loginAdmin() {
+  const r = await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } });
+  assert.equal(r.status, 200, 'admin login');
+  return r.json.token;
+}
+async function loginTeacher(id = 'T-101', pw = 'Ayesha#101') {
+  const r = await req('POST', '/api/auth/teacher-login', { body: { teacherId: id, password: pw } });
+  assert.equal(r.status, 200, `teacher login ${id}`);
+  return r.json.token;
+}
+async function loginStudent(roll = '232838', gc = '113536') {
+  const r = await req('POST', '/api/auth/student-login', { body: { collegeRoll: roll, gcRoll: gc } });
+  assert.equal(r.status, 200, `student login ${roll}`);
+  return r.json;
+}
+
+/* Fresh seed + fresh tokens (reset wipes sessions, so log in AFTER it). */
+async function resetAll() {
+  const adminToken = await loginAdmin().catch(() => null);
+  if (adminToken) await req('POST', '/api/admin/reset-demo', { token: adminToken });
+  tokens.admin = await loginAdmin();
+  tokens.t101 = await loginTeacher('T-101', 'Ayesha#101');
+  tokens.t102 = await loginTeacher('T-102', 'Bilal#102');
+  const st = await loginStudent();
+  tokens.student = st.token;
+  tokens.studentId = st.student.id;
+}
+
+before(async () => {
+  await new Promise((resolve) => { server = app.listen(0, resolve); });
+  base = `http://127.0.0.1:${server.address().port}`;
+  await resetAll();
+});
+after(() => server.close());
+
+const SCOPE = { department: 'Information Technology', session: '2023-2027', shift: 'Evening' };
+const SUBJ = 'Programming Fundamentals';
+
+/* ---------------------------------------------------------- (e) auth */
+test('permissions: tokens required, headers not trusted, roles enforced', async () => {
+  // No token at all → 401
+  assert.equal((await req('GET', '/api/bootstrap')).status, 401);
+  assert.equal((await req('GET', '/api/reports/query')).status, 401);
+  assert.equal((await req('GET', '/api/exports/preview?type=summary')).status, 401);
+  // Spoofed X-Actor header WITHOUT a token → still 401 (headers grant nothing)
+  const spoof = await req('GET', '/api/bootstrap', { headers: { 'X-Actor-Role': 'admin', 'X-Actor-Id': 'admin', 'X-Actor-Name': 'Super Admin' } });
+  assert.equal(spoof.status, 401);
+  // Garbage token → 401
+  assert.equal((await req('GET', '/api/bootstrap', { token: 'deadbeef' })).status, 401);
+  // Student token: exports forbidden, other student's summary forbidden, own summary OK
+  assert.equal((await req('GET', '/api/exports/preview?type=summary', { token: tokens.student })).status, 403);
+  assert.equal((await req('GET', '/api/exports/download?type=summary&format=csv', { token: tokens.student })).status, 403);
+  assert.equal((await req('GET', '/api/student/ST-2/summary', { token: tokens.student })).status, 403);
+  assert.equal((await req('GET', `/api/student/${tokens.studentId}/summary`, { token: tokens.student })).status, 200);
+  // Student token: admin-only and staff-only actions forbidden
+  assert.equal((await req('POST', '/api/admin/reset-demo', { token: tokens.student })).status, 403);
+  assert.equal((await req('POST', '/api/students', { token: tokens.student, body: {} })).status, 403);
+  assert.equal((await req('GET', '/api/audit', { token: tokens.student })).status, 403);
+  // Teacher token: admin-only actions forbidden
+  assert.equal((await req('POST', '/api/admin/reset-demo', { token: tokens.t101 })).status, 403);
+  assert.equal((await req('POST', '/api/teachers', { token: tokens.t101, body: {} })).status, 403);
+  assert.equal((await req('POST', '/api/students/ST-2/deactivate', { token: tokens.t101, body: {} })).status, 403);
+  // Wrong password → 401; correct demo logins all work (checked in resetAll)
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'wrong' } })).status, 401);
+  // Bootstrap scoping: teacher must NOT receive GC Roll numbers; admin must.
+  const tBoot = await req('GET', '/api/bootstrap', { token: tokens.t101 });
+  assert.equal(tBoot.status, 200);
+  assert.ok(tBoot.json.students.length > 0);
+  assert.ok(tBoot.json.students.every((s) => s.gcRoll === undefined), 'teacher bootstrap leaks gcRoll');
+  const aBoot = await req('GET', '/api/bootstrap', { token: tokens.admin });
+  assert.ok(aBoot.json.students.every((s) => typeof s.gcRoll === 'string'));
+  // Student bootstrap: only his own record
+  const sBoot = await req('GET', '/api/bootstrap', { token: tokens.student });
+  assert.equal(sBoot.json.students.length, 1);
+  assert.equal(sBoot.json.students[0].id, tokens.studentId);
+  // No password hashes anywhere in bootstrap payloads
+  assert.ok(!JSON.stringify(aBoot.json).includes('scrypt$'), 'bootstrap leaks a password hash');
+  assert.ok(!JSON.stringify(tBoot.json).includes('scrypt$'), 'bootstrap leaks a password hash');
+});
+
+/* ------------------------------------------- (a)+(f) calc & leave flow */
+test('calculation: Late counts, approved leave excluded + converted, unmarked counts in denominator', async () => {
+  await resetAll();
+  // Register a test student in the IT / 2023-2027 / Evening scope.
+  const reg = await req('POST', '/api/students', {
+    token: tokens.t101,
+    body: { name: 'Test Student', collegeRoll: '900001', gcRoll: '900101', phone: '0300-0000001', ...SCOPE, program: 'BS-IT', semester: '5th' },
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.json));
+  const sid = reg.json.student.id;
+  const mark = (date, studentId, status) => req('POST', '/api/attendance/mark', {
+    token: tokens.t101,
+    body: { ...SCOPE, subject: SUBJ, date, studentId, status },
+  });
+  // D1 Present, D2 Late, D3 Absent (will be converted by approved leave)
+  assert.equal((await mark('2026-01-05', sid, 'Present')).status, 200);
+  assert.equal((await mark('2026-01-06', sid, 'Late')).status, 200);
+  assert.equal((await mark('2026-01-07', sid, 'Absent')).status, 200);
+  // D4: a lecture exists (Abdullah marked) but our student is never marked → Not Marked, still eligible
+  assert.equal((await mark('2026-01-08', tokens.studentId, 'Present')).status, 200);
+
+  // Student applies for leave on D3 only; teacher approves.
+  const stLogin = await loginStudent('900001', '900101');
+  const applied = await req('POST', '/api/leaves', {
+    token: stLogin.token,
+    body: { fromDate: '2026-01-07', toDate: '2026-01-07', reason: 'Fever / Illness', leaveType: 'Sick Leave', semester: '5th Semester' },
+  });
+  assert.equal(applied.status, 200, JSON.stringify(applied.json));
+  const leaveId = applied.json.leave.id;
+  const decided = await req('POST', `/api/leaves/${leaveId}/decision`, { token: tokens.t101, body: { status: 'Approved' } });
+  assert.equal(decided.status, 200);
+  assert.equal(decided.json.leave.decidedBy, 'Prof. Ayesha Khan', 'decidedBy must come from the token');
+
+  // The Absent on D3 was converted to Leave (visible in the register).
+  const regDay = await req('GET', '/api/reports/register?date=2026-01-07', { token: tokens.t101 });
+  const lec = regDay.json.lectures.find((l) => l.subject === SUBJ);
+  const row = lec.roster.find((s) => s.id === sid);
+  assert.equal(row.status, 'Leave', 'Absent must be converted to Leave on approval');
+
+  // Shared calculation: eligible = D1, D2, D4 = 3 (D3 excluded — approved leave);
+  // attended = Present + Late = 2 → 66.7%.
+  const q = await req('GET', '/api/reports/query?collegeRoll=900001&from=2026-01-01&to=2026-01-31', { token: tokens.t101 });
+  const sum = q.json.summary.find((s) => s.studentId === sid);
+  assert.ok(sum, 'summary row for test student');
+  assert.equal(sum.present, 1);
+  assert.equal(sum.late, 1);
+  assert.equal(sum.absent, 0);
+  assert.equal(sum.notMarked, 1);
+  assert.equal(sum.eligible, 3);
+  assert.equal(sum.percentage, 66.7);
+
+  // The student summary endpoint must agree with the (unranged) reports
+  // query — same helper, same numbers, including seed lectures.
+  const qAll = await req('GET', '/api/reports/query?collegeRoll=900001', { token: tokens.admin });
+  const sumAll = qAll.json.summary.find((s) => s.studentId === sid);
+  const own = await req('GET', `/api/student/${sid}/summary`, { token: tokens.t101 });
+  assert.equal(own.json.overall.total, sumAll.eligible);
+  assert.equal(own.json.overall.percentage, sumAll.percentage);
+
+  // (f) Lecture created AFTER an approval auto-gets Leave records:
+  // approve leave for D5 first, then open the D5 lecture by marking Abdullah.
+  const applied2 = await req('POST', '/api/leaves', {
+    token: stLogin.token,
+    body: { fromDate: '2026-01-09', toDate: '2026-01-09', reason: 'Personal Work', leaveType: 'Casual Leave', semester: '5th Semester' },
+  });
+  await req('POST', `/api/leaves/${applied2.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Approved' } });
+  assert.equal((await mark('2026-01-09', tokens.studentId, 'Present')).status, 200);
+  const regDay5 = await req('GET', '/api/reports/register?date=2026-01-09', { token: tokens.t101 });
+  const lec5 = regDay5.json.lectures.find((l) => l.subject === SUBJ);
+  assert.equal(lec5.roster.find((s) => s.id === sid).status, 'Leave', 'lecture created after approval must auto-create the Leave record');
+  // …and D5 stays out of the eligible denominator.
+  const q2 = await req('GET', '/api/reports/query?collegeRoll=900001&from=2026-01-01&to=2026-01-31', { token: tokens.t101 });
+  assert.equal(q2.json.summary.find((s) => s.studentId === sid).eligible, 3);
+
+  // Pending / rejected leave has NO effect: apply + reject a leave for D4 —
+  // the Not Marked D4 lecture must remain eligible (percentage unchanged).
+  const applied3 = await req('POST', '/api/leaves', {
+    token: stLogin.token,
+    body: { fromDate: '2026-01-08', toDate: '2026-01-08', reason: 'Personal Work', leaveType: 'Casual Leave', semester: '5th Semester' },
+  });
+  await req('POST', `/api/leaves/${applied3.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Rejected' } });
+  const q3 = await req('GET', '/api/reports/query?collegeRoll=900001&from=2026-01-01&to=2026-01-31', { token: tokens.t101 });
+  assert.equal(q3.json.summary.find((s) => s.studentId === sid).percentage, 66.7);
+});
+
+/* ------------------------------------------------- (b) duplicate scan */
+test('duplicate scan prevention: second scan reports already marked, no duplicate record', async () => {
+  await resetAll();
+  const body = { ...SCOPE, subject: 'Web Development', date: '2026-02-02', roll: '232838' };
+  const first = await req('POST', '/api/attendance/scan', { token: tokens.t101, body });
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.ok(!first.json.alreadyMarked);
+  const second = await req('POST', '/api/attendance/scan', { token: tokens.t101, body });
+  assert.equal(second.status, 200);
+  assert.equal(second.json.alreadyMarked, true);
+  // Exactly one detailed row for that student+lecture in the report.
+  const q = await req('GET', '/api/reports/query?collegeRoll=232838&subject=Web%20Development&from=2026-02-02&to=2026-02-02', { token: tokens.t101 });
+  assert.equal(q.json.lectures.length, 1);
+  assert.equal(q.json.lectures[0].status, 'Present');
+  // Unknown roll is rejected.
+  const bad = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...body, roll: '000000' } });
+  assert.equal(bad.status, 404);
+});
+
+/* ------------------------------------------- (c) combined filter query */
+test('reports query: department + subject + status + roll filters combine', async () => {
+  await resetAll();
+  const reg = await req('POST', '/api/students', {
+    token: tokens.admin,
+    body: { name: 'Filter Student', collegeRoll: '900002', gcRoll: '900102', phone: '0300-0000002', ...SCOPE, semester: '3rd' },
+  });
+  const sid = reg.json.student.id;
+  const mark = (date, subject, status) => req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject, date, studentId: sid, status } });
+  await mark('2026-03-02', SUBJ, 'Absent');
+  await mark('2026-03-03', SUBJ, 'Present');
+  await mark('2026-03-03', 'Database Systems', 'Absent');
+
+  const all = await req('GET', `/api/reports/query?collegeRoll=900002&department=${encodeURIComponent(SCOPE.department)}&from=2026-03-01&to=2026-03-31`, { token: tokens.admin });
+  assert.equal(all.json.lectures.length, 3);
+  const bySubject = await req('GET', `/api/reports/query?collegeRoll=900002&department=${encodeURIComponent(SCOPE.department)}&subject=${encodeURIComponent(SUBJ)}&from=2026-03-01&to=2026-03-31`, { token: tokens.admin });
+  assert.equal(bySubject.json.lectures.length, 2);
+  assert.ok(bySubject.json.lectures.every((r) => r.subject === SUBJ));
+  const combined = await req('GET', `/api/reports/query?collegeRoll=900002&department=${encodeURIComponent(SCOPE.department)}&subject=${encodeURIComponent(SUBJ)}&status=Absent&from=2026-03-01&to=2026-03-31`, { token: tokens.admin });
+  assert.equal(combined.json.lectures.length, 1);
+  assert.equal(combined.json.lectures[0].status, 'Absent');
+  assert.equal(combined.json.lectures[0].date, '2026-03-02');
+  // Semester filter: the student is 3rd semester; asking for 5th excludes him.
+  const sem = await req('GET', '/api/reports/query?collegeRoll=900002&semester=5th', { token: tokens.admin });
+  assert.equal(sem.json.summary.length, 0);
+  const semOk = await req('GET', '/api/reports/query?collegeRoll=900002&semester=3rd', { token: tokens.admin });
+  assert.equal(semOk.json.summary.length, 1);
+  // Teacher scoping: T-102 (Bilal) did not take these lectures — his query is empty,
+  // and rows in T-101's query all belong to T-101 when both have lectures in seed data.
+  const t102q = await req('GET', '/api/reports/query?collegeRoll=900002', { token: tokens.t102 });
+  assert.equal(t102q.json.lectures.length, 0);
+  const t101q = await req('GET', '/api/reports/query', { token: tokens.t101 });
+  assert.ok(t101q.json.lectures.every((r) => r.teacherId === 'T-101'), 'teacher query leaked another teacher\'s lectures');
+});
+
+/* ------------------------------------------------- (d)+(g)+(h) exports */
+test('exports: BOM, Urdu names, formula guard, numeric %, counts match preview and screen, empty exports valid', async () => {
+  await resetAll();
+  // Urdu-named student + a formula-looking name, same scope.
+  const urdu = await req('POST', '/api/students', {
+    token: tokens.admin,
+    body: { name: 'علی رضا', collegeRoll: '900003', gcRoll: '900103', phone: '0300-0000003', ...SCOPE, semester: '7th' },
+  });
+  assert.equal(urdu.status, 200, JSON.stringify(urdu.json));
+  const evil = await req('POST', '/api/students', {
+    token: tokens.admin,
+    body: { name: '=2+5+cmd', collegeRoll: '900004', gcRoll: '900104', phone: '0300-0000004', ...SCOPE, semester: '7th' },
+  });
+  assert.equal(evil.status, 200);
+  await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-04-01', studentId: urdu.json.student.id, status: 'Present' } });
+  await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-04-02', studentId: urdu.json.student.id, status: 'Absent' } });
+
+  // Preview count == on-screen query detailed count == CSV data rows.
+  const filters = `department=${encodeURIComponent(SCOPE.department)}&subject=${encodeURIComponent(SUBJ)}&from=2026-04-01&to=2026-04-02`;
+  const screen = await req('GET', `/api/reports/query?${filters}`, { token: tokens.admin });
+  const preview = await req('GET', `/api/exports/preview?type=detailed&${filters}`, { token: tokens.admin });
+  assert.equal(preview.status, 200, JSON.stringify(preview.json));
+  assert.equal(preview.json.count, screen.json.lectures.length);
+  assert.ok(preview.json.count > 0);
+  assert.equal(preview.json.sample.length, Math.min(10, preview.json.count));
+  assert.ok(preview.json.filename.includes('information-technology'), preview.json.filename);
+
+  const dl = await fetch(`${base}/api/exports/download?type=detailed&format=csv&${filters}`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  assert.equal(dl.status, 200);
+  const buf = Buffer.from(await dl.arrayBuffer());
+  assert.deepEqual([...buf.subarray(0, 3)], [0xEF, 0xBB, 0xBF], 'CSV must start with the UTF-8 BOM');
+  const csv = buf.toString('utf8');
+  assert.ok(csv.includes('علی رضا'), 'Urdu name must survive in the CSV');
+  const dataLines = csv.replace(/^\uFEFF/, '').trim().split('\r\n').slice(1);
+  assert.equal(dataLines.length, preview.json.count, 'CSV row count must equal preview count');
+
+  // Formula guard + numeric percentage in the summary CSV.
+  const sumDl = await fetch(`${base}/api/exports/download?type=summary&format=csv&collegeRoll=900003&from=2026-04-01&to=2026-04-30`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  const sumCsv = Buffer.from(await sumDl.arrayBuffer()).toString('utf8');
+  const urduLine = sumCsv.split('\r\n').find((l) => l.includes('900003'));
+  assert.ok(urduLine, 'summary row for Urdu student');
+  assert.ok(/,50$/.test(urduLine.trim()), `percentage must be a bare number (1 of 2 = 50), got: ${urduLine}`);
+  assert.ok(!urduLine.includes('%'), 'percentage must not carry a % sign');
+  const evilDl = await fetch(`${base}/api/exports/download?type=summary&format=csv&collegeRoll=900004&from=2026-04-01&to=2026-04-30`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  const evilCsv = Buffer.from(await evilDl.arrayBuffer()).toString('utf8');
+  assert.ok(evilCsv.includes("'=2+5+cmd"), 'formula-like cell must be apostrophe-prefixed');
+
+  // XLSX + PDF of the same export are real files.
+  const xlsx = await fetch(`${base}/api/exports/download?type=summary&format=xlsx&collegeRoll=900003&from=2026-04-01&to=2026-04-30`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  assert.equal(xlsx.status, 200);
+  const xbuf = Buffer.from(await xlsx.arrayBuffer());
+  assert.equal(xbuf.subarray(0, 2).toString('latin1'), 'PK', 'XLSX is a zip');
+  const pdf = await fetch(`${base}/api/exports/download?type=summary&format=pdf&collegeRoll=900003&from=2026-04-01&to=2026-04-30`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  assert.equal(pdf.status, 200);
+  const pbuf = Buffer.from(await pdf.arrayBuffer());
+  assert.equal(pbuf.subarray(0, 4).toString('latin1'), '%PDF');
+
+  // (h) Empty range: valid files, zero data rows.
+  const emptyPrev = await req('GET', '/api/exports/preview?type=summary&from=2030-01-01&to=2030-01-31', { token: tokens.admin });
+  assert.equal(emptyPrev.json.count, 0);
+  const emptyCsv = await fetch(`${base}/api/exports/download?type=summary&format=csv&from=2030-01-01&to=2030-01-31`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  assert.equal(emptyCsv.status, 200);
+  const emptyBuf = Buffer.from(await emptyCsv.arrayBuffer());
+  assert.deepEqual([...emptyBuf.subarray(0, 3)], [0xEF, 0xBB, 0xBF]);
+  assert.equal(emptyBuf.toString('utf8').replace(/^\uFEFF/, '').trim().split('\r\n').length, 1, 'header only');
+
+  // Export history recorded the downloads; teacher sees only his own.
+  const hist = await req('GET', '/api/exports/history', { token: tokens.admin });
+  assert.ok(hist.json.history.length >= 4, 'history should record the downloads above');
+  assert.ok(hist.json.history.every((h) => h.byName && h.type && h.format && typeof h.rowCount === 'number'));
+});
+
+/* ------------------------------------------- regression: core flows */
+test('regression: register/import/scan/correction/deactivate/reissue/leave/reset all work with tokens', async () => {
+  await resetAll();
+  // CSV bulk import (staff) with semester column
+  const bulk = await req('POST', '/api/students/bulk', {
+    token: tokens.t101,
+    body: { students: [{ name: 'Bulk One', collegeRoll: '900010', gcRoll: '900110', phone: '0300-0000010', ...SCOPE, semester: '2nd' }] },
+  });
+  assert.equal(bulk.json.imported, 1);
+  assert.equal(bulk.json.results[0].student.semester, '2nd');
+  // Duplicate roll rejected
+  const dup = await req('POST', '/api/students', { token: tokens.t101, body: { name: 'Dup', collegeRoll: '900010', gcRoll: 'x', phone: 'x', ...SCOPE } });
+  assert.equal(dup.status, 400);
+  // Correction requires a reason and is audit-logged with a lecture snapshot
+  const sid = bulk.json.results[0].student.id;
+  await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-04', studentId: sid, status: 'Present' } });
+  const noReason = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-04', studentId: sid, status: 'Absent' } });
+  assert.equal(noReason.status, 400);
+  const corr = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-04', studentId: sid, status: 'Absent', reason: 'Marked by mistake' } });
+  assert.equal(corr.json.corrected, true);
+  // Mark-all-absent writes records + an audit entry
+  const maa = await req('POST', '/api/attendance/mark-all-absent', { token: tokens.t101, body: { ...SCOPE, subject: 'Database Systems', date: '2026-05-05' } });
+  assert.ok(maa.json.marked > 0);
+  const audit = await req('GET', '/api/audit', { token: tokens.admin });
+  const corrEntry = audit.json.audit.find((a) => a.type === 'attendance-correction' && a.studentId === sid);
+  assert.ok(corrEntry && corrEntry.subject === SUBJ && corrEntry.date === '2026-05-04' && corrEntry.teacherName, 'correction audit needs the lecture snapshot');
+  assert.ok(audit.json.audit.some((a) => a.type === 'mark-all-absent' && a.count === maa.json.marked), 'mark-all-absent audit entry missing');
+  // Deactivate → scan refused; reactivate → scan works
+  await req('POST', `/api/students/${sid}/deactivate`, { token: tokens.admin, body: {} });
+  const refused = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-06', roll: '900010' } });
+  assert.equal(refused.status, 400);
+  await req('POST', `/api/students/${sid}/reactivate`, { token: tokens.admin, body: {} });
+  const okScan = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-06', roll: '900010' } });
+  assert.equal(okScan.status, 200);
+  // Card reissue (staff) increments the version
+  const re = await req('POST', `/api/students/${sid}/reissue-card`, { token: tokens.t101, body: {} });
+  assert.equal(re.json.cardVersion, 2);
+  // Defaulter threshold setting: admin can change, teacher cannot
+  assert.equal((await req('POST', '/api/settings', { token: tokens.t101, body: { defaulterThreshold: 60 } })).status, 403);
+  const set = await req('POST', '/api/settings', { token: tokens.admin, body: { defaulterThreshold: 60 } });
+  assert.equal(set.json.defaulterThreshold, 60);
+  const get = await req('GET', '/api/settings', { token: tokens.t101 });
+  assert.equal(get.json.defaulterThreshold, 60);
+  // Logout invalidates the token
+  const t = await loginTeacher('T-103', 'Fatima#103');
+  assert.equal((await req('GET', '/api/bootstrap', { token: t })).status, 200);
+  await req('POST', '/api/auth/logout', { token: t });
+  assert.equal((await req('GET', '/api/bootstrap', { token: t })).status, 401);
+});

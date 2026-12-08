@@ -1,15 +1,13 @@
 // Small fetch wrapper for the RollSync API.
 const SESSION_KEY = 'qattend_session';
 
-/* The signed-in actor (from the login session) is sent on every request so
-   the server can enforce role permissions and write the audit log. */
-function actorHeaders() {
+/* The login session carries an opaque Bearer token issued by the server.
+   It is sent on every request; the server resolves the actor (role, id,
+   permissions) from the token alone — no identity headers are trusted. */
+function authHeaders() {
   try {
     const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
-    if (!s) return {};
-    if (s.type === 'teacher') return { 'X-Actor-Role': 'teacher', 'X-Actor-Id': s.teacher.teacherId || '', 'X-Actor-Name': s.teacher.name || '' };
-    if (s.type === 'admin') return { 'X-Actor-Role': 'admin', 'X-Actor-Id': s.admin.id || '', 'X-Actor-Name': s.admin.name || '' };
-    if (s.type === 'student') return { 'X-Actor-Role': 'student', 'X-Actor-Id': s.student.collegeRoll || '', 'X-Actor-Name': s.student.name || '' };
+    if (s && s.token) return { Authorization: `Bearer ${s.token}` };
   } catch { /* no session yet (login screen) */ }
   return {};
 }
@@ -17,17 +15,32 @@ function actorHeaders() {
 async function call(path, options = {}) {
   const res = await fetch(path, {
     ...options,
-    headers: { 'Content-Type': 'application/json', ...actorHeaders(), ...(options.headers || {}) },
+    headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(options.headers || {}) },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
 
+/* Authenticated file download (server-side exports). Returns the blob
+   and the filename the server chose. */
+async function download(path) {
+  const res = await fetch(path, { headers: { ...authHeaders() } });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Download failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get('Content-Disposition') || '';
+  const m = /filename="([^"]+)"/.exec(cd);
+  return { blob, filename: m ? m[1] : 'rollsync-export' };
+}
+
 export const api = {
   get: (path) => call(path),
   post: (path, body) => call(path, { method: 'POST', body: JSON.stringify(body || {}) }),
   del: (path) => call(path, { method: 'DELETE' }),
+  download,
 };
 
 export const DEPARTMENTS = [
@@ -63,6 +76,8 @@ export const SEMESTERS = [
   '1st Semester', '2nd Semester', '3rd Semester', '4th Semester',
   '5th Semester', '6th Semester', '7th Semester', '8th Semester',
 ];
+/* Student record semester values (short form, stored on the student). */
+export const SEMESTER_VALUES = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
 
 /* QR RULE: the QR code contains the student's College Roll No. ONLY —
    a plain string like "232838". No name, no GC roll, no phone, no other

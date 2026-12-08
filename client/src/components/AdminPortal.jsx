@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
-import { Dashboard, Register, QrCards, Reports, Leaves, Scanner, LecturesView } from './TeacherPortal.jsx';
+import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView } from './TeacherPortal.jsx';
+import ReportsCenter from './ReportsCenter.jsx';
 
 /* Super Admin: the audit trail — attendance corrections (with old/new
    status and the required reason), card reissues and student
@@ -16,6 +17,9 @@ function AuditLog() {
     'card-reissue': 'Card reissued',
     'student-deactivate': 'Student deactivated',
     'student-reactivate': 'Student reactivated',
+    'leave-decision': 'Leave decided',
+    'leave-conversion': 'Absent converted to Leave (approved leave)',
+    'mark-all-absent': 'Lecture closed — mark all absent',
   };
   if (err) return <div className="card"><h3>Audit Log</h3><div className="error">{err}</div></div>;
   if (!rows) return <div className="card">Loading…</div>;
@@ -29,7 +33,7 @@ function AuditLog() {
             <td style={{ whiteSpace: 'nowrap' }}>{new Date(a.at).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</td>
             <td>{label[a.type] || a.type}</td>
             <td>{a.studentName ? <>{a.studentName}<br /><span className="muted">{a.collegeRoll}</span></> : '—'}</td>
-            <td>{a.oldStatus ? `${a.oldStatus} → ${a.newStatus}` : '—'}</td>
+            <td>{a.oldStatus ? `${a.oldStatus} → ${a.newStatus}` : a.count ? `${a.count} student(s)` : a.decision || '—'}</td>
             <td>{a.reason || '—'}</td>
             <td>{a.actorName || a.actorId || a.actorRole || '—'}</td>
           </tr>))}
@@ -118,7 +122,43 @@ function AdminScanner({ data }) {
   );
 }
 
-/* Settings: demo-data reset + the audit log. */
+/* Defaulter threshold: students below this attendance % are reported
+   as defaulters everywhere (Reports Center, exports, dashboard). */
+function ThresholdSetting() {
+  const [value, setValue] = useState('');
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    api.get('/api/settings').then((r) => setValue(String(r.defaulterThreshold))).catch(() => {});
+  }, []);
+  async function save() {
+    setMsg(''); setErr('');
+    try {
+      const r = await api.post('/api/settings', { defaulterThreshold: Number(value) });
+      setValue(String(r.defaulterThreshold));
+      setMsg(`Defaulter threshold saved — students below ${r.defaulterThreshold}% are now defaulters.`);
+    } catch (ex) { setErr(ex.message); }
+  }
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>Defaulter Threshold</h3>
+      <p className="muted">Students whose attendance percentage falls below this value appear in the Defaulter Report and defaulter exports.</p>
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
+      <div className="row" style={{ alignItems: 'end' }}>
+        <div style={{ maxWidth: 220 }}>
+          <label>Threshold (%)</label>
+          <input type="number" min="1" max="100" value={value} onChange={(e) => setValue(e.target.value)} />
+        </div>
+        <div style={{ flex: '0 0 auto' }}>
+          <button className="btn amber" onClick={save}>Save Threshold</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* Settings: defaulter threshold + demo-data reset + the audit log. */
 function Settings({ onReset, msg }) {
   return (
     <div>
@@ -130,6 +170,7 @@ function Settings({ onReset, msg }) {
         <button className="btn red" onClick={onReset}>↺ Reset Demo Data</button>
       </div>
       {msg && <div className="success">{msg}</div>}
+      <ThresholdSetting />
       <AuditLog />
     </div>
   );
@@ -145,7 +186,16 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
 
   async function resetDemo() {
     if (!window.confirm('Reset ALL demo data back to the original seed?\n\nEvery registration, attendance record and leave added since will be lost.')) return;
-    await api.post('/api/admin/reset-demo', {});
+    const r = await api.post('/api/admin/reset-demo', {});
+    // The reset wipes all sessions; the server returns a fresh token for
+    // this Super Admin — swap it into the saved session so the console
+    // keeps working without a fresh login.
+    if (r && r.token) {
+      try {
+        const s = JSON.parse(localStorage.getItem('qattend_session') || 'null');
+        if (s) { s.token = r.token; if (r.admin) s.admin = r.admin; localStorage.setItem('qattend_session', JSON.stringify(s)); }
+      } catch { /* session will simply ask for login again */ }
+    }
     setMsg('Demo data has been reset to the original seed.');
     setEpoch((e) => e + 1);
     refresh();
@@ -159,7 +209,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'register' && <Register data={data} refresh={refresh} role="admin" preset={preset} />}
       {tab === 'lectures' && <LecturesView />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
-      {tab === 'reports' && <Reports data={data} />}
+      {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName="Super Admin" />}
       {tab === 'settings' && <Settings onReset={resetDemo} msg={msg} />}
     </div>
