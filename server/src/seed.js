@@ -51,14 +51,14 @@ function buildSeed() {
   ];
 
   const students = [
-    { id: 'ST-1', name: 'Muhammad Abdullah', collegeRoll: '232838', gcRoll: '113536', phone: '0303-6253428', department: 'Information Technology', session: '2023-2027', shift: 'Evening' },
-    { id: 'ST-2', name: 'Ali Raza', collegeRoll: '232839', gcRoll: '113537', phone: '0321-5550132', department: 'Information Technology', session: '2023-2027', shift: 'Evening' },
-    { id: 'ST-3', name: 'Zain Ul Abideen', collegeRoll: '232840', gcRoll: '113538', phone: '0333-5550147', department: 'Information Technology', session: '2023-2027', shift: 'Evening' },
-    { id: 'ST-4', name: 'Usman Tariq', collegeRoll: '232841', gcRoll: '113539', phone: '0300-5550198', department: 'Information Technology', session: '2023-2027', shift: 'Evening' },
-    { id: 'ST-5', name: 'Hassan Javed', collegeRoll: '232842', gcRoll: '113540', phone: '0345-5550110', department: 'Information Technology', session: '2023-2027', shift: 'Morning' },
-    { id: 'ST-6', name: 'Ahmed Nawaz', collegeRoll: '232843', gcRoll: '113541', phone: '0312-5550163', department: 'Information Technology', session: '2023-2027', shift: 'Morning' },
-    { id: 'ST-7', name: 'Areeba Khan', collegeRoll: '232844', gcRoll: '113542', phone: '0322-5550175', department: 'Computer Science', session: '2022-2026', shift: 'Morning' },
-    { id: 'ST-8', name: 'Daniyal Sheikh', collegeRoll: '232845', gcRoll: '113543', phone: '0334-5550129', department: 'Computer Science', session: '2023-2027', shift: 'Evening' },
+    { id: 'ST-1', name: 'Muhammad Abdullah', collegeRoll: '232838', gcRoll: '113536', phone: '0303-6253428', department: 'Information Technology', program: 'BS-IT', session: '2023-2027', shift: 'Evening' },
+    { id: 'ST-2', name: 'Ali Raza', collegeRoll: '232839', gcRoll: '113537', phone: '0321-5550132', department: 'Information Technology', program: 'BS-IT', session: '2023-2027', shift: 'Evening' },
+    { id: 'ST-3', name: 'Zain Ul Abideen', collegeRoll: '232840', gcRoll: '113538', phone: '0333-5550147', department: 'Information Technology', program: 'BS-IT', session: '2023-2027', shift: 'Evening' },
+    { id: 'ST-4', name: 'Usman Tariq', collegeRoll: '232841', gcRoll: '113539', phone: '0300-5550198', department: 'Information Technology', program: 'BS-IT', session: '2023-2027', shift: 'Evening' },
+    { id: 'ST-5', name: 'Hassan Javed', collegeRoll: '232842', gcRoll: '113540', phone: '0345-5550110', department: 'Information Technology', program: 'BS-IT', session: '2023-2027', shift: 'Morning' },
+    { id: 'ST-6', name: 'Ahmed Nawaz', collegeRoll: '232843', gcRoll: '113541', phone: '0312-5550163', department: 'Information Technology', program: 'BS-IT', session: '2023-2027', shift: 'Morning' },
+    { id: 'ST-7', name: 'Areeba Khan', collegeRoll: '232844', gcRoll: '113542', phone: '0322-5550175', department: 'Computer Science', program: 'BS-CS', session: '2022-2026', shift: 'Morning' },
+    { id: 'ST-8', name: 'Daniyal Sheikh', collegeRoll: '232845', gcRoll: '113543', phone: '0334-5550129', department: 'Computer Science', program: 'BS-CS', session: '2023-2027', shift: 'Evening' },
   ];
 
   // Lecture plans per class scope: rotating { subject, teacherId } combos.

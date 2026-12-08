@@ -109,6 +109,7 @@ app.post('/api/students', (req, res) => {
     gcRoll: String(b.gcRoll).trim(),
     phone: String(b.phone).trim(),
     department: String(b.department).trim(),
+    program: String(b.program || '').trim() || 'BS-IT',
     session: String(b.session).trim(),
     shift: String(b.shift).trim(),
     active: true,
@@ -149,6 +150,7 @@ app.post('/api/students/bulk', (req, res) => {
       gcRoll: String(b.gcRoll).trim(),
       phone: String(b.phone).trim(),
       department: String(b.department).trim(),
+      program: String(b.program || '').trim() || 'BS-IT', // optional in CSV — defaults to BS-IT
       session: String(b.session).trim(),
       shift: String(b.shift).trim(),
       active: true,

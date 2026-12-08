@@ -41,6 +41,15 @@ export const DEPARTMENTS = [
 export const SESSIONS = ['2020-2024', '2021-2025', '2022-2026', '2023-2027', '2024-2028', '2025-2029', '2026-2030', '2027-2031', '2028-2032'];
 export const SHIFTS = ['Morning', 'Evening'];
 
+/* Degree programmes (dropdown on the student form, shown on the ID card —
+   like the real college card, which shows e.g. "BS-IT"). "Other" in the
+   dropdown lets staff type any other programme (e.g. an ADP variant). */
+export const PROGRAMS = [
+  'BS-IT', 'BS-CS', 'BS-SE', 'ADP-IT', 'ADP-CS', 'ADP Commerce',
+  'BS English', 'BS Mathematics', 'BBA',
+];
+export const DEFAULT_PROGRAM = 'BS-IT';
+
 // Standard leave reasons (dropdown on the leave form) and semesters.
 export const LEAVE_REASONS = [
   'Fever / Illness',

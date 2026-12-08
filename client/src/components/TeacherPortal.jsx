@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import jsQR from 'jsqr';
-import { api, DEPARTMENTS, SESSIONS, SHIFTS, downloadCsv } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, downloadCsv } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
 
@@ -135,6 +135,7 @@ function parseCsv(text) {
 }
 
 const CSV_FIELDS = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
+const CSV_OPTIONAL = ['program']; // optional column — defaults to BS-IT when absent/blank
 
 /* Bulk import with PREVIEW: rows are parsed and validated on screen first —
    duplicates (against the system and inside the file) and incomplete rows
@@ -155,17 +156,19 @@ export function CsvImport({ data, refresh, onDone }) {
     reader.onload = () => {
       try {
         const rows = parseCsv(String(reader.result || ''));
-        if (rows.length < 2) { setErr('That CSV has no data rows. The first row must be the header: name, collegeRoll, gcRoll, phone, department, session, shift'); return; }
+        if (rows.length < 2) { setErr('That CSV has no data rows. The first row must be the header: name, collegeRoll, gcRoll, phone, department, session, shift (program is optional)'); return; }
         const header = rows[0].map((h) => String(h).toLowerCase().replace(/[^a-z]/g, ''));
         const colFor = (f) => header.findIndex((h) => h === f.toLowerCase() || h.includes(f.toLowerCase()));
         const idx = {};
         CSV_FIELDS.forEach((f) => { idx[f] = colFor(f); });
+        CSV_OPTIONAL.forEach((f) => { idx[f] = colFor(f); });
         if (idx.name < 0 || idx.collegeRoll < 0) { setErr('Could not find the "name" and "collegeRoll" columns in that CSV header.'); return; }
         const existing = new Set(data.students.map((s) => s.collegeRoll));
         const seenInFile = new Set();
         const parsed = rows.slice(1).map((r, i) => {
           const values = {};
           CSV_FIELDS.forEach((f) => { values[f] = idx[f] >= 0 ? String(r[idx[f]] ?? '').trim() : ''; });
+          CSV_OPTIONAL.forEach((f) => { values[f] = idx[f] >= 0 ? String(r[idx[f]] ?? '').trim() || DEFAULT_PROGRAM : DEFAULT_PROGRAM; });
           const missing = CSV_FIELDS.filter((f) => !values[f]);
           let error = '';
           if (missing.length) error = `Missing: ${missing.join(', ')}`;
@@ -200,7 +203,7 @@ export function CsvImport({ data, refresh, onDone }) {
   return (
     <div style={{ marginTop: 22, borderTop: '1px solid var(--border)', paddingTop: 14 }}>
       <h3>Import Students from CSV</h3>
-      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
+      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). An optional <b>program</b> column (e.g. BS-IT, ADP-CS) is also accepted — students without one are set to {DEFAULT_PROGRAM}. You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
       {err && <div className="error">{err}</div>}
       <label className="btn ghost" style={{ textAlign: 'center', margin: 0, display: 'inline-block' }}>
         📄 Choose CSV file<input type="file" accept=".csv,text/csv" style={{ display: 'none' }} onChange={onFile} />
@@ -215,11 +218,11 @@ export function CsvImport({ data, refresh, onDone }) {
         <div style={{ marginTop: 12 }}>
           <p><b>{readyCount}</b> row(s) ready to import, <b>{badCount}</b> row(s) with errors (these will be skipped).</p>
           <div style={{ maxHeight: 320, overflow: 'auto' }}>
-            <table><thead><tr><th>Row</th><th>Name</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Session</th><th>Shift</th><th>Status</th></tr></thead>
+            <table><thead><tr><th>Row</th><th>Name</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Session</th><th>Shift</th><th>Status</th></tr></thead>
               <tbody>{preview.map((p) => (
                 <tr key={p.row} style={p.ok ? {} : { background: '#fef2f2' }}>
                   <td>{p.row}</td><td>{p.values.name}</td><td>{p.values.collegeRoll}</td><td>{p.values.gcRoll}</td>
-                  <td>{p.values.department}</td><td>{p.values.session}</td><td>{p.values.shift}</td>
+                  <td>{p.values.department}</td><td>{p.values.program}</td><td>{p.values.session}</td><td>{p.values.shift}</td>
                   <td>{p.ok ? <span className="chip present">Ready</span> : <span className="chip absent">{p.error}</span>}</td>
                 </tr>))}
               </tbody></table>
@@ -241,9 +244,10 @@ export function Register({ data, refresh, role = 'teacher' }) {
   const [kind, setKind] = useState('student');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const [form, setForm] = useState({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', session: '', shift: '', teacherId: '', password: '' });
+  const [form, setForm] = useState({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, session: '', shift: '', teacherId: '', password: '' });
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   const deptOptions = useMemo(() => [...new Set([...DEPARTMENTS, ...data.students.map((s) => s.department), ...data.teachers.map((t) => t.department), ...data.subjects.map((s) => s.department)])], [data]);
+  const programOptions = useMemo(() => [...new Set([...PROGRAMS, ...data.students.map((s) => s.program).filter(Boolean)])], [data]);
   const sessionOptions = useMemo(() => [...new Set([...SESSIONS, ...data.students.map((s) => s.session)])], [data]);
   const isAdmin = role === 'admin';
 
@@ -270,7 +274,7 @@ export function Register({ data, refresh, role = 'teacher' }) {
       if (kind === 'student') { await api.post('/api/students', form); setMsg(`Student "${form.name}" registered — QR ID card is ready in the QR Cards tab.`); }
       if (kind === 'teacher') { await api.post('/api/teachers', form); setMsg(`Teacher "${form.name}" registered with ID ${form.teacherId}.`); }
       if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department }); setMsg(`Subject "${form.name}" added.`); }
-      setForm({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', session: '', shift: '', teacherId: '', password: '' });
+      setForm({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, session: '', shift: '', teacherId: '', password: '' });
       refresh();
     } catch (ex) { setErr(ex.message); }
   }
@@ -303,6 +307,7 @@ export function Register({ data, refresh, role = 'teacher' }) {
         )}
         <div className="row">
           <ListDropdown label="Department" value={form.department} onChange={(v) => set('department', v)} options={deptOptions} />
+          {kind === 'student' && <ListDropdown label="Program" value={form.program} onChange={(v) => set('program', v)} options={programOptions} />}
           {kind === 'student' && <ListDropdown label="Session" value={form.session} onChange={(v) => set('session', v)} options={sessionOptions} />}
           {kind !== 'subject' && (
             <div>
@@ -323,11 +328,11 @@ export function Register({ data, refresh, role = 'teacher' }) {
       {isAdmin
         ? <p className="muted">Deactivate a student who has left the college: his record and attendance history are kept, but he can no longer be marked and his QR card stops working. You can reactivate him any time.</p>
         : <p className="muted">Only the Super Admin can deactivate or remove a student. If a student has left the college, please ask the Super Admin — his history is never deleted by teachers.</p>}
-      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Session</th><th>Shift</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead>
+      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Session</th><th>Shift</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead>
         <tbody>{data.students.map((s) => (
           <tr key={s.id} style={s.active === false ? { opacity: 0.65 } : {}}>
             <td><b>{s.name}</b><br /><span className="muted">{s.phone}</span></td>
-            <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.session}</td><td>{s.shift}</td>
+            <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.session}</td><td>{s.shift}</td>
             <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             {isAdmin && (
               <td>{s.active === false

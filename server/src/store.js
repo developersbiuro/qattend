@@ -33,6 +33,9 @@ async function init() {
       db = existing.data;
       if (!Array.isArray(db.admins)) db.admins = buildSeed().admins; // older data has no Super Admin yet
       if (!Array.isArray(db.audit)) db.audit = []; // older data has no audit log yet
+      // Older data has no `program` on students yet — the ID card used to
+      // show the department; programmes default to BS-IT.
+      if (Array.isArray(db.students)) db.students.forEach((s) => { if (!s.program) s.program = 'BS-IT'; });
       console.log('[QAttend] MongoDB Atlas connected — data loaded from database.');
     } else {
       await DocModel.create({ key: 'main', data: db });
