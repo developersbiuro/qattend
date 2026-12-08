@@ -24,7 +24,13 @@ body {
   font-family: 'Plus Jakarta Sans', 'Inter', 'Segoe UI', system-ui, -apple-system, Arial, sans-serif;
   background: var(--light);
   color: var(--text);
+  /* Last-resort safety net only — every view is fixed to fit on its own;
+     this just guarantees a stray wide element can never push the whole
+     page sideways. `clip` (unlike `hidden`) creates no scroll container,
+     so the sticky topbar keeps working. */
+  overflow-x: clip;
 }
+img, video { max-width: 100%; }
 button { cursor: pointer; font-family: inherit; }
 input, select, textarea {
   font-family: inherit; font-size: 14px; padding: 9px 10px;
@@ -72,8 +78,8 @@ h1, h2, h3 { margin: 0 0 8px; color: var(--navy); }
   padding: 16px; margin-bottom: 16px; box-shadow: var(--shadow);
 }
 .grid { display: grid; gap: 14px; }
-.grid.stats { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
-.grid.two { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.grid.stats { grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); }
+.grid.two { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }
 .stat { background: #fff; border: 1px solid var(--border); border-top: 3px solid var(--gold); border-radius: 16px; padding: 14px; text-align: center; box-shadow: var(--shadow); }
 .stat .num { font-size: 26px; font-weight: 800; color: var(--navy); }
 .stat .lbl { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; }
@@ -166,7 +172,9 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 
 /* Scanner */
 video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; background: #000; }
-.roster-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 4px; border-bottom: 1px solid var(--light); }
+.roster-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 4px; border-bottom: 1px solid var(--light); flex-wrap: wrap; }
+.roster-item > div { min-width: 0; }
+.roster-item > div:last-child { flex-wrap: wrap; }
 
 /* Calendar */
 .cal { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; }
@@ -256,13 +264,13 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
 }
 .hamb { display: none; }
 .searchbox {
-  flex: 0 1 460px; display: flex; align-items: center; gap: 9px; background: #fff;
+  flex: 0 1 460px; min-width: 0; display: flex; align-items: center; gap: 9px; background: #fff;
   border: 1px solid var(--border); border-radius: 999px; padding: 0 16px; height: 44px;
   box-shadow: var(--shadow); color: var(--muted);
 }
-.searchbox input { border: none; padding: 0; background: none; box-shadow: none !important; font-size: 14px; }
+.searchbox input { border: none; padding: 0; background: none; box-shadow: none !important; font-size: 14px; min-width: 0; }
 .searchbox input:focus { border: none; }
-.top-actions { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+.top-actions { margin-left: auto; display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
 .iconbtn {
   position: relative; width: 42px; height: 42px; border-radius: 50%; border: 1px solid var(--border);
   background: #fff; color: var(--navy); display: inline-flex; align-items: center; justify-content: center;
@@ -275,7 +283,7 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
   display: inline-flex; align-items: center; justify-content: center; padding: 0 5px;
   border: 2px solid var(--light);
 }
-.userchip { display: flex; align-items: center; gap: 10px; }
+.userchip { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .userchip .avatar {
   width: 42px; height: 42px; border-radius: 50%; background: var(--navy); color: #fff;
   display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 15px;
@@ -322,7 +330,9 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
 .statcard {
   background: #fff; border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow);
   padding: 18px; display: flex; align-items: center; gap: 14px; overflow: hidden; position: relative;
+  min-width: 0;
 }
+.stat-body { min-width: 0; }
 .stat-ic { width: 54px; height: 54px; flex: 0 0 auto; border-radius: 50%; color: #fff; display: flex; align-items: center; justify-content: center; }
 .stat-ic.navy { background: #274B73; }
 .stat-ic.green { background: #1FA97A; }
@@ -330,14 +340,14 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
 .stat-ic.gold { background: #F0B23E; }
 .stat-ic.teal { background: var(--teal); }
 .stat-lbl { font-size: 13.5px; font-weight: 700; color: var(--muted); }
-.stat-val { font-size: 29px; font-weight: 800; color: var(--navy); line-height: 1.15; display: flex; align-items: baseline; gap: 8px; }
+.stat-val { font-size: 29px; font-weight: 800; color: var(--navy); line-height: 1.15; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .stat-delta { font-size: 13px; font-weight: 800; color: #1FA97A; }
 .stat-delta.down { color: #D64550; }
 
 /* ------------------------------ Dashboard cards ------------------------------ */
 .dash-mid { display: grid; grid-template-columns: minmax(0, 1.95fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; align-items: stretch; }
 .dash-low { display: grid; grid-template-columns: minmax(0, 1.95fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; align-items: start; }
-.dash-card { margin-bottom: 0; height: 100%; }
+.dash-card { margin-bottom: 0; height: 100%; min-width: 0; }
 .dash-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .dash-head h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 16.5px; }
 .dash-ic { color: var(--teal-dark); display: inline-flex; }
@@ -368,7 +378,9 @@ svg.chart { width: 100%; height: auto; display: block; }
 .qa-ic { color: var(--teal-dark); display: flex; }
 
 /* Lectures table + pills */
-.tbl-wrap { overflow-x: auto; }
+/* Scrolls INSIDE the card on narrow screens; min-width:0 lets the
+   wrapper shrink inside grid/flex tracks instead of stretching them. */
+.tbl-wrap { overflow-x: auto; max-width: 100%; min-width: 0; -webkit-overflow-scrolling: touch; }
 .dash-tbl th { text-transform: none; font-size: 12.5px; color: var(--muted); }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
 .pill .pill-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
@@ -401,9 +413,12 @@ svg.chart { width: 100%; height: auto; display: block; }
 
 /* ------------------------------ Responsive ------------------------------ */
 @media (max-width: 1240px) {
-  .hero-row { grid-template-columns: 1fr; }
+  /* minmax(0, …) is essential: a bare 1fr track is minmax(auto, 1fr),
+     whose auto minimum is the item's min-content — a wide table inside
+     a card then stretches the whole track (and the page) sideways. */
+  .hero-row { grid-template-columns: minmax(0, 1fr); }
   .clockcard { min-height: 150px; }
-  .dash-mid, .dash-low { grid-template-columns: 1fr; }
+  .dash-mid, .dash-low { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 1023px) {
   .sidebar { transform: translateX(-105%); box-shadow: 0 0 60px rgba(0, 0, 0, .4); }
@@ -427,6 +442,23 @@ svg.chart { width: 100%; height: auto; display: block; }
 }
 @media (max-width: 430px) {
   .stat-row { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
+  /* Tighter cells on phones so short tables (Department / Subject-wise,
+     student subject tables) fit outright; genuinely wide tables scroll
+     inside their .tbl-wrap / .rc-tblwrap wrappers instead. */
+  th, td { padding: 7px 7px; }
+  table { font-size: 13.5px; }
+  .reports-center .rc-table th, .reports-center .rc-table td { padding: 7px 7px; }
+  /* Leave letter: narrower label column + wrappable values on phones
+     (print layout is governed by the @media print block, untouched). */
+  .leave-app { padding: 12px; }
+  .leave-app td.k { width: 112px; }
+  .leave-app td { word-break: break-word; }
+  .leave-app .la-sign .sig-line { min-width: 0; }
+  /* QR-card action row under each card may wrap on narrow screens. */
+  .cards-grid > div { min-width: 0; max-width: 100%; }
+  .cards-grid > div > .no-print { flex-wrap: wrap; }
 }
 
 @media print {

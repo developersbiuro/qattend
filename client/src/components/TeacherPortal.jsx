@@ -240,13 +240,17 @@ export function Dashboard({ data, teacher = null, goTo }) {
           <div className="grid two" style={{ marginTop: 14 }}>
             <div className="card">
               <h3>Department-wise Attendance</h3>
+              <div className="tbl-wrap">
               <table><thead><tr><th>Department</th><th>Lectures</th><th>Present</th><th>%</th></tr></thead>
                 <tbody>{ov.byDepartment.map((d) => <tr key={d.name}><td>{d.name}</td><td>{d.lectures}</td><td>{d.present}/{d.total}</td><td><b>{d.percentage}%</b></td></tr>)}</tbody></table>
+              </div>
             </div>
             <div className="card">
               <h3>Subject-wise Attendance</h3>
+              <div className="tbl-wrap">
               <table><thead><tr><th>Subject</th><th>Lectures</th><th>Present</th><th>%</th></tr></thead>
                 <tbody>{ov.bySubject.map((d) => <tr key={d.name}><td>{d.name}</td><td>{d.lectures}</td><td>{d.present}/{d.total}</td><td><b>{d.percentage}%</b></td></tr>)}</tbody></table>
+              </div>
             </div>
           </div>
         </>
@@ -543,6 +547,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
       {isAdmin
         ? <p className="muted">Deactivate a student who has left the college: his record and attendance history are kept, but he can no longer be marked and his QR card stops working. You can reactivate him any time.</p>
         : <p className="muted">Only the Super Admin can deactivate or remove a student. If a student has left the college, please ask the Super Admin — his history is never deleted by teachers.</p>}
+      <div className="tbl-wrap">
       <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead>
         <tbody>{shownStudents.map((s) => (
           <tr key={s.id} style={s.active === false ? { opacity: 0.65 } : {}}>
@@ -557,6 +562,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
             )}
           </tr>))}
         </tbody></table>
+      </div>
       {data.students.length === 0 && <p className="muted">No students registered yet.</p>}
       {data.students.length > 0 && shownStudents.length === 0 && <p className="muted">No students match that search.</p>}
     </div>

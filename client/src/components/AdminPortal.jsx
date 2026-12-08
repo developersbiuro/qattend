@@ -27,6 +27,7 @@ function AuditLog() {
     <div className="card">
       <h3>Audit Log — {rows.length}</h3>
       <p className="muted">Every attendance change made after marking is recorded here with the old status, new status, the reason given, who made it and when. Card reissues and student deactivations are recorded too.</p>
+      <div className="tbl-wrap">
       <table><thead><tr><th>When</th><th>Action</th><th>Student</th><th>Change</th><th>Reason</th><th>By</th></tr></thead>
         <tbody>{rows.map((a) => (
           <tr key={a.id}>
@@ -38,6 +39,7 @@ function AuditLog() {
             <td>{a.actorName || a.actorId || a.actorRole || '—'}</td>
           </tr>))}
         </tbody></table>
+      </div>
       {rows.length === 0 && <p className="muted">No audit entries yet — corrections, reissues and deactivations will appear here.</p>}
     </div>
   );
@@ -77,6 +79,7 @@ function TeacherManagement({ data, refresh }) {
       <p className="muted">Add a new teacher from the <b>Register</b> tab. Here you can reset a teacher's password or remove a teacher.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
+      <div className="tbl-wrap">
       <table><thead><tr><th>Teacher</th><th>Teacher ID</th><th>Home Department</th><th>Shift</th><th>Reset Password</th><th>Action</th></tr></thead>
         <tbody>{data.teachers.map((t) => (
           <tr key={t.teacherId}>
@@ -91,6 +94,7 @@ function TeacherManagement({ data, refresh }) {
             <td><button className="btn small red" onClick={() => removeTeacher(t)}>Remove</button></td>
           </tr>))}
         </tbody></table>
+      </div>
       {data.teachers.length === 0 && <p className="muted">No teachers registered yet.</p>}
     </div>
   );

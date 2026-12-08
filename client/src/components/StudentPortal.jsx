@@ -207,11 +207,11 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
           </div>
           <div className="card">
             <h3>Subject-wise Attendance</h3>
-            <table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
+            <div className="tbl-wrap"><table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
               <tbody>{sum.subjects.map((s) => (
                 <tr key={s.name}><td>{s.name}</td><td>{s.present + (s.late || 0)}/{s.total}</td>
                   <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
-              </tbody></table>
+              </tbody></table></div>
           </div>
         </div>
       )}
@@ -231,11 +231,11 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
         <div>
           <div className="card">
             <h3>Subject-wise Attendance</h3>
-            <table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
+            <div className="tbl-wrap"><table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
               <tbody>{sum.subjects.map((s) => (
                 <tr key={s.name}><td>{s.name}</td><td>{s.present + (s.late || 0)}/{s.total}</td>
                   <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
-              </tbody></table>
+              </tbody></table></div>
           </div>
           <Calendar history={sum.history} />
           <div className="card">
