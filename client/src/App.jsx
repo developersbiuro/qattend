@@ -47,7 +47,18 @@ const initials = (name) => String(name || '?').split(/\s+/).filter(Boolean).slic
 
 export default function App() {
   const [session, setSession] = useState(() => {
-    try { return JSON.parse(localStorage.getItem(KEY)) || null; } catch { return null; }
+    try {
+      const s = JSON.parse(localStorage.getItem(KEY)) || null;
+      /* Validate BEFORE the first render: a session without a token
+         (saved before token auth existed) or without its role record is
+         invalid — discard it immediately so no portal ever mounts with
+         a dead session and the user lands straight on the login screen. */
+      if (!s || !s.token || !s.type || !(s.teacher || s.admin || s.student)) {
+        if (s) localStorage.removeItem(KEY);
+        return null;
+      }
+      return s;
+    } catch { return null; }
   });
   const [data, setData] = useState({ students: [], teachers: [], subjects: [] });
   const [nav, setNav] = useState({ tab: 'dashboard', preset: null });
@@ -55,7 +66,15 @@ export default function App() {
   const [pendingLeaves, setPendingLeaves] = useState(0);
   const [query, setQuery] = useState('');
 
-  const refresh = useCallback(() => api.get('/api/bootstrap').then(setData).catch(() => {}), []);
+  const refresh = useCallback(() => api.get('/api/bootstrap').then(setData).catch((err) => {
+    /* A 401 here means the stored token is garbage, expired, or was
+       invalidated server-side — the session is dead, so clear it and
+       land on the login screen instead of a shell that can never load. */
+    if (err && err.status === 401) {
+      localStorage.removeItem(KEY);
+      setSession(null);
+    }
+  }), []);
   /* Sessions saved before token auth existed have no token — send them
      back to the login screen instead of a shell that cannot load data. */
   useEffect(() => {

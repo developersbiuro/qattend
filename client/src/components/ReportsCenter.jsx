@@ -134,7 +134,7 @@ export default function ReportsCenter({ data }) {
   }, [filters.department, filters.session, filters.shift]);
 
   const loadHistory = () => api.get('/api/exports/history').then((r) => setHistory(r.history || [])).catch(() => {});
-  useEffect(loadHistory, []);
+  useEffect(() => { loadHistory(); }, []); // braces: never return the promise (React would treat it as the cleanup and crash on unmount)
 
   const set = (k, v) => { setFilters((f) => ({ ...f, [k]: v })); setPreview(null); };
 

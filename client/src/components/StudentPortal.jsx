@@ -87,7 +87,10 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
   }
 
   const load = () => api.get(`/api/student/${student.id}/summary`).then(setSum).catch(() => {});
-  useEffect(load, [student.id]);
+  /* The braces matter: an effect must never RETURN the promise — React
+     would store it as the cleanup function and crash the whole app
+     ("x is not a function") when this component unmounts. */
+  useEffect(() => { load(); }, [student.id]);
   if (!sum) return <div className="card">Loading…</div>;
 
   const byDate = {};

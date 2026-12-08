@@ -370,3 +370,57 @@ test('regression: register/import/scan/correction/deactivate/reissue/leave/reset
   await req('POST', '/api/auth/logout', { token: t });
   assert.equal((await req('GET', '/api/bootstrap', { token: t })).status, 401);
 });
+
+/* ----------------------- (migration) legacy data ---------------------- */
+/* Regression test for the live-login failure: the production MongoDB
+   document predates token auth, so its admin/teacher passwords are
+   PLAINTEXT and it has none of the new-era fields (sessions, exports,
+   settings, audit, student semester/program). The load-time migrate()
+   in store.js must bring it forward so the ORIGINAL passwords keep
+   working — this exercises the real migrate() (the same function
+   store.init() applies to stored data) plus the real HTTP handlers. */
+test('migration: legacy plaintext document logs in after load-time migration', async () => {
+  const store = require('../src/store');
+  const { buildSeed } = require('../src/seed');
+  // Reconstruct the legacy document: today's seed records with the
+  // new-era changes un-applied — plaintext passwords, no new fields.
+  const legacy = buildSeed();
+  legacy.admins.forEach((a) => { a.password = 'Admin#123'; });
+  const plainPw = { 'T-101': 'Ayesha#101', 'T-102': 'Bilal#102', 'T-103': 'Fatima#103' };
+  legacy.teachers.forEach((t) => { t.password = plainPw[t.teacherId]; });
+  delete legacy.sessions;
+  delete legacy.exports;
+  delete legacy.settings;
+  delete legacy.audit;
+  legacy.students.forEach((s) => { delete s.semester; delete s.program; });
+  delete legacy.counters.export;
+  delete legacy.counters.audit;
+
+  const changed = store.migrate(legacy);
+  assert.equal(changed, true, 'migration must report changes for a legacy document');
+  assert.ok(legacy.admins.every((a) => String(a.password).startsWith('scrypt$')), 'admin passwords hashed by migration');
+  assert.ok(legacy.teachers.every((t) => String(t.password).startsWith('scrypt$')), 'teacher passwords hashed by migration');
+  assert.ok(Array.isArray(legacy.sessions) && Array.isArray(legacy.exports), 'migration adds sessions/exports');
+  assert.equal(legacy.settings.defaulterThreshold, 75, 'migration adds default settings');
+  assert.ok(legacy.students.every((s) => s.semester && s.program), 'migration defaults student semester/program');
+
+  store._replaceDB(legacy);
+  try {
+    // The ORIGINAL passwords must log in against the migrated document…
+    const a = await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } });
+    assert.equal(a.status, 200, 'admin login against migrated legacy document');
+    assert.ok(a.json.token, 'admin login issues a token');
+    const t = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'Ayesha#101' } });
+    assert.equal(t.status, 200, 'teacher login against migrated legacy document');
+    assert.ok(t.json.token, 'teacher login issues a token');
+    // …the issued token must actually authorize…
+    assert.equal((await req('GET', '/api/bootstrap', { token: a.json.token })).status, 200);
+    // …and wrong passwords must still fail.
+    assert.equal((await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'wrong' } })).status, 401);
+    assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'wrong' } })).status, 401);
+  } finally {
+    // Restore the standard seed + sessions for any later tests.
+    store.reset();
+    await resetAll();
+  }
+});

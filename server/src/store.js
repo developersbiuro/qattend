@@ -95,4 +95,8 @@ function reset() {
   persist();
 }
 
-module.exports = { init, getDB, persist, reset };
+/* `migrate` is exported for the test suite: the migration test loads a
+   legacy (pre-auth, plaintext-password) document through the exact same
+   function init() applies to stored data. `_replaceDB` lets tests swap
+   the active document; production code never calls it. */
+module.exports = { init, getDB, persist, reset, migrate, _replaceDB: (data) => { db = data; } };

@@ -794,7 +794,7 @@ export function Scanner({ data, teacher }) {
 export function Leaves({ approverName = '' }) {
   const [leaves, setLeaves] = useState([]);
   const load = () => api.get('/api/leaves').then((r) => setLeaves(r.leaves)).catch(() => {});
-  useEffect(load, []);
+  useEffect(() => { load(); }, []); // braces: never return the promise (React would treat it as the cleanup and crash on unmount)
   async function decide(id, status) {
     // decidedBy is taken from the session token on the server.
     await api.post(`/api/leaves/${id}/decision`, { status });
