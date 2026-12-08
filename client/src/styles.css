@@ -132,11 +132,9 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 .idcard .head .t2 { font-size: 3.4cqw; color: #dbe2ff; margin-top: .4cqw; line-height: 1.15; white-space: nowrap; }
 .idcard .body { position: relative; flex: 1 1 auto; display: flex; align-items: stretch; gap: 2cqw; padding: 2.6cqw; }
 .idcard .wm {
-  /* Ghost emblem on the RIGHT of the body, centred behind the QR column —
-     deliberately NOT behind the details text (on the real card the seal is
-     an extremely faint ghost at centre-right). At .02 it is barely visible. */
-  position: absolute; top: 50%; right: 0; transform: translateY(-50%);
-  width: 36cqw; height: 36cqw; object-fit: contain; opacity: .02; pointer-events: none;
+  /* Faint emblem ghost centred on the card body, like the real card. */
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 38cqw; height: 38cqw; object-fit: contain; opacity: .045; pointer-events: none;
 }
 .idcard .phcol { flex: 0 0 auto; position: relative; display: flex; }
 .idcard .photo {
@@ -147,16 +145,15 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 .idcard .info {
   flex: 1 1 auto; min-width: 0; position: relative; text-align: center; color: #111;
   font-family: 'Times New Roman', Times, Georgia, serif;
-  display: flex; flex-direction: column; justify-content: center; gap: .8cqw;
+  /* Every line is centred on the same axis (align-items + text-align),
+     the block is vertically centred, and the flex gap is uniform so all
+     lines share identical spacing. */
+  display: flex; flex-direction: column; justify-content: center; align-items: center; gap: .8cqw;
 }
-.idcard .info .nm { font-size: 4.5cqw; font-weight: 700; line-height: 1.1; white-space: nowrap; }
+.idcard .info .nm { font-size: 4.2cqw; font-weight: 700; line-height: 1.15; white-space: nowrap; }
 .idcard .info .nm-long { font-size: 3.9cqw; }
 .idcard .info .nm-xl { font-size: 3.3cqw; }
 .idcard .info .v { font-size: 3.9cqw; font-weight: 700; line-height: 1.15; white-space: nowrap; }
-.idcard .info .lab {
-  font-size: 2.4cqw; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
-  color: #555; margin-right: 1.2cqw; vertical-align: .5cqw;
-}
 .idcard .qr { flex: 0 0 auto; position: relative; display: flex; align-items: center; justify-content: center; }
 .idcard .qr img { width: 25cqw; height: 25cqw; }
 .idcard .foot { flex: 0 0 auto; display: flex; justify-content: space-between; align-items: flex-end; gap: 2cqw; padding: 0 3cqw 2.2cqw; }

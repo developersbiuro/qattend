@@ -5,8 +5,7 @@ import { COLLEGE_EMBLEM } from '../assets/collegeEmblem.js';
 
 // ID card that mirrors the real college card: royal-navy band with the
 // college emblem, light-blue photo box, centred serif details, QR on the
-// right and an extremely faint emblem ghost behind the QR area only (the
-// details sit on clean white, like the real card). The card
+// right and a faint emblem ghost centred behind the body. The card
 // keeps the real card's landscape proportions and scales as ONE unit
 // (all inner sizes are in cqw — see .idcard-wrap in styles.css), so no
 // text inside it ever wraps.
@@ -41,7 +40,7 @@ export default function QrCard({ student }) {
         <div className="info">
           <div className={nmCls}>{p.name}</div>
           <div className="v">{p.collegeRoll}</div>
-          <div className="v"><span className="lab">GC Roll</span>{p.gcRoll}</div>
+          <div className="v">GC Roll {p.gcRoll}</div>
           <div className="v">{p.department}</div>
           <div className="v">{p.session}</div>
           <div className="v">{p.shift}</div>
