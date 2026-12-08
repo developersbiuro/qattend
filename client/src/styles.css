@@ -143,12 +143,12 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
   font-family: Georgia, 'Times New Roman', serif; font-size: 8cqw; font-weight: 700; color: #182a7d;
 }
 .idcard .info {
-  flex: 1 1 auto; min-width: 0; position: relative; text-align: center; color: #111;
+  flex: 1 1 auto; min-width: 0; position: relative; text-align: left; color: #111;
   font-family: 'Times New Roman', Times, Georgia, serif;
-  /* Every line is centred on the same axis (align-items + text-align),
-     the block is vertically centred, and the flex gap is uniform so all
-     lines share identical spacing. */
-  display: flex; flex-direction: column; justify-content: center; align-items: center; gap: .8cqw;
+  /* Every line is left-aligned on the same left edge (align-items +
+     text-align), the block is vertically centred, and the flex gap is
+     uniform so all lines share identical spacing. */
+  display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: .8cqw;
 }
 .idcard .info .nm { font-size: 4.2cqw; font-weight: 700; line-height: 1.15; white-space: nowrap; }
 .idcard .info .nm-long { font-size: 3.9cqw; }

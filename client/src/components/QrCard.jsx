@@ -4,7 +4,7 @@ import { qrTextForStudent } from '../api.js';
 import { COLLEGE_EMBLEM } from '../assets/collegeEmblem.js';
 
 // ID card that mirrors the real college card: royal-navy band with the
-// college emblem, light-blue photo box, centred serif details, QR on the
+// college emblem, light-blue photo box, left-aligned serif details, QR on the
 // right and a faint emblem ghost centred behind the body. The card
 // keeps the real card's landscape proportions and scales as ONE unit
 // (all inner sizes are in cqw — see .idcard-wrap in styles.css), so no
