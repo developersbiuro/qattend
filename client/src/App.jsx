@@ -33,6 +33,7 @@ const NAV = {
     { id: 'lectures', tab: 'lectures', label: 'My Lectures', icon: 'clock' },
     { id: 'leaves', tab: 'leaves', label: 'Leaves', icon: 'send', badge: 'pendingLeaves' },
     { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
+    { id: 'account', tab: 'account', label: 'My Account', icon: 'key' },
   ],
   student: [
     { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
@@ -65,15 +66,26 @@ export default function App() {
   const [drawer, setDrawer] = useState(false);
   const [pendingLeaves, setPendingLeaves] = useState(0);
   const [query, setQuery] = useState('');
+  const [loginNotice, setLoginNotice] = useState('');
 
-  const refresh = useCallback(() => api.get('/api/bootstrap').then(setData).catch((err) => {
-    /* A 401 here means the stored token is garbage, expired, or was
-       invalidated server-side — the session is dead, so clear it and
-       land on the login screen instead of a shell that can never load. */
-    if (err && err.status === 401) {
+  /* api.js expires the stored session when a token is definitively
+     rejected (after its one silent retry) and fires this event — land
+     on the login screen WITH a visible explanation, never a silent
+     reset or a shell that can never load. */
+  useEffect(() => {
+    const onExpired = () => {
       localStorage.removeItem(KEY);
       setSession(null);
-    }
+      setLoginNotice('Session expired — please log in again.');
+    };
+    window.addEventListener('rollsync-session-expired', onExpired);
+    return () => window.removeEventListener('rollsync-session-expired', onExpired);
+  }, []);
+
+  const refresh = useCallback(() => api.get('/api/bootstrap').then(setData).catch(() => {
+    /* Session-expiry 401s are handled centrally in api.js (one silent
+       retry, then the bounce above). Any other failure simply leaves
+       the data already on screen in place. */
   }), []);
   /* Sessions saved before token auth existed have no token — send them
      back to the login screen instead of a shell that cannot load data. */
@@ -91,18 +103,24 @@ export default function App() {
   useEffect(loadPending, [loadPending, data, nav.tab]);
 
   function onLogin(s) {
-    localStorage.setItem(KEY, JSON.stringify(s));
+    /* loginAt lets api.js recognise the just-after-login window, where
+       a 401 is most likely the serverless session race and earns a
+       short wait before its single retry. */
+    const stamped = { ...s, loginAt: Date.now() };
+    localStorage.setItem(KEY, JSON.stringify(stamped));
     setNav({ tab: 'dashboard', preset: null });
-    setSession(s);
+    setLoginNotice('');
+    setSession(stamped);
   }
   function logout() {
     // Invalidate the token on the server, then clear the local session.
     api.post('/api/auth/logout', {}).catch(() => {});
     localStorage.removeItem(KEY);
+    setLoginNotice('');
     setSession(null);
   }
 
-  if (!session) return <Login onLogin={onLogin} />;
+  if (!session) return <Login onLogin={onLogin} notice={loginNotice} />;
 
   const who = session.type === 'teacher' ? session.teacher : session.type === 'admin' ? session.admin : session.student;
   const roleLabel = session.type === 'teacher' ? `Teacher • ${who.teacherId}` : session.type === 'admin' ? 'Super Admin' : `Student • ${who.collegeRoll}`;

@@ -64,9 +64,30 @@ function issueSession(role, id, name) {
   return sess.token;
 }
 
-function requireAuth(req, res, next) {
+/* On serverless, the instance answering this request may have loaded
+   its copy of the data BEFORE the instance that handled the login wrote
+   the new session — so a token can be perfectly valid yet missing from
+   this instance's memory, on ANY route (the user hit exactly this on
+   /api/audit and /api/settings mid-session). A token that misses in
+   memory therefore earns ONE fresh re-read of the stored document here
+   in the middleware, and only a token that still misses after the
+   reload is declared invalid. The 500 ms spacing only damps a burst of
+   garbage tokens hammering the database; the client's own single retry
+   covers a legitimate miss that lands inside that window. */
+let lastAuthReloadAt = 0;
+
+async function requireAuth(req, res, next) {
   const m = /^Bearer\s+(.+)$/.exec(String(req.headers.authorization || ''));
-  const sess = m ? (db().sessions || []).find((s) => s.token === m[1]) : null;
+  const token = m ? m[1] : null;
+  let sess = token ? (db().sessions || []).find((s) => s.token === token) : null;
+  if (!sess && token) {
+    const now = Date.now();
+    if (now - lastAuthReloadAt > 500) {
+      lastAuthReloadAt = now;
+      await store.reload();
+      sess = (db().sessions || []).find((s) => s.token === token) || null;
+    }
+  }
   if (!sess || new Date(sess.expiresAt) <= new Date()) {
     return res.status(401).json({ ok: false, error: 'Not signed in — please log in again.' });
   }
@@ -127,41 +148,92 @@ function defaulterThreshold() {
 
 app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date: todayStr() }));
 
-app.post('/api/auth/teacher-login', (req, res) => {
+/* Every login awaits store.saveNow() BEFORE responding: the session
+   must be durable in Mongo first, otherwise the client's very next
+   request can hit an instance that has never seen the token and bounce
+   straight back to the login screen (the intermittent "login nhi ho
+   raha" bug — a debounced save is not enough on serverless). */
+
+app.post('/api/auth/teacher-login', async (req, res) => {
   const { teacherId, password } = req.body || {};
   const t = db().teachers.find((x) => x.teacherId === String(teacherId || '').trim());
   if (!t || !verifyPassword(password, t.password)) {
     return res.status(401).json({ ok: false, error: 'Invalid Teacher ID or password' });
   }
   const { password: _pw, ...safe } = t;
-  res.json({ ok: true, teacher: safe, token: issueSession('teacher', t.teacherId, t.name) });
+  const token = issueSession('teacher', t.teacherId, t.name);
+  await store.saveNow();
+  res.json({ ok: true, teacher: safe, token });
 });
 
-app.post('/api/auth/admin-login', (req, res) => {
+app.post('/api/auth/admin-login', async (req, res) => {
   const { adminId, password } = req.body || {};
   const a = (db().admins || []).find((x) => x.id === String(adminId || '').trim());
   if (!a || !verifyPassword(password, a.password)) {
     return res.status(401).json({ ok: false, error: 'Invalid Super Admin ID or password' });
   }
   const { password: _pw, ...safe } = a;
-  res.json({ ok: true, admin: { ...safe, role: 'superadmin' }, token: issueSession('admin', a.id, a.name) });
+  const token = issueSession('admin', a.id, a.name);
+  await store.saveNow();
+  res.json({ ok: true, admin: { ...safe, role: 'superadmin' }, token });
 });
 
-app.post('/api/auth/student-login', (req, res) => {
+app.post('/api/auth/student-login', async (req, res) => {
   const { collegeRoll, gcRoll } = req.body || {};
   const s = db().students.find(
     (x) => x.collegeRoll === String(collegeRoll || '').trim() && x.gcRoll === String(gcRoll || '').trim()
   );
   if (!s) return res.status(401).json({ ok: false, error: 'Student not found — check both roll numbers' });
-  res.json({ ok: true, student: s, token: issueSession('student', s.id, s.name) });
+  const token = issueSession('student', s.id, s.name);
+  await store.saveNow();
+  res.json({ ok: true, student: s, token });
 });
 
 /* Everything below this line requires a valid session token. */
 app.use(requireAuth);
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', async (req, res) => {
   db().sessions = (db().sessions || []).filter((s) => s.token !== req.actor.token);
   store.persist();
+  // The invalidation must be durable before we confirm it — same
+  // serverless reasoning as the logins.
+  await store.saveNow();
+  res.json({ ok: true });
+});
+
+/* Self-service password change (Teacher / Super Admin). The caller must
+   prove the CURRENT password; the new one is stored as a scrypt hash and
+   every OTHER session of this user is signed out (so a session left open
+   somewhere else dies), while the session making the change stays valid.
+   Students have no password — they sign in with their two roll numbers —
+   so a student token gets a clear 400. (The Super Admin's reset-password
+   endpoint for teachers is separate and unchanged.) */
+app.post('/api/auth/change-password', async (req, res) => {
+  const a = req.actor;
+  if (a.role === 'student') {
+    return res.status(400).json({ ok: false, error: 'Students do not have a password — students sign in with their College Roll No. and GC Roll No.' });
+  }
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ ok: false, error: 'Enter your current password and a new password.' });
+  }
+  if (!verifyPassword(currentPassword, a.record.password)) {
+    return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
+  }
+  if (String(newPassword).length < 8) {
+    return res.status(400).json({ ok: false, error: 'New password must be at least 8 characters long.' });
+  }
+  if (String(newPassword) === String(currentPassword)) {
+    return res.status(400).json({ ok: false, error: 'New password must be different from your current password.' });
+  }
+  a.record.password = hashPassword(newPassword);
+  db().sessions = (db().sessions || []).filter(
+    (s) => s.token === a.token || !(s.role === a.role && s.id === a.id)
+  );
+  store.persist();
+  // The password change and the invalidation of the user's other
+  // sessions must be durable before we confirm them.
+  await store.saveNow();
   res.json({ ok: true });
 });
 
@@ -268,7 +340,7 @@ app.post('/api/students/bulk', (req, res) => {
    attendance records and leave applications are deleted with him.
    Teachers cannot do this — they ask the Super Admin. Prefer deactivation
    (below), which keeps the student's history intact. */
-app.delete('/api/students/:id', (req, res) => {
+app.delete('/api/students/:id', async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
@@ -277,6 +349,7 @@ app.delete('/api/students/:id', (req, res) => {
   db().leaves = db().leaves.filter((l) => l.studentId !== st.id);
   db().sessions = (db().sessions || []).filter((s) => !(s.role === 'student' && s.id === st.id));
   store.persist();
+  await store.saveNow(); // the student's sessions are invalidated — make it durable
   res.json({ ok: true, removed: { id: st.id, name: st.name, collegeRoll: st.collegeRoll } });
 });
 
@@ -361,13 +434,14 @@ app.get('/api/admin/teachers', (req, res) => {
   res.json({ ok: true, teachers: db().teachers.map(({ password, ...t }) => t) });
 });
 
-app.delete('/api/teachers/:id', (req, res) => {
+app.delete('/api/teachers/:id', async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const t = db().teachers.find((x) => x.id === req.params.id || x.teacherId === req.params.id);
   if (!t) return res.status(404).json({ ok: false, error: 'Teacher not found' });
   db().teachers = db().teachers.filter((x) => x.teacherId !== t.teacherId);
   db().sessions = (db().sessions || []).filter((s) => !(s.role === 'teacher' && s.id === t.teacherId));
   store.persist();
+  await store.saveNow(); // the teacher's sessions are invalidated — make it durable
   res.json({ ok: true, removed: { teacherId: t.teacherId, name: t.name } });
 });
 
@@ -382,13 +456,16 @@ app.post('/api/teachers/:id/reset-password', (req, res) => {
   res.json({ ok: true, teacherId: t.teacherId });
 });
 
-app.post('/api/admin/reset-demo', (req, res) => {
+app.post('/api/admin/reset-demo', async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const adminRecord = req.actor.record;
   store.reset();
   // The reset wipes all sessions (including the caller's) — hand back a
   // fresh token for the same Super Admin so his console keeps working.
   const token = issueSession('admin', adminRecord.id, adminRecord.name);
+  // The wiped document AND the fresh session must be durable before the
+  // client starts using the new token (same serverless race as login).
+  await store.saveNow();
   const { password: _pw, ...safe } = (db().admins || [])[0] || adminRecord;
   res.json({ ok: true, message: 'Demo data has been reset to the original seed.', token, admin: { ...safe, role: 'superadmin' } });
 });

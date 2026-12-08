@@ -424,3 +424,136 @@ test('migration: legacy plaintext document logs in after load-time migration', a
     await resetAll();
   }
 });
+
+/* ------------------- self-service change password -------------------- */
+test('change password: teacher self-service, validation, other sessions invalidated, admin reset intact', async () => {
+  await resetAll();
+  const change = (token, currentPassword, newPassword) =>
+    req('POST', '/api/auth/change-password', { token, body: { currentPassword, newPassword } });
+
+  // A second live session for the same teacher (e.g. left open elsewhere).
+  const other = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-102', password: 'Bilal#102' } });
+  assert.equal(other.status, 200);
+  const otherToken = other.json.token;
+  const t102 = await loginTeacher('T-102', 'Bilal#102');
+
+  // Wrong current password → 401, and the password is unchanged.
+  assert.equal((await change(t102, 'not-the-password', 'NewPass#102')).status, 401);
+  // Validation: too short → 400; same as current → 400; missing fields → 400.
+  assert.equal((await change(t102, 'Bilal#102', 'short')).status, 400);
+  assert.equal((await change(t102, 'Bilal#102', 'Bilal#102')).status, 400);
+  assert.equal((await req('POST', '/api/auth/change-password', { token: t102, body: {} })).status, 400);
+  // No token at all → 401 (the endpoint sits behind requireAuth).
+  assert.equal((await req('POST', '/api/auth/change-password', { body: { currentPassword: 'x', newPassword: 'yyyyyyyy' } })).status, 401);
+
+  // Correct current password → 200.
+  const ok = await change(t102, 'Bilal#102', 'NewPass#102');
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.equal(ok.json.ok, true);
+  // The session that made the change stays valid; the OTHER session dies.
+  assert.equal((await req('GET', '/api/bootstrap', { token: t102 })).status, 200, 'current session must stay valid');
+  assert.equal((await req('GET', '/api/bootstrap', { token: otherToken })).status, 401, 'other sessions must be invalidated');
+  // Old password no longer logs in; the new one does.
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-102', password: 'Bilal#102' } })).status, 401);
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-102', password: 'NewPass#102' } })).status, 200);
+
+  // Student token → clear 400 (students have no password).
+  const stChange = await change(tokens.student, 'whatever', 'NewPass#123');
+  assert.equal(stChange.status, 400);
+  assert.match(stChange.json.error, /do not have a password/i);
+
+  // The Super Admin can change his OWN password the same way
+  // (tokens.admin is the session making the change, so it stays valid).
+  const aChange = await change(tokens.admin, 'Admin#123', 'NewAdmin#123');
+  assert.equal(aChange.status, 200, JSON.stringify(aChange.json));
+  assert.equal((await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } })).status, 401);
+  assert.equal((await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'NewAdmin#123' } })).status, 200);
+
+  // Admin reset-password still works exactly as before: the admin sets
+  // T-102's password and the teacher's self-chosen one stops working.
+  const reset = await req('POST', '/api/teachers/T-102/reset-password', { token: tokens.admin, body: { password: 'Bilal#102' } });
+  assert.equal(reset.status, 200, JSON.stringify(reset.json));
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-102', password: 'NewPass#102' } })).status, 401);
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-102', password: 'Bilal#102' } })).status, 200);
+
+  // Restore the demo state: tokens.admin is still a valid session (it made
+  // the admin's own change), so use it to reset the seed — after that the
+  // seed passwords work again and resetAll can re-issue fresh tokens.
+  assert.equal((await req('POST', '/api/admin/reset-demo', { token: tokens.admin })).status, 200);
+  await resetAll();
+});
+
+/* --------------- session durability / serverless race ---------------- */
+/* Regression test for the intermittent "login nhi ho raha" bounce (and
+   its mid-session variant, where /api/audit and /api/settings 401'd for
+   a signed-in Super Admin): session tokens live in the main store
+   document, which used to be persisted by a 250 ms DEBOUNCED save. On
+   serverless the login response could be sent before the write landed
+   (or the invocation froze first), and the next request could land on
+   an instance whose in-memory document predates the session — a stale
+   copy that keeps rejecting the valid token on every route.
+   This test stands in a fake persistence layer with real snapshot
+   semantics (writes and reads deep-clone, like Mongo) and proves:
+   1. a login response implies the session is ALREADY persisted;
+   2. a fresh load of the persisted document (a "second instance")
+      validates the token;
+   3. an instance holding a STALE in-memory document validates the
+      token anyway, because requireAuth re-reads the document once on
+      a miss (the middleware path — the same one /api/audit uses);
+   4. an invalid token still 401s after that reload attempt. */
+function makeFakeDocModel(initialData) {
+  const cell = { doc: structuredClone(initialData) };
+  return {
+    cell,
+    findOne: () => ({ lean: async () => ({ key: 'main', data: structuredClone(cell.doc) }) }),
+    updateOne: async (_filter, update) => { cell.doc = structuredClone(update.data); return { acknowledged: true }; },
+  };
+}
+
+test('session durability: login flushes before responding; stale instances validate via middleware reload', async () => {
+  const store = require('../src/store');
+  await resetAll();
+  // The document as persistence would hold it BEFORE the test login —
+  // this becomes the stale in-memory copy of the "second instance".
+  const preLoginDoc = structuredClone(store.getDB());
+  const fake = makeFakeDocModel(preLoginDoc);
+  store._setPersistenceForTest(fake);
+  try {
+    // (1) Login — by the time the response arrives, the session must
+    // already be in the persisted document (no debounce window).
+    const login = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-103', password: 'Fatima#103' } });
+    assert.equal(login.status, 200, 'T-103 login');
+    const token = login.json.token;
+    assert.ok(token);
+    assert.ok(
+      fake.cell.doc.sessions.some((s) => s.token === token),
+      'session must be persisted before the login response is sent'
+    );
+
+    // (2) A fresh load from persistence (a cold second instance that
+    // never saw the login) validates the token.
+    await store.reload();
+    assert.equal((await req('GET', '/api/bootstrap', { token })).status, 200, 'fresh instance load must validate the token');
+
+    // (3) The stale-instance case: swap this instance's in-memory
+    // document back to the pre-login snapshot — the token is NOT in
+    // memory — and call a protected route. requireAuth must re-read
+    // the document once and find the session instead of 401ing.
+    store._replaceDB(structuredClone(preLoginDoc));
+    assert.ok(!(store.getDB().sessions || []).some((s) => s.token === token), 'precondition: token absent from stale memory');
+    const viaMiddleware = await req('GET', '/api/bootstrap', { token });
+    assert.equal(viaMiddleware.status, 200, 'middleware reload-on-miss must validate the token on a stale instance');
+    // …and the reload must not have been a one-off for bootstrap only:
+    // the session is now in memory, so other protected routes work too.
+    assert.equal((await req('GET', '/api/settings', { token })).status, 200);
+
+    // (4) An invalid token still 401s — after a genuine reload attempt
+    // (wait out the middleware's 500 ms reload spacing first).
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal((await req('GET', '/api/bootstrap', { token: 'token-that-exists-nowhere' })).status, 401);
+  } finally {
+    store._setPersistenceForTest(null);
+    store.reset();
+    await resetAll();
+  }
+});

@@ -4,23 +4,66 @@ const SESSION_KEY = 'qattend_session';
 /* The login session carries an opaque Bearer token issued by the server.
    It is sent on every request; the server resolves the actor (role, id,
    permissions) from the token alone — no identity headers are trusted. */
+function storedSession() {
+  try { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch { return null; }
+}
+
 function authHeaders() {
-  try {
-    const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
-    if (s && s.token) return { Authorization: `Bearer ${s.token}` };
-  } catch { /* no session yet (login screen) */ }
+  const s = storedSession();
+  if (s && s.token) return { Authorization: `Bearer ${s.token}` };
   return {};
 }
 
+/* Only the auth middleware's 401s mean "your session is dead" — other
+   401s (wrong login credentials, a wrong current password in
+   change-password) are ordinary errors and surface as-is. */
+const SESSION_ERROR = /not signed in|session no longer valid/i;
+
+/* The stored session is dead: drop it and tell the App, which bounces
+   to the login screen with a visible "session expired" notice. */
+function expireSession() {
+  try { localStorage.removeItem(SESSION_KEY); } catch { /* ignore */ }
+  window.dispatchEvent(new CustomEvent('rollsync-session-expired'));
+}
+
+/* One silent retry for a session 401 on ANY api call while a session
+   exists. On serverless, an instance holding a stale copy of the data
+   can reject a perfectly valid token (the middleware already re-reads
+   the stored document once on a miss; this retry covers the session
+   write landing between the two attempts, e.g. just after login — in
+   that case we first wait ~800 ms to let the write settle). A 401 from
+   the auth middleware means the request never reached the handler, so
+   retrying even a POST cannot duplicate a side effect. If the retry
+   also fails, the session is expired (see expireSession) and the
+   original error propagates. Auth endpoints themselves are excluded:
+   their 401s are credential errors, shown on the login form. */
+async function withSessionRetry(path, doFetch) {
+  let res = await doFetch();
+  if (res.status !== 401 || path.startsWith('/api/auth/')) return res;
+  const s = storedSession();
+  if (!s || !s.token) return res;
+  const peek = await res.clone().json().catch(() => ({}));
+  if (!SESSION_ERROR.test(String(peek.error || ''))) return res;
+  const freshLogin = s.loginAt && (Date.now() - s.loginAt) < 10000;
+  if (freshLogin) await new Promise((r) => setTimeout(r, 800));
+  res = await doFetch();
+  if (res.status === 401) {
+    const again = await res.clone().json().catch(() => ({}));
+    if (SESSION_ERROR.test(String(again.error || ''))) expireSession();
+  }
+  return res;
+}
+
 async function call(path, options = {}) {
-  const res = await fetch(path, {
+  const doFetch = () => fetch(path, {
     ...options,
     headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(options.headers || {}) },
   });
+  const res = await withSessionRetry(path, doFetch);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data.error || `Request failed (${res.status})`);
-    err.status = res.status; // callers (e.g. App's bootstrap refresh) branch on 401
+    err.status = res.status; // callers may branch on the status
     throw err;
   }
   return data;
@@ -29,7 +72,8 @@ async function call(path, options = {}) {
 /* Authenticated file download (server-side exports). Returns the blob
    and the filename the server chose. */
 async function download(path) {
-  const res = await fetch(path, { headers: { ...authHeaders() } });
+  const doFetch = () => fetch(path, { headers: { ...authHeaders() } });
+  const res = await withSessionRetry(path, doFetch);
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error || `Download failed (${res.status})`);

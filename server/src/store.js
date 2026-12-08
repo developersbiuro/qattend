@@ -40,6 +40,7 @@ let db = null;
 let DocModel = null;
 let useMongo = false;
 let saveTimer = null;
+let saveInFlight = null; // promise of the currently running Mongo write, if any
 
 async function init() {
   db = buildSeed();
@@ -73,16 +74,67 @@ async function init() {
   }
 }
 
+/* One full-document write to Mongo. Never rejects — a failed write is
+   logged and the in-memory document stays authoritative for this
+   instance (the next persist retries with the full document anyway). */
+async function writeNow() {
+  try {
+    await DocModel.updateOne({ key: 'main' }, { data: db }, { upsert: true });
+  } catch (err) {
+    console.warn('[RollSync] Mongo persist failed: ' + err.message);
+  }
+}
+
+/* Ordinary data writes (attendance, leaves, …) are debounced: a burst of
+   changes collapses into one write ~250 ms later. */
 function persist() {
   if (!useMongo || !DocModel) return;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    try {
-      await DocModel.updateOne({ key: 'main' }, { data: db }, { upsert: true });
-    } catch (err) {
-      console.warn('[RollSync] Mongo persist failed: ' + err.message);
+  saveTimer = setTimeout(() => { saveInFlight = writeNow(); }, 250);
+}
+
+/* Flush to Mongo IMMEDIATELY and resolve only once the write has landed.
+   Session creation/invalidation awaits this before responding: on
+   serverless (Vercel) the invocation may freeze the moment the response
+   is sent, so a merely-scheduled debounced write can be lost — and even
+   when it is not lost, the client's next request may land on another
+   instance that has not seen the session yet and would 401. */
+async function saveNow() {
+  if (!useMongo || !DocModel) return;
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  // An in-flight debounced write may carry an older snapshot — let it
+  // land, then write the CURRENT document and wait for that instead.
+  if (saveInFlight) { await saveInFlight; saveInFlight = null; }
+  saveInFlight = writeNow();
+  await saveInFlight;
+  saveInFlight = null;
+}
+
+/* Re-read the stored document from Mongo and swap it in as this
+   instance's state — used when a session token is not found in memory:
+   another serverless instance may have created it after this instance
+   loaded its copy. A pending local save is flushed first so the swap
+   cannot discard changes this instance has not persisted yet; when
+   nothing is pending the reload is a pure read and cannot clobber a
+   newer document written by another instance. Returns true when a
+   document was loaded. */
+async function reload() {
+  if (!useMongo || !DocModel) return false;
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; saveInFlight = writeNow(); }
+  if (saveInFlight) { await saveInFlight; saveInFlight = null; }
+  try {
+    const existing = await DocModel.findOne({ key: 'main' }).lean();
+    if (existing && existing.data && Array.isArray(existing.data.students)) {
+      db = existing.data;
+      if (!Array.isArray(db.admins)) db.admins = buildSeed().admins; // older data has no Super Admin yet
+      if (!Array.isArray(db.audit)) db.audit = []; // older data has no audit log yet
+      if (migrate(db)) persist();
+      return true;
     }
-  }, 250);
+  } catch (err) {
+    console.warn('[RollSync] Mongo reload failed: ' + err.message);
+  }
+  return false;
 }
 
 function getDB() {
@@ -98,5 +150,15 @@ function reset() {
 /* `migrate` is exported for the test suite: the migration test loads a
    legacy (pre-auth, plaintext-password) document through the exact same
    function init() applies to stored data. `_replaceDB` lets tests swap
-   the active document; production code never calls it. */
-module.exports = { init, getDB, persist, reset, migrate, _replaceDB: (data) => { db = data; } };
+   the active document; production code never calls it.
+   `_setPersistenceForTest` lets the session-durability test stand in a
+   fake document model (with real snapshot semantics) for MongoDB, so
+   the login-flush / cross-instance race can be exercised without a live
+   database; production code never calls it either. */
+module.exports = {
+  init, getDB, persist, saveNow, reload, reset, migrate,
+  _replaceDB: (data) => { db = data; },
+  _setPersistenceForTest: (model) => {
+    if (model) { DocModel = model; useMongo = true; } else { DocModel = null; useMongo = false; }
+  },
+};

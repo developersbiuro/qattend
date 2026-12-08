@@ -820,6 +820,92 @@ export function Leaves({ approverName = '' }) {
   );
 }
 
+/* --------------------------- Change Password ---------------------------- */
+/* Password field with the same show/hide eye toggle as the login screen. */
+function PasswordField({ label, value, onChange, placeholder }) {
+  const [show, setShow] = useState(false);
+  return (
+    <div>
+      <label>{label}</label>
+      <div className="pw-wrap">
+        <input type={show ? 'text' : 'password'} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder || ''} autoComplete="off" />
+        <button type="button" className="pw-toggle" onClick={() => setShow((s) => !s)} aria-label={show ? 'Hide password' : 'Show password'} title={show ? 'Hide password' : 'Show password'}>
+          {show ? (
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" /><line x1="1" y1="1" x2="23" y2="23" /></svg>
+          ) : (
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
+          )}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* Self-service password change (Teacher + Super Admin). The server
+   verifies the current password, stores the new one as a scrypt hash
+   and signs out the user's other sessions — this session stays signed
+   in. Used by the teacher's My Account tab and the admin Settings. */
+export function ChangePassword() {
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    setMsg(''); setErr('');
+    if (next.length < 8) { setErr('New password must be at least 8 characters long.'); return; }
+    if (next === current) { setErr('New password must be different from your current password.'); return; }
+    if (next !== confirm) { setErr('New password and Confirm New Password do not match.'); return; }
+    setBusy(true);
+    try {
+      await api.post('/api/auth/change-password', { currentPassword: current, newPassword: next });
+      setMsg('Password updated — you stay signed in here; any other signed-in sessions were signed out.');
+      setCurrent(''); setNext(''); setConfirm('');
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>Change Password</h3>
+      <p className="muted">Choose a new password for your own account. You will need your current password. The new password must be at least 8 characters.</p>
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
+      <form onSubmit={submit}>
+        <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
+          <PasswordField label="Current Password" value={current} onChange={setCurrent} placeholder="Your current password" />
+          <PasswordField label="New Password" value={next} onChange={setNext} placeholder="At least 8 characters" />
+          <PasswordField label="Confirm New Password" value={confirm} onChange={setConfirm} placeholder="Type the new password again" />
+        </div>
+        <button className="btn amber" style={{ marginTop: 14 }} disabled={busy}>
+          {busy ? 'Updating…' : 'Update Password'}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+/* Teacher's own account page: profile summary + change password. */
+export function MyAccount({ teacher }) {
+  return (
+    <div>
+      <div className="card">
+        <h3>My Account</h3>
+        <table><tbody>
+          <tr><td style={{ width: 180 }}><b>Name</b></td><td>{teacher.name}</td></tr>
+          <tr><td><b>Teacher ID</b></td><td>{teacher.teacherId}</td></tr>
+          <tr><td><b>Home Department</b></td><td>{teacher.department}</td></tr>
+          <tr><td><b>Shift</b></td><td>{teacher.shift}</td></tr>
+        </tbody></table>
+      </div>
+      <ChangePassword />
+    </div>
+  );
+}
+
 /* ------------------------------- Portal -------------------------------- */
 /* Tab state lives in the app shell (sidebar navigation); this component
    simply renders the view the shell selected. */
@@ -833,6 +919,7 @@ export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard
       {tab === 'lectures' && <LecturesView teacher={teacher} />}
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName={teacher.name} />}
+      {tab === 'account' && <MyAccount teacher={teacher} />}
     </div>
   );
 }

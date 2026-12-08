@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
-import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView } from './TeacherPortal.jsx';
+import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView, ChangePassword } from './TeacherPortal.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
 
 /* Super Admin: the audit trail — attendance corrections (with old/new
@@ -158,7 +158,7 @@ function ThresholdSetting() {
   );
 }
 
-/* Settings: defaulter threshold + demo-data reset + the audit log. */
+/* Settings: own password + defaulter threshold + demo-data reset + audit log. */
 function Settings({ onReset, msg }) {
   return (
     <div>
@@ -171,6 +171,7 @@ function Settings({ onReset, msg }) {
       </div>
       {msg && <div className="success">{msg}</div>}
       <ThresholdSetting />
+      <ChangePassword />
       <AuditLog />
     </div>
   );
