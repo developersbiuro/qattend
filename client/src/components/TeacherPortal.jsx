@@ -594,12 +594,12 @@ export function Reports({ data }) {
     if (!reg) return;
     const rows = [['Date', 'Department', 'Session', 'Shift', 'Subject', 'Teacher', 'Student', 'College Roll', 'Status']];
     reg.lectures.forEach((l) => l.roster.forEach((s) => rows.push([reg.date, l.department, l.session, l.shift, l.subject, l.teacherName, s.name, s.collegeRoll, s.status || 'Not Marked'])));
-    downloadCsv(`qattend-register-${reg.date}.csv`, rows);
+    downloadCsv(`rollsync-register-${reg.date}.csv`, rows);
   }
   function exportDefaulters() {
     const rows = [['Student', 'College Roll', 'GC Roll', 'Phone', 'Department', 'Session', 'Shift', 'Present', 'Total', 'Percentage']];
     def.forEach((d) => rows.push([d.student.name, d.student.collegeRoll, d.student.gcRoll, d.student.phone, d.student.department, d.student.session, d.student.shift, d.present, d.total, d.percentage + '%']));
-    downloadCsv('qattend-defaulters.csv', rows);
+    downloadCsv('rollsync-defaulters.csv', rows);
   }
 
   return (

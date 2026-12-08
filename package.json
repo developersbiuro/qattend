@@ -1,1 +1,1 @@
-{"dependencies":{"cors":"2.8.5","dotenv":"16.4.5","express":"4.19.2","mongoose":"8.5.1"},"description":"QAttend — Smart Attendance System (repo root for the Vercel one-project deploy: static Vite client + Express API function)","name":"qattend","private":true,"version":"1.0.0"}
+{"dependencies":{"cors":"2.8.5","dotenv":"16.4.5","express":"4.19.2","mongoose":"8.5.1"},"description":"RollSync — Smart Attendance System (repo root for the Vercel one-project deploy: static Vite client + Express API function)","name":"qattend","private":true,"version":"1.0.0"}

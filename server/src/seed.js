@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Seed data for QAttend demo mode.
+ * Seed data for RollSync demo mode.
  *
  * Attendance model: LECTURE-WISE.
  * A class scope = Department + Session + Shift.

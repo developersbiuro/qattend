@@ -1,4 +1,4 @@
-// Small fetch wrapper for the QAttend API.
+// Small fetch wrapper for the RollSync API.
 const SESSION_KEY = 'qattend_session';
 
 /* The signed-in actor (from the login session) is sent on every request so

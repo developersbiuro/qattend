@@ -33,7 +33,7 @@ export default function App() {
     <div>
       <div className="topbar no-print">
         <div>
-          <div className="brand">Q<span>Attend</span></div>
+          <div className="brand">Roll<span>Sync</span></div>
           <div className="sub">Smart Attendance System — Govt. Graduate College Samanabad, Faisalabad</div>
         </div>
         <div style={{ textAlign: 'right' }}>

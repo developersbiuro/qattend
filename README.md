@@ -1,4 +1,4 @@
-# QAttend — Smart Attendance System
+# RollSync — Smart Attendance System
 
 A lecture-wise smart attendance system for **Government Graduate College Samanabad, Faisalabad**.
 Students and teachers register once, every registered person gets a **personal QR ID card**, and

@@ -37,7 +37,7 @@ export default function Login({ onLogin }) {
     <div className="login-wrap">
       <form className="login-card" onSubmit={submit}>
         <div className="logo">
-          <div className="q">Q<span>Attend</span></div>
+          <div className="q">Roll<span>Sync</span></div>
           <div className="muted">Smart Attendance System</div>
           <div className="muted">Government Graduate College Samanabad, Faisalabad</div>
         </div>

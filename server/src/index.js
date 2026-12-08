@@ -641,7 +641,7 @@ app.post('/api/leaves/:id/decision', (req, res) => {
   res.json({ ok: true, leave });
 });
 
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'QAttend', date: todayStr() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date: todayStr() }));
 
 /* ------------------------------- Start ------------------------------ */
 
@@ -654,7 +654,7 @@ if (require.main === module) {
   // Run directly (`npm start`): serve the API on PORT, exactly as before.
   const PORT = process.env.PORT || 5000;
   ready.then(() => {
-    app.listen(PORT, () => console.log(`[QAttend] API server running at http://localhost:${PORT}`));
+    app.listen(PORT, () => console.log(`[RollSync] API server running at http://localhost:${PORT}`));
   });
 }
 

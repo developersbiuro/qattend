@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Data layer for QAttend.
+ * Data layer for RollSync.
  *
  * Default: in-memory store seeded with demo data (works out of the box).
  * If MONGO_URI is set: connects to MongoDB Atlas, loads the stored database
@@ -20,7 +20,7 @@ async function init() {
   db = buildSeed();
   const uri = process.env.MONGO_URI;
   if (!uri) {
-    console.log('[QAttend] MONGO_URI not set — DEMO mode (in-memory seed data).');
+    console.log('[RollSync] MONGO_URI not set — DEMO mode (in-memory seed data).');
     return;
   }
   try {
@@ -36,14 +36,14 @@ async function init() {
       // Older data has no `program` on students yet — the ID card used to
       // show the department; programmes default to BS-IT.
       if (Array.isArray(db.students)) db.students.forEach((s) => { if (!s.program) s.program = 'BS-IT'; });
-      console.log('[QAttend] MongoDB Atlas connected — data loaded from database.');
+      console.log('[RollSync] MongoDB Atlas connected — data loaded from database.');
     } else {
       await DocModel.create({ key: 'main', data: db });
-      console.log('[QAttend] MongoDB Atlas connected — database seeded.');
+      console.log('[RollSync] MongoDB Atlas connected — database seeded.');
     }
     useMongo = true;
   } catch (err) {
-    console.warn('[QAttend] MongoDB unavailable (' + err.message + ') — DEMO mode (in-memory).');
+    console.warn('[RollSync] MongoDB unavailable (' + err.message + ') — DEMO mode (in-memory).');
   }
 }
 
@@ -54,7 +54,7 @@ function persist() {
     try {
       await DocModel.updateOne({ key: 'main' }, { data: db }, { upsert: true });
     } catch (err) {
-      console.warn('[QAttend] Mongo persist failed: ' + err.message);
+      console.warn('[RollSync] Mongo persist failed: ' + err.message);
     }
   }, 250);
 }
