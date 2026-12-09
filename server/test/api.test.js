@@ -40,14 +40,25 @@ async function loginTeacher(id = 'T-101', pw = 'Ayesha#101') {
   assert.equal(r.status, 200, `teacher login ${id}`);
   return r.json.token;
 }
-async function loginStudent(roll = '232838', gc = '113536') {
-  const r = await req('POST', '/api/auth/student-login', { body: { collegeRoll: roll, gcRoll: gc } });
+async function loginStudent(roll = '232838', password = '113536') {
+  // Phase 2: students log in with College Roll + PASSWORD. The seed
+  // activates demo students with password = GC Roll No., so the
+  // published demo login (232838 + 113536) is unchanged in substance.
+  const r = await req('POST', '/api/auth/student-login', { body: { collegeRoll: roll, password } });
   assert.equal(r.status, 200, `student login ${roll}`);
   return r.json;
 }
+async function activateStudent(roll, gcRoll, password) {
+  const r = await req('POST', '/api/auth/student-activate', { body: { collegeRoll: roll, gcRoll, newPassword: password } });
+  assert.equal(r.status, 200, `student activation ${roll}: ${JSON.stringify(r.json)}`);
+  return r.json;
+}
 
-/* Fresh seed + fresh tokens (reset wipes sessions, so log in AFTER it). */
+/* Fresh seed + fresh tokens (reset wipes sessions, so log in AFTER it).
+   Login-throttle counters are cleared too, so failed logins in one
+   group can never throttle the next group's logins. */
 async function resetAll() {
+  await app.throttle._clearForTest();
   const adminToken = await loginAdmin().catch(() => null);
   if (adminToken) await req('POST', '/api/admin/reset-demo', { token: adminToken });
   tokens.admin = await loginAdmin();
@@ -132,7 +143,7 @@ test('public routes: health + all logins reachable with NO token; gate intact el
   const t = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'Ayesha#101' } });
   assert.equal(t.status, 200, 'teacher login (hyphen) without token');
   assert.ok(t.json.token, 'teacher login returns a token');
-  const s = await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', gcRoll: '113536' } });
+  const s = await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', password: '113536' } });
   assert.equal(s.status, 200, 'student login (hyphen) without token');
   assert.ok(s.json.token, 'student login returns a token');
 
@@ -140,7 +151,7 @@ test('public routes: health + all logins reachable with NO token; gate intact el
   for (const [path, body] of [
     ['/api/auth/admin/login', { adminId: 'admin', password: 'Admin#123' }],
     ['/api/auth/teacher/login', { teacherId: 'T-101', password: 'Ayesha#101' }],
-    ['/api/auth/student/login', { collegeRoll: '232838', gcRoll: '113536' }],
+    ['/api/auth/student/login', { collegeRoll: '232838', password: '113536' }],
   ]) {
     const r = await req('POST', path, { body });
     assert.equal(r.status, 200, `${path} without token`);
@@ -181,7 +192,7 @@ test('public routes: health + all logins reachable with NO token; gate intact el
     const vt = await vReq('POST', '/api/auth/teacher-login', { teacherId: 'T-101', password: 'Ayesha#101' });
     assert.equal(vt.status, 200, 'teacher login (hyphen) via Vercel entry');
     assert.ok(vt.json.token);
-    const vs = await vReq('POST', '/api/auth/student-login', { collegeRoll: '232838', gcRoll: '113536' });
+    const vs = await vReq('POST', '/api/auth/student-login', { collegeRoll: '232838', password: '113536' });
     assert.equal(vs.status, 200, 'student login (hyphen) via Vercel entry');
     assert.ok(vs.json.token);
     assert.equal((await vReq('GET', '/api/bootstrap')).status, 401, 'bootstrap still gated via Vercel entry');
@@ -238,6 +249,9 @@ test('calculation: Late counts, approved leave excluded + converted, unmarked co
   assert.equal((await mark('2026-01-08', tokens.studentId, 'Present')).status, 200);
 
   // Student applies for leave on D3 only; teacher approves.
+  // (Phase 2: a newly registered student ACTIVATES first — College Roll
+  // + GC Roll proof — and only then logs in with his password.)
+  await activateStudent('900001', '900101', '900101');
   const stLogin = await loginStudent('900001', '900101');
   const applied = await req('POST', '/api/leaves', {
     token: stLogin.token,
@@ -568,10 +582,15 @@ test('change password: teacher self-service, validation, other sessions invalida
   assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-102', password: 'Bilal#102' } })).status, 401);
   assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-102', password: 'NewPass#102' } })).status, 200);
 
-  // Student token → clear 400 (students have no password).
-  const stChange = await change(tokens.student, 'whatever', 'NewPass#123');
-  assert.equal(stChange.status, 400);
-  assert.match(stChange.json.error, /do not have a password/i);
+  // Student token: since Phase 2 students have real passwords — the
+  // seed student changes his (113536 → NewPass#123), the old password
+  // stops working, and he changes it straight back so later groups
+  // see the untouched seed state.
+  const stChange = await change(tokens.student, '113536', 'NewPass#123');
+  assert.equal(stChange.status, 200, JSON.stringify(stChange.json));
+  assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', password: '113536' } })).status, 401);
+  assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', password: 'NewPass#123' } })).status, 200);
+  assert.equal((await change(tokens.student, 'NewPass#123', '113536')).status, 200);
 
   // The Super Admin can change his OWN password the same way
   // (tokens.admin is the session making the change, so it stays valid).
@@ -828,4 +847,243 @@ test('init gate: logins wait for store.ready; mongo-expected sessions never fall
     store.reset();
     await resetAll();
   }
+});
+
+/* ============================ PHASE 2 ============================== */
+/* Security & permissions: student password auth (GAP-001), login
+   throttling (GAP-002), deactivation lockout (GAP-003), teacher
+   assignments + toggles (GAP-006), leave scoping (GAP-007), the
+   GC-Roll leak (GAP-008), destructive routes (GAP-012/GAP-013) and
+   the teacher lifecycle (GAP-019 part). */
+
+test('phase2 student auth: activation → password login → staff reset code → deactivation lockout', async () => {
+  await resetAll();
+  // Register a fresh student (admin) — starts UNACTIVATED.
+  const reg = await req('POST', '/api/students', {
+    token: tokens.admin,
+    body: { name: 'Phase2 Student', collegeRoll: '900201', gcRoll: '900301', phone: '0300-0000201', ...SCOPE, semester: '5th' },
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.json));
+  const sid = reg.json.student.id;
+  assert.equal(reg.json.student.authStatus, 'unactivated');
+  assert.ok(!('passwordHash' in reg.json.student), 'registration response must not carry password material');
+
+  // Login before activation → 401 with the activation hint; the old
+  // roll+GC-roll login shape no longer works either.
+  const early = await req('POST', '/api/auth/student-login', { body: { collegeRoll: '900201', password: 'whatever1' } });
+  assert.equal(early.status, 401);
+  assert.match(early.json.error, /not activated/i);
+  assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '900201', gcRoll: '900301' } })).status, 401);
+
+  // Activation: wrong GC Roll → 401; short password → 400; correct → in.
+  assert.equal((await req('POST', '/api/auth/student-activate', { body: { collegeRoll: '900201', gcRoll: '000000', newPassword: 'MyPass#201' } })).status, 401);
+  assert.equal((await req('POST', '/api/auth/student-activate', { body: { collegeRoll: '900201', gcRoll: '900301', newPassword: 'short' } })).status, 400);
+  const act = await activateStudent('900201', '900301', 'MyPass#201');
+  assert.ok(act.token, 'activation signs the student in');
+  assert.equal(act.student.authStatus, 'active');
+  // Second activation → 400 (already activated).
+  assert.equal((await req('POST', '/api/auth/student-activate', { body: { collegeRoll: '900201', gcRoll: '900301', newPassword: 'Other#201' } })).status, 400);
+  // Password login: wrong → 401, right → 200.
+  assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '900201', password: 'wrong-pass' } })).status, 401);
+  const login = await loginStudent('900201', 'MyPass#201');
+
+  // Staff-issued reset code: an UNASSIGNED teacher cannot issue one…
+  assert.equal((await req('POST', `/api/students/${sid}/issue-reset-code`, { token: tokens.t102, body: {} })).status, 403, 'T-102 is not assigned to the IT/Evening class');
+  // …the assigned teacher (T-101) can. The code is shown once.
+  const issued = await req('POST', `/api/students/${sid}/issue-reset-code`, { token: tokens.t101, body: {} });
+  assert.equal(issued.status, 200, JSON.stringify(issued.json));
+  assert.match(issued.json.code, /^\d{6}$/);
+  // Wrong code → 401; right code → 200; reuse → refused (single-use).
+  assert.equal((await req('POST', '/api/auth/student-reset-password', { body: { collegeRoll: '900201', code: '000000', newPassword: 'Reset#201' } })).status, 401);
+  const reset = await req('POST', '/api/auth/student-reset-password', { body: { collegeRoll: '900201', code: issued.json.code, newPassword: 'Reset#201' } });
+  assert.equal(reset.status, 200, JSON.stringify(reset.json));
+  assert.equal((await req('POST', '/api/auth/student-reset-password', { body: { collegeRoll: '900201', code: issued.json.code, newPassword: 'Again#201' } })).status, 400, 'reset code must be single-use');
+  // The reset revoked the student's live session and changed the password.
+  assert.equal((await req('GET', '/api/bootstrap', { token: login.token })).status, 401, 'reset must revoke existing sessions');
+  assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '900201', password: 'MyPass#201' } })).status, 401);
+  const relogin = await loginStudent('900201', 'Reset#201');
+  assert.ok(relogin.token);
+
+  // Deactivation locks the student out completely: the live session
+  // dies and a fresh login is refused; reactivation restores login.
+  await req('POST', `/api/students/${sid}/deactivate`, { token: tokens.admin, body: {} });
+  assert.equal((await req('GET', '/api/bootstrap', { token: relogin.token })).status, 401, 'deactivation must revoke sessions');
+  const blocked = await req('POST', '/api/auth/student-login', { body: { collegeRoll: '900201', password: 'Reset#201' } });
+  assert.equal(blocked.status, 403);
+  assert.match(blocked.json.error, /deactivated/i);
+  await req('POST', `/api/students/${sid}/reactivate`, { token: tokens.admin, body: {} });
+  assert.ok((await loginStudent('900201', 'Reset#201')).token);
+
+  // The audit log recorded the whole security trail.
+  const audit = await req('GET', '/api/audit', { token: tokens.admin });
+  for (const type of ['student-activation', 'student-reset-code-issued', 'student-password-reset']) {
+    assert.ok(audit.json.audit.some((a) => a.type === type && a.studentId === sid), `audit must record ${type}`);
+  }
+});
+
+test('phase2 rate limiting: repeated failures lock the account (429) — logins, student logins, activation', async () => {
+  await resetAll();
+  await app.throttle._clearForTest();
+  // A throwaway teacher so the demo teachers' counters stay clean.
+  const mk = await req('POST', '/api/teachers', {
+    token: tokens.admin,
+    body: { name: 'Throttle Teacher', teacherId: 'T-199', department: 'English', shift: 'Morning', password: 'Throttle#199' },
+  });
+  assert.equal(mk.status, 200, JSON.stringify(mk.json));
+  for (let i = 0; i < 10; i++) {
+    assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-199', password: 'wrong' } })).status, 401, `failure ${i + 1} is a plain 401`);
+  }
+  const locked = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-199', password: 'Throttle#199' } });
+  assert.equal(locked.status, 429, 'even the CORRECT password is refused while locked out');
+  assert.match(locked.json.error, /too many/i);
+  // Other accounts are unaffected by T-199's lockout.
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'Ayesha#101' } })).status, 200);
+
+  // Student policy is tighter (5 failures): 5 wrong → the correct
+  // password gets a 429.
+  await req('POST', '/api/students', { token: tokens.admin, body: { name: 'Throttle Student', collegeRoll: '900202', gcRoll: '900302', phone: '0300-0000202', ...SCOPE } });
+  await activateStudent('900202', '900302', 'Throttle#202');
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '900202', password: 'wrong' } })).status, 401);
+  }
+  assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '900202', password: 'Throttle#202' } })).status, 429);
+
+  // Activation is throttled too (GC Roll guessing): 5 wrong GC Rolls
+  // lock activation for that roll — the correct proof then gets 429.
+  await req('POST', '/api/students', { token: tokens.admin, body: { name: 'Throttle Student 2', collegeRoll: '900203', gcRoll: '900303', phone: '0300-0000203', ...SCOPE } });
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await req('POST', '/api/auth/student-activate', { body: { collegeRoll: '900203', gcRoll: '000000', newPassword: 'Throttle#203' } })).status, 401);
+  }
+  assert.equal((await req('POST', '/api/auth/student-activate', { body: { collegeRoll: '900203', gcRoll: '900303', newPassword: 'Throttle#203' } })).status, 429);
+});
+
+test('phase2 teacher scoping: assignments + permission toggles enforced on every surface', async () => {
+  await resetAll();
+  // T-201: assigned ONLY to IT / 2023-2027 / Evening, subject Programming Fundamentals.
+  const mk = await req('POST', '/api/teachers', {
+    token: tokens.admin,
+    body: {
+      name: 'Scoped Teacher', teacherId: 'T-201', department: 'Information Technology', shift: 'Evening', password: 'Scoped#201',
+      assignments: [{ department: SCOPE.department, session: SCOPE.session, shift: SCOPE.shift, subjects: [SUBJ] }],
+    },
+  });
+  assert.equal(mk.status, 200, JSON.stringify(mk.json));
+  assert.equal(mk.json.teacher.assignments.length, 1);
+  const t201 = await loginTeacher('T-201', 'Scoped#201');
+
+  // Roster: assigned scope+subject opens; another subject / class is 403.
+  const rosterBody = { ...SCOPE, subject: SUBJ, date: '2026-06-01' };
+  assert.equal((await req('POST', '/api/lectures/roster', { token: t201, body: rosterBody })).status, 200);
+  assert.equal((await req('POST', '/api/lectures/roster', { token: t201, body: { ...rosterBody, subject: 'Database Systems' } })).status, 403);
+  assert.equal((await req('POST', '/api/lectures/roster', { token: t201, body: { ...rosterBody, department: 'Computer Science', session: '2022-2026', shift: 'Morning' } })).status, 403);
+  // Marking + scanning: assigned works; unassigned subject refused.
+  const markOk = await req('POST', '/api/attendance/mark', { token: t201, body: { ...SCOPE, subject: SUBJ, date: '2026-06-01', studentId: tokens.studentId, status: 'Present' } });
+  assert.equal(markOk.status, 200, JSON.stringify(markOk.json));
+  assert.equal((await req('POST', '/api/attendance/mark', { token: t201, body: { ...SCOPE, subject: 'Database Systems', date: '2026-06-01', studentId: tokens.studentId, status: 'Present' } })).status, 403);
+  assert.equal((await req('POST', '/api/attendance/scan', { token: t201, body: { ...SCOPE, subject: 'Database Systems', date: '2026-06-01', roll: '232838' } })).status, 403);
+  // Registration: into the assigned class works; into another class 403.
+  assert.equal((await req('POST', '/api/students', { token: t201, body: { name: 'Scoped In', collegeRoll: '900211', gcRoll: '900311', phone: '0300-0000211', ...SCOPE } })).status, 200);
+  assert.equal((await req('POST', '/api/students', { token: t201, body: { name: 'Scoped Out', collegeRoll: '900212', gcRoll: '900312', phone: '0300-0000212', department: 'Computer Science', session: '2022-2026', shift: 'Morning' } })).status, 403);
+  // Bootstrap: T-201 sees only his assigned class's students.
+  const boot = await req('GET', '/api/bootstrap', { token: t201 });
+  assert.ok(boot.json.students.length > 0);
+  assert.ok(boot.json.students.every((s) => s.department === SCOPE.department && s.session === SCOPE.session && s.shift === SCOPE.shift), 'teacher bootstrap must be assignment-scoped');
+  // Summary (GAP-008): assigned student readable WITHOUT the GC Roll;
+  // unassigned student 403; the admin still sees the GC Roll.
+  const sum = await req('GET', `/api/student/${tokens.studentId}/summary`, { token: t201 });
+  assert.equal(sum.status, 200);
+  assert.equal(sum.json.student.gcRoll, undefined, 'teacher summary must not expose the GC Roll');
+  assert.ok(!('passwordHash' in sum.json.student), 'summary must not carry password material');
+  const aBoot = await req('GET', '/api/bootstrap', { token: tokens.admin });
+  const cs = aBoot.json.students.find((s) => s.collegeRoll === '232844');
+  assert.equal((await req('GET', `/api/student/${cs.id}/summary`, { token: t201 })).status, 403);
+  const aSum = await req('GET', `/api/student/${tokens.studentId}/summary`, { token: tokens.admin });
+  assert.equal(typeof aSum.json.student.gcRoll, 'string');
+
+  // Leaves (GAP-007): the seed leave (ST-2, IT Evening) is visible to
+  // T-201 without a GC Roll; a CS student's leave is invisible and
+  // undecidable for him; a decided leave cannot be re-decided (409).
+  const leavesMine = await req('GET', '/api/leaves', { token: t201 });
+  assert.ok(leavesMine.json.leaves.some((l) => l.studentId === 'ST-2'));
+  assert.ok(leavesMine.json.leaves.every((l) => l.gcRoll === undefined), 'teacher leave list must not carry GC Rolls');
+  const csLogin = await loginStudent('232844', '113542'); // seed student: password = GC Roll
+  const csLeave = await req('POST', '/api/leaves', { token: csLogin.token, body: { fromDate: '2026-06-10', toDate: '2026-06-10', reason: 'Personal Work', leaveType: 'Casual Leave', semester: '7th Semester' } });
+  assert.equal(csLeave.status, 200, JSON.stringify(csLeave.json));
+  const leavesAfter = await req('GET', '/api/leaves', { token: t201 });
+  assert.ok(!leavesAfter.json.leaves.some((l) => l.id === csLeave.json.leave.id), 'unassigned leave must not be listed');
+  assert.equal((await req('POST', `/api/leaves/${csLeave.json.leave.id}/decision`, { token: t201, body: { status: 'Approved' } })).status, 403);
+  assert.equal((await req('POST', `/api/leaves/${csLeave.json.leave.id}/decision`, { token: tokens.admin, body: { status: 'Approved' } })).status, 200);
+  assert.equal((await req('POST', `/api/leaves/${csLeave.json.leave.id}/decision`, { token: tokens.admin, body: { status: 'Rejected' } })).status, 409, 'double decision must conflict');
+  // A teacher still cannot create teacher accounts.
+  assert.equal((await req('POST', '/api/teachers', { token: t201, body: { name: 'X', teacherId: 'T-999', department: 'English', shift: 'Morning', password: 'Whatever#1' } })).status, 403);
+
+  // Toggles: T-202 is assigned to the same class but every toggle off.
+  const mk2 = await req('POST', '/api/teachers', {
+    token: tokens.admin,
+    body: {
+      name: 'Toggle Teacher', teacherId: 'T-202', department: 'Information Technology', shift: 'Evening', password: 'Toggle#202',
+      assignments: [{ department: SCOPE.department, session: SCOPE.session, shift: SCOPE.shift, subjects: [] }],
+      permissions: { canRegisterStudents: false, canImportStudents: false, canReissueCards: false, canApproveLeaves: false, canViewReports: false },
+    },
+  });
+  assert.equal(mk2.status, 200, JSON.stringify(mk2.json));
+  const t202 = await loginTeacher('T-202', 'Toggle#202');
+  assert.equal((await req('POST', '/api/students', { token: t202, body: { name: 'No Reg', collegeRoll: '900213', gcRoll: '900313', phone: '0300-0000213', ...SCOPE } })).status, 403);
+  assert.equal((await req('POST', '/api/students/bulk', { token: t202, body: { students: [] } })).status, 403);
+  assert.equal((await req('POST', `/api/students/${tokens.studentId}/reissue-card`, { token: t202, body: {} })).status, 403);
+  assert.equal((await req('GET', '/api/reports/query', { token: t202 })).status, 403);
+  assert.equal((await req('GET', '/api/exports/preview?type=summary', { token: t202 })).status, 403);
+  // …but marking in his assigned class still works (toggles don't gate it).
+  assert.equal((await req('POST', '/api/lectures/roster', { token: t202, body: rosterBody })).status, 200);
+  // Leave decision blocked by the toggle even though the class is assigned.
+  const lv = await req('POST', '/api/leaves', { token: tokens.student, body: { fromDate: '2026-06-12', toDate: '2026-06-12', reason: 'Personal Work', leaveType: 'Casual Leave', semester: '7th Semester' } });
+  assert.equal(lv.status, 200, JSON.stringify(lv.json));
+  assert.equal((await req('POST', `/api/leaves/${lv.json.leave.id}/decision`, { token: t202, body: { status: 'Approved' } })).status, 403);
+  // Admin flips toggles back on via PUT → the same calls succeed.
+  const put = await req('PUT', '/api/teachers/T-202', { token: tokens.admin, body: { permissions: { canRegisterStudents: true, canViewReports: true } } });
+  assert.equal(put.status, 200, JSON.stringify(put.json));
+  assert.equal(put.json.teacher.permissions.canRegisterStudents, true);
+  assert.equal((await req('GET', '/api/reports/query', { token: t202 })).status, 200);
+});
+
+test('phase2 destructive routes + teacher lifecycle: no student delete, reset-demo gated, teacher deactivation', async () => {
+  await resetAll();
+  // GAP-012: the permanent student-delete route is GONE (404) for
+  // admin and teacher alike, and the student is untouched.
+  assert.equal((await req('DELETE', '/api/students/ST-2', { token: tokens.admin })).status, 404);
+  assert.equal((await req('DELETE', '/api/students/ST-2', { token: tokens.t101 })).status, 404);
+  const boot = await req('GET', '/api/bootstrap', { token: tokens.admin });
+  assert.ok(boot.json.students.some((s) => s.id === 'ST-2'));
+
+  // GAP-013: with a production database configured, reset-demo 404s
+  // and health reports demoReset:false. (The gate reads the env at
+  // request time; this harness's store itself stays in demo mode.)
+  process.env.MONGO_URI = 'mongodb://production.example/qattend';
+  try {
+    assert.equal((await req('POST', '/api/admin/reset-demo', { token: tokens.admin })).status, 404);
+    const h = await req('GET', '/api/health');
+    assert.equal(h.json.demoReset, false);
+  } finally {
+    delete process.env.MONGO_URI;
+  }
+  assert.equal((await req('GET', '/api/health')).json.demoReset, true);
+
+  // Teacher lifecycle (GAP-019 part): deactivation revokes the live
+  // session and blocks login + every staff surface; reactivation
+  // restores login. Teachers cannot drive the admin endpoint.
+  const t103 = await loginTeacher('T-103', 'Fatima#103');
+  assert.equal((await req('GET', '/api/bootstrap', { token: t103 })).status, 200);
+  const off = await req('PUT', '/api/teachers/T-103', { token: tokens.admin, body: { active: false } });
+  assert.equal(off.status, 200, JSON.stringify(off.json));
+  assert.equal(off.json.teacher.active, false);
+  assert.equal((await req('GET', '/api/bootstrap', { token: t103 })).status, 401, 'deactivation must revoke the teacher session');
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-103', password: 'Fatima#103' } })).status, 403);
+  const on = await req('PUT', '/api/teachers/T-103', { token: tokens.admin, body: { active: true } });
+  assert.equal(on.json.teacher.active, true);
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-103', password: 'Fatima#103' } })).status, 200);
+  assert.equal((await req('PUT', '/api/teachers/T-103', { token: tokens.t101, body: { active: false } })).status, 403);
+  // The audit log recorded the lifecycle events.
+  const audit = await req('GET', '/api/audit', { token: tokens.admin });
+  assert.ok(audit.json.audit.some((a) => a.type === 'teacher-deactivate'));
+  assert.ok(audit.json.audit.some((a) => a.type === 'teacher-reactivate'));
 });

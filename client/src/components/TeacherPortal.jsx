@@ -428,7 +428,7 @@ export function CsvImport({ data, refresh, onDone }) {
 }
 
 /* ------------------------------ Register ------------------------------- */
-export function Register({ data, refresh, role = 'teacher', preset = null }) {
+export function Register({ data, refresh, role = 'teacher', preset = null, teacher = null }) {
   const [kind, setKind] = useState('student');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -454,6 +454,11 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
   const programOptions = useMemo(() => [...new Set([...PROGRAMS, ...data.students.map((s) => s.program).filter(Boolean)])], [data]);
   const sessionOptions = useMemo(() => [...new Set([...SESSIONS, ...data.students.map((s) => s.session)])], [data]);
   const isAdmin = role === 'admin';
+  /* Phase 2 permission toggles (set by the Super Admin): a teacher
+     without the register/import permission does not get the forms —
+     the server refuses the calls too; this just avoids a dead form. */
+  const canRegister = isAdmin || !teacher || !teacher.permissions || teacher.permissions.canRegisterStudents !== false;
+  const canImport = isAdmin || !teacher || !teacher.permissions || teacher.permissions.canImportStudents !== false;
 
   /* Super Admin only: deactivate keeps the student's record and history but
      blocks all marking; reactivate restores him fully. Teachers cannot
@@ -475,7 +480,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
     e.preventDefault();
     setMsg(''); setErr('');
     try {
-      if (kind === 'student') { await api.post('/api/students', form); setMsg(`Student "${form.name}" registered — QR ID card is ready in the QR Cards tab.`); }
+      if (kind === 'student') { await api.post('/api/students', form); setMsg(`Student "${form.name}" registered — QR ID card is ready in the QR Cards tab. The student activates his account on the login page (College Roll + GC Roll) and sets his own password.`); }
       if (kind === 'teacher') { await api.post('/api/teachers', form); setMsg(`Teacher "${form.name}" registered with ID ${form.teacherId}.`); }
       if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department }); setMsg(`Subject "${form.name}" added.`); }
       setForm({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', teacherId: '', password: '' });
@@ -494,6 +499,9 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
       </div>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
+      {kind === 'student' && !canRegister ? (
+        <p className="muted" style={{ margin: '10px 0' }}>Student registration is switched off for your account by the Super Admin. You can still view the registered students below — ask the Super Admin if you need to register a student.</p>
+      ) : (
       <form onSubmit={submit}>
         <label>{kind === 'subject' ? 'Subject Name' : 'Full Name'}</label>
         <input value={form.name} onChange={(e) => set('name', e.target.value)} required />
@@ -534,8 +542,11 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
         </div>
         <button className="btn amber" style={{ marginTop: 14 }}>Register {kind}</button>
       </form>
+      )}
 
-      {kind === 'student' && <CsvImport data={data} refresh={refresh} onDone={(m) => { setMsg(m); setErr(''); }} />}
+      {kind === 'student' && (canImport
+        ? <CsvImport data={data} refresh={refresh} onDone={(m) => { setMsg(m); setErr(''); }} />
+        : <p className="muted" style={{ marginTop: 12 }}>CSV import is switched off for your account by the Super Admin.</p>)}
 
       <h3 style={{ marginTop: 22 }}>Registered Students — {shownStudents.length}</h3>
       {filter.trim() && (
@@ -570,7 +581,9 @@ export function Register({ data, refresh, role = 'teacher', preset = null }) {
 }
 
 /* ------------------------------ QR Cards ------------------------------- */
-export function QrCards({ data, refresh }) {
+export function QrCards({ data, refresh, teacher = null }) {
+  /* Phase 2 toggle: card reissue can be switched off per teacher. */
+  const canReissue = !teacher || !teacher.permissions || teacher.permissions.canReissueCards !== false;
   const [f, setF] = useState({ department: '', shift: '' });
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -609,7 +622,7 @@ export function QrCards({ data, refresh }) {
           <div key={s.id}>
             <QrCard student={s} />
             <div className="no-print" style={{ display: 'flex', gap: 6, marginTop: 6, alignItems: 'center' }}>
-              <button type="button" className="btn small ghost" onClick={() => reissue(s)}>↻ Reissue Card</button>
+              {canReissue && <button type="button" className="btn small ghost" onClick={() => reissue(s)}>↻ Reissue Card</button>}
               {s.active === false && <span className="chip absent">Inactive — will not scan</span>}
               {(s.cardVersion || 1) > 1 && <span className="muted">Card v{s.cardVersion}</span>}
             </div>
@@ -919,8 +932,8 @@ export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard
   return (
     <div>
       {tab === 'dashboard' && <Dashboard data={data} teacher={teacher} goTo={goTo} />}
-      {tab === 'register' && <Register data={data} refresh={refresh} role="teacher" preset={preset} />}
-      {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
+      {tab === 'register' && <Register data={data} refresh={refresh} role="teacher" preset={preset} teacher={teacher} />}
+      {tab === 'cards' && <QrCards data={data} refresh={refresh} teacher={teacher} />}
       {tab === 'scanner' && <Scanner data={data} teacher={teacher} />}
       {tab === 'lectures' && <LecturesView teacher={teacher} />}
       {tab === 'reports' && <ReportsCenter data={data} />}

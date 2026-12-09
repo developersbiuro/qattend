@@ -12,6 +12,7 @@
 const { buildSeed } = require('./seed');
 const { isHashed, hashPassword } = require('./passwords');
 const sessions = require('./sessions');
+const throttle = require('./throttle');
 
 /* Bring older stored data up to the current shape. Returns true when
    anything changed (so the caller can persist the migrated data).
@@ -34,6 +35,43 @@ function migrate(data) {
   (data.students || []).forEach((s) => {
     if (!s.program) { s.program = 'BS-IT'; changed = true; }
     if (!s.semester) { s.semester = '7th'; changed = true; }
+    /* Phase 2 student auth (GAP-001): records predate password login.
+       A student with a passwordHash is 'active'; everyone else starts
+       'unactivated' and sets a password through the first-time
+       activation flow (College Roll + GC Roll proof). Nothing about
+       the academic record changes. */
+    if (!s.authStatus) { s.authStatus = s.passwordHash ? 'active' : 'unactivated'; changed = true; }
+  });
+  /* Phase 2 teacher model (GAP-006/GAP-019): assignments, permission
+     toggles and an active flag. Existing teachers keep working after
+     the cutover: assignments are DERIVED from the lectures they
+     already teach; a teacher with no lectures yet receives broad
+     coverage of the class scopes that exist among the students, so
+     nobody's portal goes empty because of the migration. The Super
+     Admin narrows assignments afterwards in Teacher Management. */
+  (data.teachers || []).forEach((t) => {
+    if (t.active === undefined) { t.active = true; changed = true; }
+    if (!t.permissions || typeof t.permissions !== 'object') {
+      t.permissions = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true };
+      changed = true;
+    }
+    if (!Array.isArray(t.assignments)) {
+      const byScope = new Map();
+      (data.lectures || []).filter((l) => l.teacherId === t.teacherId).forEach((l) => {
+        const key = `${l.department}|${l.session}|${l.shift}`;
+        if (!byScope.has(key)) byScope.set(key, { department: l.department, session: l.session, shift: l.shift, subjects: [] });
+        const a = byScope.get(key);
+        if (l.subject && !a.subjects.includes(l.subject)) a.subjects.push(l.subject);
+      });
+      if (byScope.size === 0) {
+        (data.students || []).forEach((s) => {
+          const key = `${s.department}|${s.session}|${s.shift}`;
+          if (!byScope.has(key)) byScope.set(key, { department: s.department, session: s.session, shift: s.shift, subjects: [] });
+        });
+      }
+      t.assignments = [...byScope.values()];
+      changed = true;
+    }
   });
   [...(data.admins || []), ...(data.teachers || [])].forEach((u) => {
     if (u.password && !isHashed(u.password)) { u.password = hashPassword(u.password); changed = true; }
@@ -66,6 +104,7 @@ async function connectAndLoad(uri) {
     console.log('[RollSync] MongoDB Atlas connected — data loaded from database.');
     useMongo = true;
     sessions.bindMongo(mongoose); // sessions live in their own collection on this connection
+    throttle.bindMongo(mongoose); // login-attempt counters likewise (GAP-002)
     if (migrated) { persist(); console.log('[RollSync] Stored data migrated to the current shape (passwords hashed, defaults added).'); }
     return;
   }
@@ -73,6 +112,7 @@ async function connectAndLoad(uri) {
   console.log('[RollSync] MongoDB Atlas connected — database seeded.');
   useMongo = true;
   sessions.bindMongo(mongoose);
+  throttle.bindMongo(mongoose);
 }
 
 /* Initialise the store. NEVER rejects: every failure is caught here,
@@ -95,10 +135,12 @@ function init() {
     const uri = process.env.MONGO_URI;
     if (!uri) {
       sessions.setMongoExpected(false);
+      throttle.setMongoExpected(false);
       console.log('[RollSync] MONGO_URI not set — DEMO mode (in-memory seed data).');
       return;
     }
     sessions.setMongoExpected(true);
+    throttle.setMongoExpected(true);
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
         await connectAndLoad(uri);

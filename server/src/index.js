@@ -5,6 +5,8 @@ const express = require('express');
 const cors = require('cors');
 const store = require('./store');
 const sessions = require('./sessions');
+const throttle = require('./throttle');
+const crypto = require('crypto');
 const { hashPassword, verifyPassword } = require('./passwords');
 const stats = require('./stats');
 const exportLib = require('./exports');
@@ -47,6 +49,17 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '2mb' }));
 
+/* Standard security headers on every API response (Spec 3 Part 3).
+   The API serves JSON only — no framing, no sniffing, no referrer
+   leakage. (Transport security is Vercel's TLS.) */
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  next();
+});
+
 const db = () => store.getDB();
 const todayStr = () => new Date().toISOString().slice(0, 10);
 const inScope = (x, f) =>
@@ -59,6 +72,107 @@ const studentByRoll = (roll) => db().students.find((s) => s.collegeRoll === roll
 const isActive = (s) => s && s.active !== false;
 const SEMESTER_VALUES = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
 const MARK_STATUSES = ['Present', 'Late', 'Absent'];
+
+/* --------------------- Phase 2: login throttling -------------------- */
+/* GAP-002: every credential endpoint (the three logins, student
+   activation, student password reset) is throttled per account AND
+   per IP, with counters in the shared throttle store (throttle.js) —
+   never per-instance memory. A blocked caller gets a clear 429. */
+const THROTTLE_ACCOUNT = { limit: 10, windowMs: 10 * 60 * 1000, lockMs: 10 * 60 * 1000 };
+const THROTTLE_STUDENT = { limit: 5, windowMs: 15 * 60 * 1000, lockMs: 15 * 60 * 1000 };
+const THROTTLE_IP = { limit: 60, windowMs: 10 * 60 * 1000, lockMs: 5 * 60 * 1000 };
+
+function clientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.ip || 'unknown';
+}
+
+/* Returns true when the request may proceed; otherwise the 429 has
+   already been sent. Throttle-store failures fail OPEN with a log
+   line in demo mode; when Mongo is expected, throttle.run propagates
+   and the caller's route answers 500 via the login handlers' guard —
+   see throttleGateSafe. */
+async function throttleGate(req, res, accountKey, accountPolicy) {
+  const ipKey = `ip:${clientIp(req)}`;
+  const ip = await throttle.check(ipKey, THROTTLE_IP);
+  if (ip.blocked) {
+    res.status(429).json({ ok: false, error: `Too many failed attempts from this network — please wait ${Math.ceil(ip.retryAfterSec / 60)} minute(s) and try again.` });
+    return false;
+  }
+  const acct = await throttle.check(accountKey, accountPolicy);
+  if (acct.blocked) {
+    res.status(429).json({ ok: false, error: `Too many failed attempts for this account — please wait ${Math.ceil(acct.retryAfterSec / 60)} minute(s) and try again.` });
+    return false;
+  }
+  return true;
+}
+async function throttleFailure(req, accountKey, accountPolicy) {
+  await throttle.failure(`ip:${clientIp(req)}`, THROTTLE_IP);
+  await throttle.failure(accountKey, accountPolicy);
+}
+
+/* ----------------- Phase 2: student record privacy ------------------ */
+/* A student's password hash and reset-code material must NEVER leave
+   the server, in any response, for any role. GC Roll handling stays
+   role-dependent exactly as before (admin + the student himself see
+   it; teachers do not) — callers pass gcRoll:false where required. */
+function safeStudent(s, { gcRoll = true } = {}) {
+  if (!s) return s;
+  const { passwordHash, resetCodeHash, resetCodeExpiresAt, ...rest } = s;
+  if (!gcRoll) delete rest.gcRoll;
+  return rest;
+}
+
+/* ---------------- Phase 2: teacher assignments ---------------------- */
+/* GAP-006 (Spec 2 Parts 5 + 17): a teacher is bound to assigned class
+   scopes. An assignment is { department, session, shift, subjects[] };
+   an empty subjects list means every subject of that scope. Permission
+   toggles gate whole capabilities; assignments gate the data scope. */
+const TEACHER_PERMISSION_DEFAULTS = {
+  canRegisterStudents: true, canImportStudents: true, canReissueCards: true,
+  canApproveLeaves: true, canViewReports: true,
+};
+function teacherPermissions(t) {
+  return { ...TEACHER_PERMISSION_DEFAULTS, ...((t && t.permissions) || {}) };
+}
+function teacherAssignments(t) {
+  return t && Array.isArray(t.assignments) ? t.assignments : [];
+}
+function scopeAssigned(t, { department, session, shift, subject } = {}) {
+  return teacherAssignments(t).some((a) =>
+    a.department === department && a.session === session && a.shift === shift &&
+    (!subject || !Array.isArray(a.subjects) || a.subjects.length === 0 || a.subjects.includes(subject)));
+}
+function studentScopeAssigned(t, student) {
+  return !!student && scopeAssigned(t, { department: student.department, session: student.session, shift: student.shift });
+}
+/* Toggle check for the acting user: the Super Admin is never toggled
+   off; a teacher needs the toggle explicitly not-false. */
+function actorCan(req, toggle) {
+  if (req.actor.role === 'admin') return true;
+  if (req.actor.role !== 'teacher') return false;
+  return teacherPermissions(req.actor.record)[toggle] !== false;
+}
+/* For marking/roster endpoints: a teacher may only touch lectures in
+   his assigned scopes. Returns true when allowed; otherwise the 403
+   has been sent. The Super Admin is unbound (he marks on behalf of a
+   chosen teacher, as before). */
+function requireTeacherScope(req, res, scope) {
+  if (req.actor.role !== 'teacher') return true;
+  if (scopeAssigned(req.actor.record, scope)) return true;
+  res.status(403).json({ ok: false, error: 'This class is not in your assigned classes — ask the Super Admin to update your assignments.' });
+  return false;
+}
+/* Reports/overview/exports gate: staff, and for teachers the
+   canViewReports toggle (GAP-006, Spec 2 Part 17). */
+function requireReportAccess(req, res) {
+  if (!requireStaff(req, res)) return false;
+  if (req.actor.role === 'teacher' && !actorCan(req, 'canViewReports')) {
+    res.status(403).json({ ok: false, error: 'Report access is disabled for your account — contact the Super Admin.' });
+    return false;
+  }
+  return true;
+}
 
 /* ------------------------- Sessions / auth ------------------------- */
 /* Login issues an opaque random token. Sessions live in their OWN
@@ -106,7 +220,7 @@ const SESSION_CREATE_FAILED = { ok: false, error: 'Could not create a session �
    the gate prefix-proof. Both login spellings are public: the
    canonical hyphen form (/api/auth/admin-login) and the slash form
    (/api/auth/admin/login), which are registered as aliases below. */
-const PUBLIC_PATH_RE = /\/(?:health|auth\/(?:admin|teacher|student)(?:-login|\/login))\/?$/;
+const PUBLIC_PATH_RE = /\/(?:health|auth\/(?:admin(?:-login|\/login)|teacher(?:-login|\/login)|student(?:-login|\/login|-activate|\/activate|-reset-password|\/reset-password)))\/?$/;
 
 function isPublicPath(url) {
   const p = String(url || '').split('?')[0];
@@ -145,6 +259,13 @@ async function requireAuth(req, res, next) {
   else if (sess.role === 'teacher') record = db().teachers.find((t) => t.teacherId === sess.id);
   else if (sess.role === 'student') record = db().students.find((s) => s.id === sess.id);
   if (!record) return res.status(401).json({ ok: false, error: 'Session no longer valid — please log in again.' });
+  /* GAP-003 belt-and-braces: deactivation revokes sessions at the
+     moment it happens, but a token that somehow survives (e.g. issued
+     by an instance whose copy predates the deactivation) must still
+     die here — a deactivated teacher/student record ends the session. */
+  if (sess.role !== 'admin' && record.active === false) {
+    return res.status(401).json({ ok: false, error: 'Session no longer valid — this account has been deactivated.' });
+  }
   req.actor = { role: sess.role, id: sess.id, name: record.name || sess.name, record, token: sess.token };
   next();
 }
@@ -195,7 +316,14 @@ function defaulterThreshold() {
 
 /* --------------------------- Public routes -------------------------- */
 
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date: todayStr(), db: store.useMongo() ? 'mongo' : 'demo' }));
+/* Reset Demo Data is a development convenience only: it exists when
+   no production database is configured (demo mode) or when the
+   ALLOW_DEMO_RESET flag is explicitly set (GAP-013 / DP-4). The
+   health response carries the same flag so the client hides the
+   button exactly when the server would refuse it. */
+const demoResetEnabled = () => !process.env.MONGO_URI || process.env.ALLOW_DEMO_RESET === '1';
+
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date: todayStr(), db: store.useMongo() ? 'mongo' : 'demo', demoReset: demoResetEnabled() }));
 
 /* Every login awaits issueSession() BEFORE responding: the session
    write to the sessions collection must be durable first, otherwise
@@ -208,10 +336,20 @@ app.get('/api/health', (req, res) => res.json({ ok: true, app: 'RollSync', date:
 
 app.post(['/api/auth/teacher-login', '/api/auth/teacher/login'], async (req, res) => {
   const { teacherId, password } = req.body || {};
-  const t = db().teachers.find((x) => x.teacherId === String(teacherId || '').trim());
+  const id = String(teacherId || '').trim();
+  const acctKey = `acct:teacher:${id}`;
+  if (!(await throttleGate(req, res, acctKey, THROTTLE_ACCOUNT))) return;
+  const t = db().teachers.find((x) => x.teacherId === id);
   if (!t || !verifyPassword(password, t.password)) {
+    await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
     return res.status(401).json({ ok: false, error: 'Invalid Teacher ID or password' });
   }
+  if (t.active === false) {
+    return res.status(403).json({ ok: false, error: 'This teacher account has been deactivated — contact the Super Admin.' });
+  }
+  await throttle.success(acctKey);
+  t.lastLogin = new Date().toISOString();
+  store.persist();
   const { password: _pw, ...safe } = t;
   const token = await issueSession('teacher', t.teacherId, t.name);
   if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
@@ -220,25 +358,130 @@ app.post(['/api/auth/teacher-login', '/api/auth/teacher/login'], async (req, res
 
 app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) => {
   const { adminId, password } = req.body || {};
-  const a = (db().admins || []).find((x) => x.id === String(adminId || '').trim());
+  const id = String(adminId || '').trim();
+  const acctKey = `acct:admin:${id}`;
+  if (!(await throttleGate(req, res, acctKey, THROTTLE_ACCOUNT))) return;
+  const a = (db().admins || []).find((x) => x.id === id);
   if (!a || !verifyPassword(password, a.password)) {
+    await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
     return res.status(401).json({ ok: false, error: 'Invalid Super Admin ID or password' });
   }
+  await throttle.success(acctKey);
   const { password: _pw, ...safe } = a;
   const token = await issueSession('admin', a.id, a.name);
   if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
   res.json({ ok: true, admin: { ...safe, role: 'superadmin' }, token });
 });
 
+/* Student login (Phase 2, GAP-001): College Roll No + PASSWORD. The
+   old roll+GC-roll login is gone — the GC Roll is used exactly once,
+   as the identity proof in first-time activation below, and never as
+   a standing credential. The QR code is never a credential anywhere. */
 app.post(['/api/auth/student-login', '/api/auth/student/login'], async (req, res) => {
-  const { collegeRoll, gcRoll } = req.body || {};
-  const s = db().students.find(
-    (x) => x.collegeRoll === String(collegeRoll || '').trim() && x.gcRoll === String(gcRoll || '').trim()
-  );
-  if (!s) return res.status(401).json({ ok: false, error: 'Student not found — check both roll numbers' });
+  const { collegeRoll, password } = req.body || {};
+  const roll = String(collegeRoll || '').trim();
+  const acctKey = `acct:student:${roll}`;
+  if (!(await throttleGate(req, res, acctKey, THROTTLE_STUDENT))) return;
+  const s = studentByRoll(roll);
+  if (!s) {
+    await throttleFailure(req, acctKey, THROTTLE_STUDENT);
+    return res.status(401).json({ ok: false, error: 'Invalid College Roll No. or password' });
+  }
+  if (!isActive(s)) {
+    return res.status(403).json({ ok: false, error: 'This student account has been deactivated — contact the college office or the Super Admin.' });
+  }
+  if (!s.passwordHash || s.authStatus !== 'active') {
+    return res.status(401).json({ ok: false, error: 'This account is not activated yet — use "First time? Activate your account" with your GC Roll No. to set a password.' });
+  }
+  if (!verifyPassword(password, s.passwordHash)) {
+    await throttleFailure(req, acctKey, THROTTLE_STUDENT);
+    return res.status(401).json({ ok: false, error: 'Invalid College Roll No. or password' });
+  }
+  await throttle.success(acctKey);
   const token = await issueSession('student', s.id, s.name);
   if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
-  res.json({ ok: true, student: s, token });
+  res.json({ ok: true, student: safeStudent(s), token });
+});
+
+/* First-time activation: the student proves who he is with College
+   Roll No + GC Roll No (the pair printed on his college record) and
+   sets his own password. One-time by construction — once a password
+   exists, this endpoint refuses and the reset flow is the way back.
+   Successful activation signs the student in immediately. */
+app.post(['/api/auth/student-activate', '/api/auth/student/activate'], async (req, res) => {
+  const { collegeRoll, gcRoll, newPassword } = req.body || {};
+  const roll = String(collegeRoll || '').trim();
+  const acctKey = `acct:activate:${roll}`;
+  if (!(await throttleGate(req, res, acctKey, THROTTLE_STUDENT))) return;
+  const s = studentByRoll(roll);
+  if (!s || String(s.gcRoll) !== String(gcRoll || '').trim()) {
+    await throttleFailure(req, acctKey, THROTTLE_STUDENT);
+    return res.status(401).json({ ok: false, error: 'Student not found — check both roll numbers' });
+  }
+  if (!isActive(s)) {
+    return res.status(403).json({ ok: false, error: 'This student account has been deactivated — contact the college office or the Super Admin.' });
+  }
+  if (s.passwordHash && s.authStatus === 'active') {
+    return res.status(400).json({ ok: false, error: 'This account is already activated — log in with your password, or use Forgot Password with a reset code from your teacher.' });
+  }
+  if (!newPassword || String(newPassword).length < 6) {
+    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
+  }
+  s.passwordHash = hashPassword(newPassword);
+  s.authStatus = 'active';
+  s.activatedAt = new Date().toISOString();
+  delete s.resetCodeHash; delete s.resetCodeExpiresAt;
+  store.persist();
+  await store.saveNow();
+  addAudit({
+    type: 'student-activation', actorRole: 'student', actorId: s.id, actorName: s.name,
+    studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll,
+    reason: 'Student activated his login (College Roll + GC Roll proof) and set a password',
+  });
+  store.persist();
+  await throttle.success(acctKey);
+  const token = await issueSession('student', s.id, s.name);
+  if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
+  res.json({ ok: true, student: safeStudent(s), token });
+});
+
+/* Password reset with a staff-issued one-time code (DP-3): a teacher
+   (for his assigned students) or the Super Admin generates the code in
+   the portal; the student enters College Roll + code + new password
+   here. The code is single-use, expires after 30 minutes, and using
+   it revokes every existing session of that student. */
+app.post(['/api/auth/student-reset-password', '/api/auth/student/reset-password'], async (req, res) => {
+  const { collegeRoll, code, newPassword } = req.body || {};
+  const roll = String(collegeRoll || '').trim();
+  const acctKey = `acct:reset:${roll}`;
+  if (!(await throttleGate(req, res, acctKey, THROTTLE_STUDENT))) return;
+  const fail = async (status, error) => { await throttleFailure(req, acctKey, THROTTLE_STUDENT); return res.status(status).json({ ok: false, error }); };
+  const s = studentByRoll(roll);
+  if (!s) return fail(401, 'Invalid College Roll No. or reset code');
+  if (!isActive(s)) return res.status(403).json({ ok: false, error: 'This student account has been deactivated — contact the college office or the Super Admin.' });
+  if (!s.resetCodeHash || !s.resetCodeExpiresAt) return fail(400, 'No reset code is active for this account — ask your teacher or the Super Admin to issue one.');
+  if (new Date(s.resetCodeExpiresAt).getTime() <= Date.now()) {
+    delete s.resetCodeHash; delete s.resetCodeExpiresAt; store.persist();
+    return fail(400, 'This reset code has expired — ask your teacher or the Super Admin to issue a new one.');
+  }
+  if (!code || !verifyPassword(String(code).trim(), s.resetCodeHash)) return fail(401, 'Invalid College Roll No. or reset code');
+  if (!newPassword || String(newPassword).length < 6) {
+    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
+  }
+  s.passwordHash = hashPassword(newPassword);
+  s.authStatus = 'active';
+  delete s.resetCodeHash; delete s.resetCodeExpiresAt;
+  store.persist();
+  await sessions.removeForUser('student', s.id);
+  await store.saveNow();
+  addAudit({
+    type: 'student-password-reset', actorRole: 'student', actorId: s.id, actorName: s.name,
+    studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll,
+    reason: 'Password reset with a staff-issued one-time code; all sessions revoked',
+  });
+  store.persist();
+  await throttle.success(acctKey);
+  res.json({ ok: true, message: 'Password updated — log in with your new password.' });
 });
 
 /* Everything below this line requires a valid session token. */
@@ -252,62 +495,73 @@ app.post('/api/auth/logout', async (req, res) => {
   res.json({ ok: true });
 });
 
-/* Self-service password change (Teacher / Super Admin). The caller must
-   prove the CURRENT password; the new one is stored as a scrypt hash and
-   every OTHER session of this user is signed out (so a session left open
-   somewhere else dies), while the session making the change stays valid.
-   Students have no password — they sign in with their two roll numbers —
-   so a student token gets a clear 400. (The Super Admin's reset-password
-   endpoint for teachers is separate and unchanged.) */
+/* Self-service password change (Teacher / Super Admin / Student).
+   The caller must prove the CURRENT password; the new one is stored
+   as a scrypt hash and every OTHER session of this user is signed out
+   (so a session left open somewhere else dies), while the session
+   making the change stays valid. Students change the password they
+   set at activation; a student whose login is not activated yet has
+   no password to change and is told to activate first. (The Super
+   Admin's reset-password endpoint for teachers is separate.) */
 app.post('/api/auth/change-password', async (req, res) => {
   const a = req.actor;
-  if (a.role === 'student') {
-    return res.status(400).json({ ok: false, error: 'Students do not have a password — students sign in with their College Roll No. and GC Roll No.' });
-  }
   const { currentPassword, newPassword } = req.body || {};
   if (!currentPassword || !newPassword) {
     return res.status(400).json({ ok: false, error: 'Enter your current password and a new password.' });
   }
-  if (!verifyPassword(currentPassword, a.record.password)) {
+  if (a.role === 'student' && (!a.record.passwordHash || a.record.authStatus !== 'active')) {
+    return res.status(400).json({ ok: false, error: 'Your student login is not activated yet — use "First time? Activate your account" on the login screen to set a password first.' });
+  }
+  const stored = a.role === 'student' ? a.record.passwordHash : a.record.password;
+  if (!verifyPassword(currentPassword, stored)) {
     return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
   }
-  if (String(newPassword).length < 8) {
-    return res.status(400).json({ ok: false, error: 'New password must be at least 8 characters long.' });
+  if (String(newPassword).length < 6) {
+    return res.status(400).json({ ok: false, error: 'New password must be at least 6 characters long.' });
   }
   if (String(newPassword) === String(currentPassword)) {
     return res.status(400).json({ ok: false, error: 'New password must be different from your current password.' });
   }
-  a.record.password = hashPassword(newPassword);
+  if (a.role === 'student') a.record.passwordHash = hashPassword(newPassword);
+  else a.record.password = hashPassword(newPassword);
   store.persist();
   // The password change (main document) and the invalidation of the
   // user's other sessions (sessions collection) must both be durable
   // before we confirm them.
   await sessions.removeForUser(a.role, a.id, a.token);
   await store.saveNow();
+  addAudit({
+    type: 'password-change', ...auditActor(req),
+    reason: `${a.role === 'student' ? 'Student' : a.role === 'teacher' ? 'Teacher' : 'Super Admin'} changed his own password; other sessions signed out`,
+  });
+  store.persist();
   res.json({ ok: true });
 });
 
 /* ---------------------------- Bootstrap ----------------------------- */
 /* Scoped per role: a student receives only his own record; a teacher
-   receives students WITHOUT GC Roll numbers (the GC Roll is half of the
-   student login, so it is never broadcast); the Super Admin sees all. */
+   receives only the students in his ASSIGNED class scopes (GAP-006),
+   WITHOUT GC Roll numbers (the GC Roll is an activation-time identity
+   proof, so it is never broadcast); the Super Admin sees all.
+   Password hashes / reset-code material are stripped for every role
+   (safeStudent). */
 app.get('/api/bootstrap', (req, res) => {
   const { teachers, subjects, students } = db();
   const a = req.actor;
   if (a.role === 'admin') {
-    return res.json({ teachers: teachers.map(({ password, ...t }) => t), subjects, students });
+    return res.json({ teachers: teachers.map(({ password, ...t }) => t), subjects, students: students.map((s) => safeStudent(s)) });
   }
   if (a.role === 'teacher') {
     return res.json({
       teachers: teachers.map((t) => ({ id: t.id, teacherId: t.teacherId, name: t.name, department: t.department, shift: t.shift })),
       subjects,
-      students: students.map(({ gcRoll, ...s }) => s),
+      students: students.filter((s) => studentScopeAssigned(a.record, s)).map((s) => safeStudent(s, { gcRoll: false })),
     });
   }
   return res.json({
     teachers: teachers.map((t) => ({ id: t.id, teacherId: t.teacherId, name: t.name })),
     subjects,
-    students: students.filter((s) => s.id === a.id),
+    students: students.filter((s) => s.id === a.id).map((s) => safeStudent(s)),
   });
 });
 
@@ -316,6 +570,16 @@ app.get('/api/bootstrap', (req, res) => {
 app.post('/api/students', (req, res) => {
   if (!requireStaff(req, res)) return;
   const b = req.body || {};
+  /* GAP-006: a teacher registers students only when his registration
+     toggle is on, and only into his assigned class scopes. */
+  if (req.actor.role === 'teacher') {
+    if (!actorCan(req, 'canRegisterStudents')) {
+      return res.status(403).json({ ok: false, error: 'Student registration is disabled for your account — contact the Super Admin.' });
+    }
+    if (!scopeAssigned(req.actor.record, { department: String(b.department || '').trim(), session: String(b.session || '').trim(), shift: String(b.shift || '').trim() })) {
+      return res.status(403).json({ ok: false, error: 'You can only register students in your assigned classes.' });
+    }
+  }
   const required = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
   for (const f of required) if (!b[f] || !String(b[f]).trim()) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
   if (db().students.some((s) => s.collegeRoll === String(b.collegeRoll).trim()))
@@ -333,10 +597,14 @@ app.post('/api/students', (req, res) => {
     shift: String(b.shift).trim(),
     active: true,
     cardVersion: 1,
+    /* New students start UNACTIVATED: no password exists until the
+       student sets one through first-time activation (GAP-001). */
+    authStatus: 'unactivated',
+    passwordHash: null,
   };
   db().students.push(st);
   store.persist();
-  res.json({ ok: true, student: st });
+  res.json({ ok: true, student: safeStudent(st) });
 });
 
 /* Bulk CSV import. The client previews and flags rows first; this endpoint
@@ -345,6 +613,12 @@ app.post('/api/students', (req, res) => {
    incomplete rows never corrupt the student list. */
 app.post('/api/students/bulk', (req, res) => {
   if (!requireStaff(req, res)) return;
+  /* GAP-006: CSV import is a separate teacher toggle, and a teacher
+     imports only into his assigned class scopes (other rows are
+     reported as skipped, never silently imported). */
+  if (req.actor.role === 'teacher' && !actorCan(req, 'canImportStudents')) {
+    return res.status(403).json({ ok: false, error: 'CSV import is disabled for your account — contact the Super Admin.' });
+  }
   const rows = Array.isArray(req.body && req.body.students) ? req.body.students : [];
   const required = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
   const seen = new Set(db().students.map((s) => s.collegeRoll));
@@ -362,6 +636,12 @@ app.post('/api/students/bulk', (req, res) => {
       results.push({ row, collegeRoll: roll, ok: false, error: `Duplicate College Roll No. ${roll} — already registered or repeated in this file` });
       return;
     }
+    if (req.actor.role === 'teacher' && !scopeAssigned(req.actor.record, {
+      department: String(b.department).trim(), session: String(b.session).trim(), shift: String(b.shift).trim(),
+    })) {
+      results.push({ row, collegeRoll: roll, ok: false, error: 'Outside your assigned classes — skipped' });
+      return;
+    }
     seen.add(roll);
     const st = {
       id: `ST-${++db().counters.student}`,
@@ -376,39 +656,29 @@ app.post('/api/students/bulk', (req, res) => {
       shift: String(b.shift).trim(),
       active: true,
       cardVersion: 1,
+      authStatus: 'unactivated',
+      passwordHash: null,
     };
     db().students.push(st);
     imported++;
-    results.push({ row, collegeRoll: roll, ok: true, student: st });
+    results.push({ row, collegeRoll: roll, ok: true, student: safeStudent(st) });
   });
   if (imported) store.persist();
   res.json({ ok: true, imported, skipped: results.length - imported, results });
 });
 
-/* Super Admin only: permanently remove a student (left the college, or
-   registered by mistake). His QR card disappears with his record, and his
-   attendance records and leave applications are deleted with him.
-   Teachers cannot do this — they ask the Super Admin. Prefer deactivation
-   (below), which keeps the student's history intact. */
-app.delete('/api/students/:id', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
-  const st = studentById(req.params.id);
-  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
-  db().students = db().students.filter((s) => s.id !== st.id);
-  db().attendance = db().attendance.filter((a) => a.studentId !== st.id);
-  db().leaves = db().leaves.filter((l) => l.studentId !== st.id);
-  store.persist();
-  // The student's sessions are stripped from the sessions collection,
-  // and the record deletion is flushed — both durable before we reply.
-  await sessions.removeForUser('student', st.id);
-  await store.saveNow();
-  res.json({ ok: true, removed: { id: st.id, name: st.name, collegeRoll: st.collegeRoll } });
-});
+/* GAP-012 (DP-4): there is deliberately NO permanent student-delete
+   route. Spec 1 §6/§11 forbid destroying academic history — a student
+   who leaves is DEACTIVATED (below), which keeps his record, QR card
+   history, attendance and leave records intact. DELETE requests to
+   /api/students/:id therefore 404 like any unknown route. */
 
 /* Super Admin only: deactivate a student. The record and all history stay;
    a deactivated student is clearly labelled and cannot be marked present
-   or absent, and his QR card no longer marks attendance. */
-app.post('/api/students/:id/deactivate', (req, res) => {
+   or absent, and his QR card no longer marks attendance. GAP-003:
+   deactivation also revokes the student's existing sessions at once,
+   and the login refuses him — he is fully locked out, not just hidden. */
+app.post('/api/students/:id/deactivate', async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
@@ -420,7 +690,9 @@ app.post('/api/students/:id/deactivate', (req, res) => {
     reason: (req.body && req.body.reason) || '',
   });
   store.persist();
-  res.json({ ok: true, student: st });
+  await sessions.removeForUser('student', st.id);
+  await store.saveNow();
+  res.json({ ok: true, student: safeStudent(st) });
 });
 
 /* Super Admin only: reactivate a previously deactivated student. */
@@ -435,16 +707,26 @@ app.post('/api/students/:id/reactivate', (req, res) => {
     studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
   });
   store.persist();
-  res.json({ ok: true, student: st });
+  res.json({ ok: true, student: safeStudent(st) });
 });
 
 /* Super Admin / authorized Teacher: reissue a student's QR ID card (lost or
    damaged card). The QR payload never changes — it is still only the
-   student's College Roll No. — the reissue is recorded in the audit log. */
+   student's College Roll No. — the reissue is recorded in the audit log.
+   GAP-006: a teacher needs his reissue toggle AND the student in his
+   assigned classes. */
 app.post('/api/students/:id/reissue-card', (req, res) => {
   if (!requireStaff(req, res)) return;
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (req.actor.role === 'teacher') {
+    if (!actorCan(req, 'canReissueCards')) {
+      return res.status(403).json({ ok: false, error: 'Card reissue is disabled for your account — contact the Super Admin.' });
+    }
+    if (!studentScopeAssigned(req.actor.record, st)) {
+      return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
+    }
+  }
   st.cardVersion = (st.cardVersion || 1) + 1;
   st.cardReissuedAt = new Date().toISOString();
   addAudit({
@@ -453,11 +735,43 @@ app.post('/api/students/:id/reissue-card', (req, res) => {
     reason: `Card reissued (version ${st.cardVersion})`,
   });
   store.persist();
-  res.json({ ok: true, student: st, cardVersion: st.cardVersion });
+  res.json({ ok: true, student: safeStudent(st), cardVersion: st.cardVersion });
 });
 
-/* Teacher creation is a Super Admin action (audit P0). The password is
-   stored only as a scrypt hash. */
+/* Staff-issued student password reset code (DP-3): the Super Admin, or
+   a teacher for a student in his assigned classes, generates a
+   one-time 6-digit code. The PLAINTEXT code is returned exactly once
+   (this response) so staff can hand it to the student; only its
+   scrypt hash is stored, it expires after 30 minutes, and using it
+   revokes the student's sessions (see /api/auth/student-reset-password). */
+app.post('/api/students/:id/issue-reset-code', async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (req.actor.role === 'teacher' && !studentScopeAssigned(req.actor.record, st)) {
+    return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
+  }
+  if (!isActive(st)) return res.status(400).json({ ok: false, error: 'This student is deactivated — reactivate the account before issuing a reset code.' });
+  const code = String(crypto.randomInt(100000, 1000000));
+  st.resetCodeHash = hashPassword(code);
+  st.resetCodeExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+  store.persist();
+  await store.saveNow();
+  addAudit({
+    type: 'student-reset-code-issued', ...auditActor(req),
+    studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+    reason: 'One-time password reset code issued (expires in 30 minutes)',
+  });
+  store.persist();
+  res.json({ ok: true, code, expiresAt: st.resetCodeExpiresAt, studentName: st.name, collegeRoll: st.collegeRoll });
+});
+
+/* Teacher creation is a Super Admin action. The password is stored
+   only as a scrypt hash. Phase 2 (GAP-006/GAP-019): the record also
+   carries assignments + permission toggles + an active flag; initial
+   values may be supplied in the body, otherwise the teacher starts
+   active with default toggles and no assignments (the Super Admin
+   assigns classes in Teacher Management before the teacher can mark). */
 app.post('/api/teachers', (req, res) => {
   if (!requireAdmin(req, res)) return;
   const b = req.body || {};
@@ -465,6 +779,8 @@ app.post('/api/teachers', (req, res) => {
   for (const f of required) if (!b[f] || !String(b[f]).trim()) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
   if (db().teachers.some((t) => t.teacherId === String(b.teacherId).trim()))
     return res.status(400).json({ ok: false, error: 'A teacher with this Teacher ID already exists' });
+  const assignments = validAssignments(b.assignments);
+  if (assignments === null) return res.status(400).json({ ok: false, error: 'Invalid assignments — each assignment needs a department, session and shift.' });
   const t = {
     id: String(b.teacherId).trim(),
     teacherId: String(b.teacherId).trim(),
@@ -472,9 +788,94 @@ app.post('/api/teachers', (req, res) => {
     department: String(b.department).trim(),
     shift: String(b.shift).trim(),
     password: hashPassword(String(b.password)),
+    active: true,
+    lastLogin: null,
+    assignments,
+    permissions: { ...TEACHER_PERMISSION_DEFAULTS, ...(b.permissions && typeof b.permissions === 'object' ? pickPermissions(b.permissions) : {}) },
   };
   db().teachers.push(t);
+  addAudit({
+    type: 'teacher-create', ...auditActor(req),
+    reason: `Teacher account created: ${t.name} (${t.teacherId})`,
+  });
   store.persist();
+  const { password: _pw, ...safe } = t;
+  res.json({ ok: true, teacher: safe });
+});
+
+/* Validate/normalise an assignments array from a request body.
+   Returns null when the shape is invalid. */
+function validAssignments(input) {
+  if (input === undefined) return [];
+  if (!Array.isArray(input)) return null;
+  const out = [];
+  for (const a of input) {
+    if (!a || !String(a.department || '').trim() || !String(a.session || '').trim() || !String(a.shift || '').trim()) return null;
+    out.push({
+      department: String(a.department).trim(),
+      session: String(a.session).trim(),
+      shift: String(a.shift).trim(),
+      subjects: Array.isArray(a.subjects) ? a.subjects.map((x) => String(x).trim()).filter(Boolean) : [],
+    });
+  }
+  return out;
+}
+function pickPermissions(input) {
+  const out = {};
+  for (const k of Object.keys(TEACHER_PERMISSION_DEFAULTS)) {
+    if (typeof input[k] === 'boolean') out[k] = input[k];
+  }
+  return out;
+}
+
+/* Super Admin: update a teacher — profile fields, assignments,
+   permission toggles, and activation state (GAP-006/GAP-019).
+   Deactivation revokes the teacher's sessions immediately and is
+   audited as its own event; assignment/toggle changes are audited
+   with a summary of what changed. */
+app.put('/api/teachers/:id', async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const t = db().teachers.find((x) => x.id === req.params.id || x.teacherId === req.params.id);
+  if (!t) return res.status(404).json({ ok: false, error: 'Teacher not found' });
+  const b = req.body || {};
+  const changed = [];
+  if (b.name !== undefined && String(b.name).trim() && String(b.name).trim() !== t.name) { t.name = String(b.name).trim(); changed.push('name'); }
+  if (b.department !== undefined && String(b.department).trim() && String(b.department).trim() !== t.department) { t.department = String(b.department).trim(); changed.push('department'); }
+  if (b.shift !== undefined && String(b.shift).trim() && String(b.shift).trim() !== t.shift) { t.shift = String(b.shift).trim(); changed.push('shift'); }
+  if (b.assignments !== undefined) {
+    const assignments = validAssignments(b.assignments);
+    if (assignments === null) return res.status(400).json({ ok: false, error: 'Invalid assignments — each assignment needs a department, session and shift.' });
+    if (JSON.stringify(assignments) !== JSON.stringify(t.assignments || [])) { t.assignments = assignments; changed.push('assignments'); }
+  }
+  if (b.permissions !== undefined && b.permissions && typeof b.permissions === 'object') {
+    const next = { ...teacherPermissions(t), ...pickPermissions(b.permissions) };
+    if (JSON.stringify(next) !== JSON.stringify(teacherPermissions(t))) { t.permissions = next; changed.push('permissions'); }
+  }
+  let activationEvent = null;
+  if (b.active !== undefined && typeof b.active === 'boolean' && b.active !== (t.active !== false)) {
+    t.active = b.active;
+    activationEvent = b.active ? 'teacher-reactivate' : 'teacher-deactivate';
+  }
+  if (activationEvent === 'teacher-deactivate') {
+    addAudit({
+      type: 'teacher-deactivate', ...auditActor(req),
+      reason: `Teacher deactivated: ${t.name} (${t.teacherId}) — sessions revoked; login, scanning, marking and leave decisions blocked`,
+    });
+    store.persist();
+    await sessions.removeForUser('teacher', t.teacherId);
+    await store.saveNow();
+  } else {
+    if (activationEvent === 'teacher-reactivate') {
+      addAudit({ type: 'teacher-reactivate', ...auditActor(req), reason: `Teacher reactivated: ${t.name} (${t.teacherId})` });
+    }
+    if (changed.length) {
+      addAudit({
+        type: 'teacher-update', ...auditActor(req),
+        reason: `Teacher updated: ${t.name} (${t.teacherId}) — changed: ${changed.join(', ')}`,
+      });
+    }
+    store.persist();
+  }
   const { password: _pw, ...safe } = t;
   res.json({ ok: true, teacher: safe });
 });
@@ -506,15 +907,24 @@ app.post('/api/teachers/:id/reset-password', async (req, res) => {
   const password = req.body && req.body.password;
   if (!password || !String(password).trim()) return res.status(400).json({ ok: false, error: 'New password is required' });
   t.password = hashPassword(String(password));
+  addAudit({
+    type: 'teacher-password-reset', ...auditActor(req),
+    reason: `Teacher password reset by Super Admin: ${t.name} (${t.teacherId}) — all sessions signed out`,
+  });
   store.persist();
   // A reset replaces the credential, so every session the teacher
   // holds (authenticated under the old password) is signed out in the
   // sessions collection before we confirm.
   await sessions.removeForUser('teacher', t.teacherId);
+  await store.saveNow();
   res.json({ ok: true, teacherId: t.teacherId });
 });
 
 app.post('/api/admin/reset-demo', async (req, res) => {
+  /* GAP-013 (DP-4): in production this route does not exist — the
+     gate runs BEFORE the admin check so the answer is a plain 404,
+     exactly like any unknown route. */
+  if (!demoResetEnabled()) return res.status(404).json({ ok: false, error: 'Not found' });
   if (!requireAdmin(req, res)) return;
   const adminRecord = req.actor.record;
   store.reset();
@@ -605,11 +1015,12 @@ function rosterFor(lecture) {
     });
 }
 
-/* Teachers never receive GC Roll numbers (half of the student login). */
+/* Roster rows never carry password material; teachers additionally
+   never receive GC Roll numbers (an activation-time identity proof). */
 function scopeRosterForActor(lecture, actorRole) {
   const roster = rosterFor(lecture);
-  if (actorRole !== 'teacher') return roster;
-  return roster.map(({ gcRoll, ...s }) => s);
+  if (actorRole === 'teacher') return roster.map((s) => safeStudent(s, { gcRoll: false }));
+  return roster.map((s) => safeStudent(s));
 }
 
 // Roster for one lecture (teacher selects Department + Session + Shift + Subject).
@@ -618,6 +1029,8 @@ app.post('/api/lectures/roster', (req, res) => {
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
   const b = req.body || {};
+  /* GAP-006: a teacher opens only lectures in his assigned scopes. */
+  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return;
   const date = b.date || todayStr();
   const existing = db().lectures.find(
     (l) => l.date === date && l.department === b.department && l.session === b.session &&
@@ -628,7 +1041,7 @@ app.post('/api/lectures/roster', (req, res) => {
   );
   if (!existing) {
     const roster = scopeStudents.map((s) => ({ ...s, status: null }));
-    return res.json({ ok: true, lecture: null, roster: req.actor.role === 'teacher' ? roster.map(({ gcRoll, ...s }) => s) : roster });
+    return res.json({ ok: true, lecture: null, roster: req.actor.role === 'teacher' ? roster.map((s) => safeStudent(s, { gcRoll: false })) : roster.map((s) => safeStudent(s)) });
   }
   res.json({ ok: true, lecture: existing, roster: scopeRosterForActor(existing, req.actor.role) });
 });
@@ -638,6 +1051,7 @@ app.post('/api/attendance/mark', (req, res) => {
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
   const b = req.body || {};
+  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return;
   const student = studentById(b.studentId);
   if (!student) return res.status(404).json({ ok: false, error: 'Student not found' });
   if (!isActive(student))
@@ -687,6 +1101,7 @@ app.post('/api/attendance/scan', (req, res) => {
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
   const b = req.body || {};
+  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return;
   let roll = String(b.roll ?? b.text ?? '').trim();
   // Tolerate cards printed with the old multi-field format: pull the roll out.
   const legacy = roll.match(/College Roll No:\s*([0-9A-Za-z-]+)/);
@@ -730,6 +1145,7 @@ app.post('/api/attendance/mark-all-absent', (req, res) => {
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
   const b = req.body || {};
+  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return;
   const lecture = findOrCreateLecture({
     date: b.date || todayStr(), department: b.department, session: b.session,
     shift: b.shift, subject: b.subject, teacherId,
@@ -764,6 +1180,8 @@ app.get('/api/audit', (req, res) => {
    overview, defaulters, student summary and reports always agree.
    A teacher's overview is scoped to his own lectures. */
 app.get('/api/overview', (req, res) => {
+  /* Dashboard data feed, already scoped to the teacher's own lectures
+     by the token — not part of the canViewReports toggle. */
   if (!requireStaff(req, res)) return;
   const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
   const subject = req.query.subject || '';
@@ -812,6 +1230,9 @@ app.get('/api/overview', (req, res) => {
 /* ------------------------------ Reports ----------------------------- */
 
 app.get('/api/reports/register', (req, res) => {
+  /* Operational register (dashboard + My Lectures), already scoped to
+     the teacher's own lectures by the token — not part of the
+     canViewReports toggle, which gates the Reports Center + exports. */
   if (!requireStaff(req, res)) return;
   const date = req.query.date || todayStr();
   const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
@@ -842,7 +1263,7 @@ function scopedStudentPercentages(f, subject, teacherId) {
 }
 
 app.get('/api/reports/defaulters', (req, res) => {
-  if (!requireStaff(req, res)) return;
+  if (!requireReportAccess(req, res)) return;
   const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
   const subject = req.query.subject || '';
   const teacherId = req.actor.role === 'teacher' ? req.actor.id : '';
@@ -854,7 +1275,7 @@ app.get('/api/reports/defaulters', (req, res) => {
 });
 
 app.get('/api/reports/absent-today', (req, res) => {
-  if (!requireStaff(req, res)) return;
+  if (!requireReportAccess(req, res)) return;
   const today = todayStr();
   const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
   const teacherId = req.actor.role === 'teacher' ? req.actor.id : '';
@@ -874,7 +1295,7 @@ app.get('/api/reports/absent-today', (req, res) => {
    summary, teacher-wise and monthly aggregates — all filters combined
    server-side. Teachers are scoped to their own lectures by the token. */
 app.get('/api/reports/query', (req, res) => {
-  if (!requireStaff(req, res)) return;
+  if (!requireReportAccess(req, res)) return;
   const actorTeacherId = req.actor.role === 'teacher' ? req.actor.id : null;
   const filters = {
     from: req.query.from || '', to: req.query.to || '',
@@ -906,7 +1327,7 @@ function exportFiltersFrom(req) {
 }
 
 app.get('/api/exports/preview', (req, res) => {
-  if (!requireStaff(req, res)) return;
+  if (!requireReportAccess(req, res)) return;
   const type = String(req.query.type || 'summary');
   const actorTeacherId = req.actor.role === 'teacher' ? req.actor.id : null;
   const prepared = exportLib.prepareExport(db(), type, exportFiltersFrom(req), actorTeacherId);
@@ -915,7 +1336,7 @@ app.get('/api/exports/preview', (req, res) => {
 });
 
 app.get('/api/exports/download', async (req, res) => {
-  if (!requireStaff(req, res)) return;
+  if (!requireReportAccess(req, res)) return;
   const type = String(req.query.type || 'summary');
   const format = String(req.query.format || 'csv').toLowerCase();
   if (!['csv', 'xlsx', 'pdf'].includes(format)) return res.status(400).json({ ok: false, error: `Unknown export format "${format}"` });
@@ -960,7 +1381,7 @@ app.get('/api/exports/download', async (req, res) => {
 });
 
 app.get('/api/exports/history', (req, res) => {
-  if (!requireStaff(req, res)) return;
+  if (!requireReportAccess(req, res)) return;
   const all = Array.isArray(db().exports) ? [...db().exports].reverse() : [];
   const list = req.actor.role === 'admin' ? all : all.filter((e) => e.byId === req.actor.id && e.byRole === req.actor.role);
   res.json({ ok: true, history: list.slice(0, 200) });
@@ -975,6 +1396,14 @@ app.get('/api/student/:id/summary', (req, res) => {
   }
   const s = studentById(req.params.id);
   if (!s) return res.status(404).json({ ok: false, error: 'Student not found' });
+  /* GAP-006: a teacher reads summaries only for students in his
+     assigned classes. GAP-008: the response to a teacher must not
+     carry the student's GC Roll (an activation identity proof) or
+     any password material — the leak this endpoint used to have. */
+  if (req.actor.role === 'teacher' && !studentScopeAssigned(req.actor.record, s)) {
+    return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
+  }
+  const forTeacher = req.actor.role === 'teacher';
   const idx = stats.buildIndex(db());
   const lectures = db().lectures
     .filter((l) => l.department === s.department && l.session === s.session && l.shift === s.shift)
@@ -999,12 +1428,13 @@ app.get('/api/student/:id/summary', (req, res) => {
   const today = todayStr();
   res.json({
     ok: true,
-    student: s,
+    student: safeStudent(s, { gcRoll: !forTeacher }),
     overall,
     subjects,
     todayLectures: withStatus.filter((l) => l.date === today),
     history: withStatus,
-    leaves: db().leaves.filter((l) => l.studentId === s.id),
+    leaves: db().leaves.filter((l) => l.studentId === s.id)
+      .map((l) => (forTeacher ? (({ gcRoll, ...rest }) => rest)(l) : l)),
   });
 });
 
@@ -1013,6 +1443,13 @@ app.get('/api/student/:id/summary', (req, res) => {
 app.get('/api/leaves', (req, res) => {
   if (req.actor.role === 'student') {
     return res.json({ ok: true, leaves: db().leaves.filter((l) => l.studentId === req.actor.id) });
+  }
+  /* GAP-007: a teacher sees only the leave applications of students
+     in his assigned classes (and without their GC Rolls); the Super
+     Admin sees all. */
+  if (req.actor.role === 'teacher') {
+    const mine = db().leaves.filter((l) => studentScopeAssigned(req.actor.record, studentById(l.studentId)));
+    return res.json({ ok: true, leaves: mine.map((l) => (({ gcRoll, ...rest }) => rest)(l)) });
   }
   res.json({ ok: true, leaves: db().leaves });
 });
@@ -1060,6 +1497,22 @@ app.post('/api/leaves/:id/decision', (req, res) => {
   if (!requireStaff(req, res)) return;
   const leave = db().leaves.find((l) => l.id === req.params.id);
   if (!leave) return res.status(404).json({ ok: false, error: 'Leave not found' });
+  /* GAP-007: a teacher decides only his assigned students' leaves,
+     and only when his leave-approval toggle is on (Spec 2 Part 12:
+     the approver is the authorized teacher of the student's class). */
+  if (req.actor.role === 'teacher') {
+    if (!actorCan(req, 'canApproveLeaves')) {
+      return res.status(403).json({ ok: false, error: 'Leave approval is disabled for your account — contact the Super Admin.' });
+    }
+    if (!studentScopeAssigned(req.actor.record, studentById(leave.studentId))) {
+      return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
+    }
+  }
+  /* Double-decision guard: an already-decided application cannot be
+     decided again (previously it silently flipped + re-converted). */
+  if (leave.status !== 'Pending') {
+    return res.status(409).json({ ok: false, error: `This leave has already been ${leave.status.toLowerCase()} — it cannot be decided again.` });
+  }
   const decision = req.body && req.body.status;
   if (!['Approved', 'Rejected'].includes(decision)) return res.status(400).json({ ok: false, error: 'Invalid decision' });
   leave.status = decision;
@@ -1117,3 +1570,6 @@ if (require.main === module) {
 module.exports = app;
 // Exposed for the regression tests: the auth gate's public-path matcher.
 app.isPublicPath = isPublicPath;
+// Exposed for the rate-limit tests: the login throttle (counters can
+// be cleared between test groups for determinism).
+app.throttle = throttle;

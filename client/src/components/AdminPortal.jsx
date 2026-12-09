@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { api } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS } from '../api.js';
 import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView, ChangePassword } from './TeacherPortal.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
 
@@ -20,6 +20,15 @@ function AuditLog() {
     'leave-decision': 'Leave decided',
     'leave-conversion': 'Absent converted to Leave (approved leave)',
     'mark-all-absent': 'Lecture closed — mark all absent',
+    'student-activation': 'Student account activated',
+    'student-password-reset': 'Student password reset (staff code)',
+    'student-reset-code-issued': 'Student reset code issued',
+    'password-change': 'Password changed',
+    'teacher-create': 'Teacher created',
+    'teacher-update': 'Teacher updated (assignments / permissions)',
+    'teacher-deactivate': 'Teacher deactivated',
+    'teacher-reactivate': 'Teacher reactivated',
+    'teacher-password-reset': 'Teacher password reset by Admin',
   };
   if (err) return <div className="card"><h3>Audit Log</h3><div className="error">{err}</div></div>;
   if (!rows) return <div className="card">Loading…</div>;
@@ -45,12 +54,105 @@ function AuditLog() {
   );
 }
 
-/* Super Admin — teacher management: list, reset password, remove.
+const PERMISSION_LABELS = {
+  canRegisterStudents: 'Register students',
+  canImportStudents: 'Import students (CSV)',
+  canReissueCards: 'Reissue ID cards',
+  canApproveLeaves: 'Approve / reject leaves',
+  canViewReports: 'View reports & exports',
+};
+
+/* Phase 2 (GAP-006): one teacher's assigned classes + permission
+   toggles. A teacher only sees / marks / manages students inside his
+   assigned classes (Department + Session + Shift, optionally limited
+   to the listed subjects — empty subjects = all subjects of the
+   class). Saved through PUT /api/teachers/:id (Super Admin only). */
+function TeacherAccessEditor({ teacher, data, onSaved }) {
+  const [assignments, setAssignments] = useState(() => (teacher.assignments || []).map((a) => ({ ...a, subjects: [...(a.subjects || [])] })));
+  const [permissions, setPermissions] = useState(() => ({ ...(teacher.permissions || {}) }));
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  function setRow(i, patch) { setAssignments((rows) => rows.map((r, j) => (j === i ? { ...r, ...patch } : r))); }
+  function toggleSubject(i, name) {
+    setAssignments((rows) => rows.map((r, j) => {
+      if (j !== i) return r;
+      const has = r.subjects.includes(name);
+      return { ...r, subjects: has ? r.subjects.filter((s) => s !== name) : [...r.subjects, name] };
+    }));
+  }
+  async function save() {
+    setMsg(''); setErr(''); setBusy(true);
+    try {
+      const r = await api.put(`/api/teachers/${teacher.teacherId}`, { assignments, permissions });
+      onSaved(r.teacher);
+      setMsg(`Saved — ${teacher.name} now has ${r.teacher.assignments.length} assigned class(es).`);
+    } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <div style={{ background: 'var(--panel2, #f6f8fb)', border: '1px solid var(--line, #dde3ec)', borderRadius: 10, padding: 12, margin: '6px 0' }}>
+      <b>Assigned Classes</b>
+      <p className="muted" style={{ margin: '2px 0 8px' }}>{teacher.name} can only view, mark and manage students in these classes. No class assigned = no student access.</p>
+      {assignments.map((a, i) => (
+        <div key={i} style={{ borderTop: '1px dashed var(--line, #dde3ec)', padding: '8px 0' }}>
+          <div className="row" style={{ alignItems: 'end' }}>
+            <div><label>Department</label>
+              <select value={a.department} onChange={(e) => setRow(i, { department: e.target.value, subjects: [] })}>
+                {DEPARTMENTS.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select></div>
+            <div><label>Session</label>
+              <select value={a.session} onChange={(e) => setRow(i, { session: e.target.value })}>
+                {SESSIONS.map((s) => <option key={s} value={s}>{s}</option>)}
+              </select></div>
+            <div><label>Shift</label>
+              <select value={a.shift} onChange={(e) => setRow(i, { shift: e.target.value })}>
+                {SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
+              </select></div>
+            <div style={{ flex: '0 0 auto' }}>
+              <button type="button" className="btn small red" onClick={() => setAssignments((rows) => rows.filter((_, j) => j !== i))}>Remove class</button>
+            </div>
+          </div>
+          <div style={{ marginTop: 6 }}>
+            <span className="muted">Subjects (none ticked = all subjects of this class): </span>
+            {data.subjects.filter((s) => s.department === a.department).map((s) => (
+              <label key={s.id} style={{ display: 'inline-flex', gap: 4, alignItems: 'center', marginRight: 12, fontWeight: 400 }}>
+                <input type="checkbox" checked={a.subjects.includes(s.name)} onChange={() => toggleSubject(i, s.name)} /> {s.name}
+              </label>
+            ))}
+            {data.subjects.filter((s) => s.department === a.department).length === 0 && <span className="muted">no subjects in this department yet</span>}
+          </div>
+        </div>
+      ))}
+      <button type="button" className="btn small" onClick={() => setAssignments((rows) => [...rows, { department: teacher.department || DEPARTMENTS[0], session: SESSIONS[3], shift: teacher.shift || 'Morning', subjects: [] }])}>+ Add a class</button>
+
+      <div style={{ marginTop: 12 }}>
+        <b>Permissions</b>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 18px', marginTop: 4 }}>
+          {Object.entries(PERMISSION_LABELS).map(([key, label]) => (
+            <label key={key} style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400 }}>
+              <input type="checkbox" checked={permissions[key] !== false} onChange={(e) => setPermissions((p) => ({ ...p, [key]: e.target.checked }))} /> {label}
+            </label>
+          ))}
+        </div>
+      </div>
+
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
+      <button type="button" className="btn amber" style={{ marginTop: 10 }} onClick={save} disabled={busy}>{busy ? 'Saving…' : 'Save Assignments & Permissions'}</button>
+    </div>
+  );
+}
+
+/* Super Admin — teacher management: list, assignments + permission
+   toggles, reset password, deactivate/reactivate, remove.
    (Adding a teacher is done from the Register tab, same as for teachers.) */
 function TeacherManagement({ data, refresh }) {
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [newPw, setNewPw] = useState({});
+  const [openId, setOpenId] = useState('');
 
   async function resetPassword(t) {
     const pw = (newPw[t.teacherId] || '').trim();
@@ -60,6 +162,16 @@ function TeacherManagement({ data, refresh }) {
       await api.post(`/api/teachers/${t.teacherId}/reset-password`, { password: pw });
       setMsg(`Password reset for ${t.name} (${t.teacherId}) — he/she logs in with the new password now.`);
       setNewPw((m) => ({ ...m, [t.teacherId]: '' }));
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  async function setActive(t, active) {
+    if (!active && !window.confirm(`Deactivate teacher "${t.name}" (${t.teacherId})?\n\nHe/she will be logged out everywhere and cannot log in until reactivated. Past lectures stay in the reports.`)) return;
+    setMsg(''); setErr('');
+    try {
+      await api.put(`/api/teachers/${t.teacherId}`, { active });
+      setMsg(active ? `Teacher "${t.name}" reactivated.` : `Teacher "${t.name}" deactivated — all his/her sessions were closed.`);
+      refresh();
     } catch (ex) { setErr(ex.message); }
   }
 
@@ -76,14 +188,17 @@ function TeacherManagement({ data, refresh }) {
   return (
     <div className="card">
       <h3>Manage Teachers — {data.teachers.length}</h3>
-      <p className="muted">Add a new teacher from the <b>Register</b> tab. Here you can reset a teacher's password or remove a teacher.</p>
+      <p className="muted">Add a new teacher from the <b>Register</b> tab. Here you manage each teacher's <b>assigned classes</b> and <b>permissions</b>, reset passwords, deactivate/reactivate accounts, or remove a teacher.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
       <div className="tbl-wrap">
-      <table><thead><tr><th>Teacher</th><th>Teacher ID</th><th>Home Department</th><th>Shift</th><th>Reset Password</th><th>Action</th></tr></thead>
+      <table><thead><tr><th>Teacher</th><th>Teacher ID</th><th>Home Department</th><th>Shift</th><th>Status</th><th>Last Login</th><th>Reset Password</th><th>Actions</th></tr></thead>
         <tbody>{data.teachers.map((t) => (
-          <tr key={t.teacherId}>
+          <React.Fragment key={t.teacherId}>
+          <tr>
             <td><b>{t.name}</b></td><td>{t.teacherId}</td><td>{t.department}</td><td>{t.shift}</td>
+            <td>{t.active === false ? <span style={{ color: 'var(--red, #c0392b)' }}><b>Deactivated</b></span> : <span style={{ color: 'var(--green, #1e8449)' }}><b>Active</b></span>}</td>
+            <td>{t.lastLogin ? new Date(t.lastLogin).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'Never'}</td>
             <td>
               <span style={{ display: 'flex', gap: 6 }}>
                 <input type="text" placeholder="New password" value={newPw[t.teacherId] || ''}
@@ -91,8 +206,20 @@ function TeacherManagement({ data, refresh }) {
                 <button className="btn small amber" onClick={() => resetPassword(t)}>Reset</button>
               </span>
             </td>
-            <td><button className="btn small red" onClick={() => removeTeacher(t)}>Remove</button></td>
-          </tr>))}
+            <td>
+              <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button className="btn small" onClick={() => setOpenId(openId === t.teacherId ? '' : t.teacherId)}>{openId === t.teacherId ? 'Close' : 'Classes & Permissions'}</button>
+                {t.active === false
+                  ? <button className="btn small amber" onClick={() => setActive(t, true)}>Reactivate</button>
+                  : <button className="btn small" onClick={() => setActive(t, false)}>Deactivate</button>}
+                <button className="btn small red" onClick={() => removeTeacher(t)}>Remove</button>
+              </span>
+            </td>
+          </tr>
+          {openId === t.teacherId && (
+            <tr><td colSpan={8}><TeacherAccessEditor teacher={t} data={data} onSaved={() => refresh()} /></td></tr>
+          )}
+          </React.Fragment>))}
         </tbody></table>
       </div>
       {data.teachers.length === 0 && <p className="muted">No teachers registered yet.</p>}
@@ -162,17 +289,26 @@ function ThresholdSetting() {
   );
 }
 
-/* Settings: own password + defaulter threshold + demo-data reset + audit log. */
+/* Settings: own password + defaulter threshold + demo-data reset + audit log.
+   GAP-013: the Reset Demo Data card only exists when the server says
+   the demo reset is enabled (non-production). In production the
+   endpoint 404s and this card never renders. */
 function Settings({ onReset, msg }) {
+  const [demoReset, setDemoReset] = useState(false);
+  useEffect(() => {
+    fetch('/api/health').then((r) => r.json()).then((h) => setDemoReset(!!h.demoReset)).catch(() => setDemoReset(false));
+  }, []);
   return (
     <div>
-      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-        <div>
-          <h3 style={{ margin: 0 }}>Demo Data</h3>
-          <span className="muted">Restore the original demo seed — every registration, attendance record and leave added since will be lost.</span>
+      {demoReset && (
+        <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div>
+            <h3 style={{ margin: 0 }}>Demo Data</h3>
+            <span className="muted">Restore the original demo seed — every registration, attendance record and leave added since will be lost.</span>
+          </div>
+          <button className="btn red" onClick={onReset}>↺ Reset Demo Data</button>
         </div>
-        <button className="btn red" onClick={onReset}>↺ Reset Demo Data</button>
-      </div>
+      )}
       {msg && <div className="success">{msg}</div>}
       <ThresholdSetting />
       <ChangePassword />

@@ -8,8 +8,9 @@ const { hashPassword } = require('./passwords');
  * Attendance model: LECTURE-WISE.
  * A class scope = Department + Session + Shift.
  * Each lecture = one Subject + the Teacher who teaches it, on one date.
- * A teacher is NOT tied to one department/shift — Prof. Ayesha Khan (T-101)
- * teaches 6 lectures a day across IT / CS / SE, Morning and Evening.
+ * Teachers are ASSIGNED to class scopes (Phase 2, GAP-006): Prof. Ayesha
+ * Khan (T-101) is assigned across IT / CS / SE scopes, Morning and
+ * Evening — her seed assignments below are derived from these plans.
  */
 
 const DEPARTMENTS = [
@@ -90,7 +91,38 @@ function buildSeed() {
     ],
   };
 
-  students.forEach((s) => { s.active = true; s.cardVersion = 1; s.semester = '7th'; });
+  students.forEach((s) => {
+    s.active = true; s.cardVersion = 1; s.semester = '7th';
+    /* Phase 2 student auth (GAP-001): demo students are seeded
+       ACTIVATED, with their password set to their GC Roll No. — so the
+       published demo login (College Roll + GC Roll number, now entered
+       as the password) keeps working unchanged. Real students added
+       later start unactivated and set their own password through the
+       first-time activation flow. */
+    s.passwordHash = hashPassword(s.gcRoll);
+    s.authStatus = 'active';
+  });
+
+  /* Phase 2 teacher model (GAP-006): each demo teacher's assignments
+     are derived from the lecture plans above — the scopes and subjects
+     he actually teaches — and every permission toggle starts enabled.
+     The Super Admin can narrow both in Teacher Management. */
+  const TEACHER_PERMISSIONS = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true };
+  teachers.forEach((t) => {
+    const byScope = new Map();
+    Object.entries(plans).forEach(([key, combos]) => {
+      const [department, session, shift] = key.split('|');
+      combos.filter((c) => c.teacherId === t.teacherId).forEach((c) => {
+        if (!byScope.has(key)) byScope.set(key, { department, session, shift, subjects: [] });
+        const a = byScope.get(key);
+        if (!a.subjects.includes(c.subject)) a.subjects.push(c.subject);
+      });
+    });
+    t.assignments = [...byScope.values()];
+    t.permissions = { ...TEACHER_PERMISSIONS };
+    t.active = true;
+    t.lastLogin = null;
+  });
 
   const scopeOf = (s) => `${s.department}|${s.session}|${s.shift}`;
   const scopes = [...new Set(students.map(scopeOf))];

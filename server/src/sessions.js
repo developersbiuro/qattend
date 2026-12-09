@@ -40,7 +40,15 @@
 
 const crypto = require('crypto');
 
-const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days (absolute, all roles)
+
+/* Student sessions additionally expire after 7 days WITHOUT ACTIVITY
+   (DP-5): the session document's lastSeenAt is touched on use (at most
+   once per TOUCH_AFTER_MS, so the common request path stays a single
+   read), and a student token idle longer than the limit is refused
+   and removed. Staff sessions keep the plain 30-day absolute TTL. */
+const STUDENT_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
+const TOUCH_AFTER_MS = 6 * 60 * 60 * 1000;
 
 /* ------------------------- memory backend -------------------------- */
 /* token -> canonical session { token, role, id, name, createdAt, expiresAt }
@@ -58,6 +66,10 @@ const memoryBackend = {
     for (const [token, s] of memory) {
       if (s.role === role && s.id === actorId && token !== exceptToken) memory.delete(token);
     }
+  },
+  async touch(token, lastSeenAt) {
+    const s = memory.get(token);
+    if (s) memory.set(token, { ...s, lastSeenAt });
   },
   async clear() { memory.clear(); },
   async prune(nowMs) {
@@ -81,6 +93,7 @@ function bindMongo(mongoose) {
     role: String,
     name: String,
     createdAt: Date,
+    lastSeenAt: Date,
     expiresAt: Date,
   }, { collection: 'sessions' });
   // Backstop cleanup: Mongo itself deletes expired session documents.
@@ -96,6 +109,7 @@ const mongoBackend = {
       role: sess.role,
       name: sess.name,
       createdAt: new Date(sess.createdAt),
+      lastSeenAt: new Date(sess.lastSeenAt || sess.createdAt),
       expiresAt: new Date(sess.expiresAt),
     });
   },
@@ -108,6 +122,7 @@ const mongoBackend = {
       id: d.actorId,
       name: d.name,
       createdAt: new Date(d.createdAt).toISOString(),
+      lastSeenAt: new Date(d.lastSeenAt || d.createdAt).toISOString(),
       expiresAt: new Date(d.expiresAt).toISOString(),
     };
   },
@@ -116,6 +131,9 @@ const mongoBackend = {
     const filter = { role, actorId };
     if (exceptToken) filter._id = { $ne: exceptToken };
     await SessionModel.deleteMany(filter);
+  },
+  async touch(token, lastSeenAt) {
+    await SessionModel.updateOne({ _id: token }, { $set: { lastSeenAt: new Date(lastSeenAt) } });
   },
   async clear() { await SessionModel.deleteMany({}); },
   async prune(nowMs) { await SessionModel.deleteMany({ expiresAt: { $lte: new Date(nowMs) } }); },
@@ -169,6 +187,7 @@ async function create({ role, id, name }) {
     token: crypto.randomBytes(32).toString('hex'),
     role, id, name,
     createdAt: new Date(now).toISOString(),
+    lastSeenAt: new Date(now).toISOString(),
     expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
   };
   await run('create', sess);
@@ -193,6 +212,25 @@ async function get(token) {
     await run('remove', token);
     return null;
   }
+  /* Student idle timeout (DP-5): a student session unused for 7 days
+     is over, however much absolute TTL remains. Activity is recorded
+     via a best-effort touch, throttled so the common path stays one
+     read; backends without touch (test fakes) simply skip it. */
+  if (sess.role === 'student') {
+    const now = Date.now();
+    const last = new Date(sess.lastSeenAt || sess.createdAt).getTime();
+    if (now - last > STUDENT_IDLE_MS) {
+      await run('remove', token);
+      return null;
+    }
+    if (now - last > TOUCH_AFTER_MS) {
+      sess.lastSeenAt = new Date(now).toISOString();
+      const b = backend();
+      if (typeof b.touch === 'function') {
+        try { await run('touch', token, sess.lastSeenAt); } catch { /* best-effort */ }
+      }
+    }
+  }
   return sess;
 }
 
@@ -202,6 +240,7 @@ const clear = () => run('clear');
 
 module.exports = {
   SESSION_TTL_MS,
+  STUDENT_IDLE_MS,
   bindMongo,
   setMongoExpected,
   create,

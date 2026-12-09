@@ -87,6 +87,7 @@ async function download(path) {
 export const api = {
   get: (path) => call(path),
   post: (path, body) => call(path, { method: 'POST', body: JSON.stringify(body || {}) }),
+  put: (path, body) => call(path, { method: 'PUT', body: JSON.stringify(body || {}) }),
   del: (path) => call(path, { method: 'DELETE' }),
   download,
 };

@@ -2,15 +2,41 @@ import React, { useState } from 'react';
 import { api } from '../api.js';
 import { ROLLSYNC_LOGO } from '../assets/rollsyncLogo.js';
 
+function EyeToggle({ show, onToggle }) {
+  return (
+    <button type="button" className="pw-toggle" onClick={onToggle} aria-label={show ? 'Hide password' : 'Show password'} title={show ? 'Hide password' : 'Show password'}>
+      {show ? (
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" /><line x1="1" y1="1" x2="23" y2="23" /></svg>
+      ) : (
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
+      )}
+    </button>
+  );
+}
+
 export default function Login({ onLogin, notice }) {
   const [mode, setMode] = useState('teacher');
+  /* Student sub-views: 'login' | 'activate' | 'reset' (Phase 2 auth). */
+  const [view, setView] = useState('login');
   const [teacherId, setTeacherId] = useState('');
   const [password, setPassword] = useState('');
   const [collegeRoll, setCollegeRoll] = useState('');
   const [gcRoll, setGcRoll] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
+  const [done, setDone] = useState('');
   const [busy, setBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+
+  function switchView(v) {
+    setView(v);
+    setError('');
+    setDone('');
+    setNewPassword('');
+    setConfirmPassword('');
+  }
 
   async function submit(e) {
     e.preventDefault();
@@ -23,8 +49,19 @@ export default function Login({ onLogin, notice }) {
       } else if (mode === 'teacher') {
         const r = await api.post('/api/auth/teacher-login', { teacherId, password });
         onLogin({ type: 'teacher', teacher: r.teacher, token: r.token });
+      } else if (view === 'activate') {
+        if (newPassword !== confirmPassword) { setError('The two passwords do not match.'); setBusy(false); return; }
+        const r = await api.post('/api/auth/student-activate', { collegeRoll, gcRoll, newPassword });
+        onLogin({ type: 'student', student: r.student, token: r.token });
+      } else if (view === 'reset') {
+        if (newPassword !== confirmPassword) { setError('The two passwords do not match.'); setBusy(false); return; }
+        await api.post('/api/auth/student-reset-password', { collegeRoll, code: resetCode, newPassword });
+        setPassword('');
+        setResetCode('');
+        switchView('login');
+        setDone('Password updated — log in with your new password.');
       } else {
-        const r = await api.post('/api/auth/student-login', { collegeRoll, gcRoll });
+        const r = await api.post('/api/auth/student-login', { collegeRoll, password });
         onLogin({ type: 'student', student: r.student, token: r.token });
       }
     } catch (err) {
@@ -33,6 +70,8 @@ export default function Login({ onLogin, notice }) {
       setBusy(false);
     }
   }
+
+  const studentView = mode === 'student' && view !== 'login';
 
   return (
     <div className="login-wrap">
@@ -43,22 +82,57 @@ export default function Login({ onLogin, notice }) {
         </div>
 
         <div className="tabs" style={{ justifyContent: 'center' }}>
-          <button type="button" className={mode === 'teacher' ? 'active' : ''} onClick={() => setMode('teacher')}>Teacher Login</button>
-          <button type="button" className={mode === 'student' ? 'active' : ''} onClick={() => setMode('student')}>Student Login</button>
-          <button type="button" className={mode === 'admin' ? 'active' : ''} onClick={() => setMode('admin')}>Super Admin</button>
+          <button type="button" className={mode === 'teacher' ? 'active' : ''} onClick={() => { setMode('teacher'); switchView('login'); }}>Teacher Login</button>
+          <button type="button" className={mode === 'student' ? 'active' : ''} onClick={() => { setMode('student'); switchView('login'); }}>Student Login</button>
+          <button type="button" className={mode === 'admin' ? 'active' : ''} onClick={() => { setMode('admin'); switchView('login'); }}>Super Admin</button>
         </div>
 
         {notice && <div className="error">{notice}</div>}
-
+        {done && <div className="success">{done}</div>}
         {error && <div className="error">{error}</div>}
 
-        {mode === 'student' ? (
+        {mode === 'student' && view === 'activate' ? (
           <>
+            <h3 style={{ margin: '4px 0 2px' }}>Activate your account</h3>
+            <p className="muted" style={{ marginTop: 0 }}>First time here? Prove who you are with both roll numbers — printed on your college ID card — and set your password. You only do this once.</p>
             <label>College Roll No</label>
             <input value={collegeRoll} onChange={(e) => setCollegeRoll(e.target.value)} placeholder="e.g. 232838" required />
             <label>GC Roll No</label>
             <input value={gcRoll} onChange={(e) => setGcRoll(e.target.value)} placeholder="e.g. 113536" required />
-            <p className="muted">Students log in with both roll numbers — no password.</p>
+            <label>New Password (at least 6 characters)</label>
+            <div className="pw-wrap">
+              <input type={showPassword ? 'text' : 'password'} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="Choose a password" required minLength={6} />
+              <EyeToggle show={showPassword} onToggle={() => setShowPassword((s) => !s)} />
+            </div>
+            <label>Confirm Password</label>
+            <input type={showPassword ? 'text' : 'password'} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Type it again" required minLength={6} />
+          </>
+        ) : mode === 'student' && view === 'reset' ? (
+          <>
+            <h3 style={{ margin: '4px 0 2px' }}>Reset your password</h3>
+            <p className="muted" style={{ marginTop: 0 }}>Ask your teacher or the Super Admin to generate a reset code for you, then enter it here. The code works once and expires in 30 minutes.</p>
+            <label>College Roll No</label>
+            <input value={collegeRoll} onChange={(e) => setCollegeRoll(e.target.value)} placeholder="e.g. 232838" required />
+            <label>Reset Code (6 digits)</label>
+            <input value={resetCode} onChange={(e) => setResetCode(e.target.value)} placeholder="e.g. 482913" inputMode="numeric" required />
+            <label>New Password (at least 6 characters)</label>
+            <div className="pw-wrap">
+              <input type={showPassword ? 'text' : 'password'} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="Choose a new password" required minLength={6} />
+              <EyeToggle show={showPassword} onToggle={() => setShowPassword((s) => !s)} />
+            </div>
+            <label>Confirm Password</label>
+            <input type={showPassword ? 'text' : 'password'} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Type it again" required minLength={6} />
+          </>
+        ) : mode === 'student' ? (
+          <>
+            <label>College Roll No</label>
+            <input value={collegeRoll} onChange={(e) => setCollegeRoll(e.target.value)} placeholder="e.g. 232838" required />
+            <label>Password</label>
+            <div className="pw-wrap">
+              <input type={showPassword ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Your password" required />
+              <EyeToggle show={showPassword} onToggle={() => setShowPassword((s) => !s)} />
+            </div>
+            <p className="muted">Students log in with their College Roll No and the password they set at activation.</p>
           </>
         ) : (
           <>
@@ -67,26 +141,33 @@ export default function Login({ onLogin, notice }) {
             <label>Password</label>
             <div className="pw-wrap">
               <input type={showPassword ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Your password" required />
-              <button type="button" className="pw-toggle" onClick={() => setShowPassword((s) => !s)} aria-label={showPassword ? 'Hide password' : 'Show password'} title={showPassword ? 'Hide password' : 'Show password'}>
-                {showPassword ? (
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" /><line x1="1" y1="1" x2="23" y2="23" /></svg>
-                ) : (
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>
-                )}
-              </button>
+              <EyeToggle show={showPassword} onToggle={() => setShowPassword((s) => !s)} />
             </div>
             {mode === 'admin' && <p className="muted">Super Admin has full control over the whole college — all departments, teachers and reports.</p>}
           </>
         )}
 
         <button className="btn amber" style={{ width: '100%', marginTop: 14 }} disabled={busy}>
-          {busy ? 'Please wait…' : 'Login'}
+          {busy ? 'Please wait…' : studentView ? (view === 'activate' ? 'Activate & Login' : 'Set New Password') : 'Login'}
         </button>
+
+        {mode === 'student' && (
+          <div style={{ marginTop: 10, textAlign: 'center' }}>
+            {view === 'login' ? (
+              <>
+                <button type="button" className="btn ghost sm" onClick={() => switchView('activate')}>First time? Activate your account</button>{' '}
+                <button type="button" className="btn ghost sm" onClick={() => switchView('reset')}>Forgot password?</button>
+              </>
+            ) : (
+              <button type="button" className="btn ghost sm" onClick={() => switchView('login')}>← Back to student login</button>
+            )}
+          </div>
+        )}
 
         <div className="demo-box">
           <b>Demo logins</b>
           <br />Teacher: <b>T-101</b> / <b>Ayesha#101</b> (also T-102 / Bilal#102, T-103 / Fatima#103)
-          <br />Student: College Roll <b>232838</b> + GC Roll <b>113536</b> (Muhammad Abdullah)
+          <br />Student: College Roll <b>232838</b> + Password <b>113536</b> (Muhammad Abdullah)
           <br />Super Admin: <b>admin</b> / <b>Admin#123</b>
         </div>
       </form>
