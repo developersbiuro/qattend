@@ -111,6 +111,26 @@ const docBackend = {
     Object.assign(rec, patch); docSource.persist();
     return rec;
   },
+  /* Phase 4: lecture lifecycle writes (status transitions, generated-
+     lecture refreshes). The composite key stays the lecture's identity;
+     a patch that would collide on it throws { code: 11000 } exactly
+     like an insert collision, so callers share one duplicate path. */
+  async updateLectureById(id, patch) {
+    const db = this.arrays();
+    const lec = db.lectures.find((l) => l.id === id);
+    if (!lec) return null;
+    const next = { ...lec, ...patch };
+    if (db.lectures.some((l) => l.id !== id && lectureKeyOf(l) === lectureKeyOf(next))) throw dupError('lecture key');
+    Object.assign(lec, patch); docSource.persist();
+    return lec;
+  },
+  async removeLectureById(id) {
+    const db = this.arrays();
+    const i = db.lectures.findIndex((l) => l.id === id);
+    if (i < 0) return false;
+    db.lectures.splice(i, 1); docSource.persist();
+    return true;
+  },
   async insertAudit(doc) {
     const db = this.arrays();
     if (db.audit.some((a) => a.id === doc.id)) throw dupError('audit id');
@@ -188,6 +208,14 @@ const mongoBackend = {
     const d = await AttendanceModel.findOneAndUpdate({ id }, { $set: patch }, { new: true }).lean();
     return strip(d);
   },
+  async updateLectureById(id, patch) {
+    const d = await LectureModel.findOneAndUpdate({ id }, { $set: patch }, { new: true }).lean();
+    return strip(d);
+  },
+  async removeLectureById(id) {
+    const r = await LectureModel.deleteOne({ id });
+    return r.deletedCount > 0;
+  },
   async insertAudit(doc) { await AuditModel.create({ ...doc, seq: seqOf(doc) }); return doc; },
   async count(kind) { return this.models()[kind].countDocuments(); },
   async clear(kind) { await this.models()[kind].deleteMany({}); },
@@ -264,6 +292,45 @@ async function findAttendance(lectureId, studentId) { return backend().getAttend
 async function attendanceForLecture(lectureId) { return backend().listAttendanceForLecture(lectureId); }
 async function attendanceForStudent(studentId) { return backend().listAttendanceForStudent(studentId); }
 async function updateAttendance(id, patch) { return backend().updateAttendanceById(id, patch); }
+async function updateLecture(id, patch) { return backend().updateLectureById(id, patch); }
+async function removeLecture(id) { return backend().removeLectureById(id); }
+
+/* Phase 4 lifecycle defaults for a lecture record. A lecture created
+   before the lifecycle existed carries no status: it was held and
+   marked in the old flow, so its truthful status is Closed. Only
+   UNDEFINED fields are filled — a record that already carries any
+   lifecycle field is left exactly as it is. */
+function lectureLifecycleDefaults(l) {
+  const patch = {};
+  if (l.status === undefined) patch.status = 'Closed';
+  if (l.timetableId === undefined) patch.timetableId = null;
+  if (l.startTime === undefined) patch.startTime = null;
+  if (l.endTime === undefined) patch.endTime = null;
+  if (l.room === undefined) patch.room = null;
+  if (l.openedBy === undefined) patch.openedBy = null;
+  if (l.openedAt === undefined) patch.openedAt = null;
+  if (l.closedBy === undefined) patch.closedBy = null;
+  if (l.closedAt === undefined) patch.closedAt = null;
+  if (l.closeSummary === undefined) patch.closeSummary = null;
+  if (l.cancelReason === undefined) patch.cancelReason = null;
+  if (l.reopenHistory === undefined) patch.reopenHistory = [];
+  return patch;
+}
+
+/* One-time, idempotent Phase 4 backfill: every stored lecture gains
+   the lifecycle fields above. Runs at store init (after the records
+   migration); on later boots it finds nothing to patch. Returns the
+   number of lectures patched. */
+async function backfillLectureLifecycle() {
+  const b = backend();
+  if (typeof b.updateLectureById !== 'function') return 0;
+  let patched = 0;
+  for (const l of await b.list('lectures')) {
+    const patch = lectureLifecycleDefaults(l);
+    if (Object.keys(patch).length) { await b.updateLectureById(l.id, patch); patched++; }
+  }
+  return patched;
+}
 
 async function appendAudit(entry) {
   const b = backend();
@@ -388,6 +455,7 @@ module.exports = {
   listLectures, listAttendance, listAudit,
   findLectureByKey, getLectureById, createLecture,
   findAttendance, attendanceForLecture, attendanceForStudent, insertAttendance, updateAttendance,
+  updateLecture, removeLecture, lectureLifecycleDefaults, backfillLectureLifecycle,
   appendAudit, counts, replaceAll, migrateFrom, verifyAgainst,
   /* Test seam: inject a backend with mongo-identical unique-key
      semantics (see server/test), or restore the default with null.

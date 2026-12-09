@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { api, DEPARTMENTS, SESSIONS, SHIFTS, academicLists } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists } from '../api.js';
 import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView, ChangePassword } from './TeacherPortal.jsx';
+import { todayLocal } from './Dashboard.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
 
 /* Super Admin: the audit trail — attendance corrections (with old/new
@@ -19,7 +20,16 @@ function AuditLog() {
     'student-reactivate': 'Student reactivated',
     'leave-decision': 'Leave decided',
     'leave-conversion': 'Absent converted to Leave (approved leave)',
-    'mark-all-absent': 'Lecture closed — mark all absent',
+    'mark-all-absent': 'Mark All Unmarked Absent',
+    'timetable-create': 'Timetable entry created',
+    'timetable-update': 'Timetable entry updated',
+    'timetable-deactivate': 'Timetable entry deactivated',
+    'timetable-reactivate': 'Timetable entry reactivated',
+    'lecture-generate': 'Lectures generated from timetable',
+    'lecture-open': 'Lecture opened',
+    'lecture-close': 'Lecture closed',
+    'lecture-cancel': 'Lecture cancelled',
+    'lecture-reopen': 'Lecture reopened',
     'student-activation': 'Student account activated',
     'student-password-reset': 'Student password reset (staff code)',
     'student-reset-code-issued': 'Student reset code issued',
@@ -65,6 +75,7 @@ const PERMISSION_LABELS = {
   canReissueCards: 'Reissue ID cards',
   canApproveLeaves: 'Approve / reject leaves',
   canViewReports: 'View reports & exports',
+  canCreateLectures: 'Create lectures directly (ad-hoc marking)',
 };
 
 /* Phase 2 (GAP-006): one teacher's assigned classes + permission
@@ -452,6 +463,152 @@ function Settings({ onReset, msg, data, refresh }) {
    Reports already span all departments/sessions/shifts), plus teacher
    management, the scanner, lectures and settings. Tab state lives in the
    app shell (sidebar navigation). */
+/* Phase 4 (GAP-009): the weekly timetable — recurring entries from
+   which actual lectures are generated (30-day horizon, idempotent;
+   generated lectures appear in the teacher's My Lectures as Scheduled).
+   Super Admin only. Every rule — end after start, teacher / class
+   conflicts, duplicates, inactive teacher or subject — is enforced by
+   the server, and its error message is shown as-is. */
+const TT_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const ttPlusDays = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+
+function TimetableManager({ data }) {
+  const lists = academicLists(data);
+  const teachers = data.teachers || [];
+  const subjectNames = (data.subjects || []).map((s) => (typeof s === 'string' ? s : s.name)).filter(Boolean);
+  const [entries, setEntries] = useState(null);
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(null); // null | 'new' | entry id
+  const blank = () => ({
+    department: lists.departments[0] || '', programme: lists.programmes[0] || 'BS-IT',
+    session: lists.sessions[0] || '', semester: SEMESTER_VALUES[0], shift: SHIFTS[0],
+    subject: subjectNames[0] || '', teacherId: teachers[0] ? teachers[0].teacherId : '',
+    day: 'Monday', startTime: '09:00', endTime: '10:00', room: '',
+    effectiveFrom: todayLocal(), effectiveTo: ttPlusDays(90),
+  });
+  const [form, setForm] = useState(null);
+  const set = (patch) => setForm((f) => ({ ...f, ...patch }));
+
+  async function load() {
+    try { const r = await api.get('/api/timetable'); setEntries(r.timetable); }
+    catch (ex) { setErr(ex.message); }
+  }
+  useEffect(() => { load(); }, []);
+
+  function genNote(g) {
+    if (!g) return '';
+    return ` Lectures: ${g.created} created, ${g.updated} updated, ${g.removed} removed, ${g.skipped + g.existing} already up to date.`;
+  }
+
+  async function save() {
+    setErr(''); setMsg(''); setBusy(true);
+    try {
+      const r = editing === 'new'
+        ? await api.post('/api/timetable', form)
+        : await api.put(`/api/timetable/${editing}`, form);
+      setMsg(`Timetable entry saved.${genNote(r.generation)}`);
+      setEditing(null); setForm(null);
+      await load();
+    } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
+  }
+
+  async function act(entry, action) {
+    setErr(''); setMsg(''); setBusy(true);
+    try {
+      if (action === 'generate') {
+        const r = await api.post(`/api/timetable/${entry.id}/generate`, {});
+        setMsg(`Generation re-run for ${entry.subject}.${genNote(r.generation)}`);
+      } else {
+        if (action === 'deactivate' && !window.confirm(`Deactivate this entry?\n\n${entry.subject} — ${entry.day} ${entry.startTime}–${entry.endTime}\nFuture Scheduled lectures that have not been held will be removed. Lectures already held are never touched.`)) { setBusy(false); return; }
+        const r = await api.post(`/api/timetable/${entry.id}/${action}`, {});
+        setMsg(`Entry ${action}d.${genNote(r.generation)}`);
+      }
+      await load();
+    } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
+  }
+
+  if (entries === null && !err) return <div className="card">Loading…</div>;
+  return (
+    <div className="card">
+      <h3>Timetable</h3>
+      <p className="muted">The weekly class schedule. Saving an entry generates its lectures for the next 30 days (re-saving never duplicates a lecture, and a lecture that has been held is never changed). Teachers open each generated lecture from <b>My Lectures</b> when the class starts. A teacher or a class cannot be double-booked — conflicts are refused by the server.</p>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok">{msg}</div>}
+
+      {editing === null && (
+        <p><button className="primary" onClick={() => { setForm(blank()); setEditing('new'); setErr(''); setMsg(''); }}>+ Add Timetable Entry</button></p>
+      )}
+
+      {editing !== null && form && (
+        <div style={{ background: 'var(--panel2, #f6f8fb)', border: '1px solid var(--line, #dde3ec)', borderRadius: 10, padding: 12, margin: '10px 0' }}>
+          <b>{editing === 'new' ? 'New Timetable Entry' : `Edit Timetable Entry ${editing}`}</b>
+          <div className="row" style={{ alignItems: 'end', marginTop: 8 }}>
+            <div><label>Department</label>
+              <select value={form.department} onChange={(e) => set({ department: e.target.value })}>{lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+            <div><label>Programme</label>
+              <select value={form.programme} onChange={(e) => set({ programme: e.target.value })}>{lists.programmes.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+            <div><label>Session</label>
+              <select value={form.session} onChange={(e) => set({ session: e.target.value })}>{lists.sessions.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+            <div><label>Semester</label>
+              <select value={form.semester} onChange={(e) => set({ semester: e.target.value })}>{SEMESTER_VALUES.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+            <div><label>Shift</label>
+              <select value={form.shift} onChange={(e) => set({ shift: e.target.value })}>{SHIFTS.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+          </div>
+          <div className="row" style={{ alignItems: 'end' }}>
+            <div><label>Subject</label>
+              <select value={form.subject} onChange={(e) => set({ subject: e.target.value })}>{subjectNames.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+            <div><label>Teacher</label>
+              <select value={form.teacherId} onChange={(e) => set({ teacherId: e.target.value })}>{teachers.map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId}){t.active === false ? ' — deactivated' : ''}</option>)}</select></div>
+            <div><label>Day</label>
+              <select value={form.day} onChange={(e) => set({ day: e.target.value })}>{TT_DAYS.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+            <div><label>Start Time</label>
+              <input type="time" value={form.startTime} onChange={(e) => set({ startTime: e.target.value })} /></div>
+            <div><label>End Time</label>
+              <input type="time" value={form.endTime} onChange={(e) => set({ endTime: e.target.value })} /></div>
+            <div><label>Room (optional)</label>
+              <input value={form.room} onChange={(e) => set({ room: e.target.value })} placeholder="e.g. Lab 2" /></div>
+          </div>
+          <div className="row" style={{ alignItems: 'end' }}>
+            <div><label>Effective From</label>
+              <input type="date" value={form.effectiveFrom} onChange={(e) => set({ effectiveFrom: e.target.value })} /></div>
+            <div><label>Effective To</label>
+              <input type="date" value={form.effectiveTo} onChange={(e) => set({ effectiveTo: e.target.value })} /></div>
+          </div>
+          <p style={{ marginTop: 10 }}>
+            <button className="primary" disabled={busy} onClick={save}>{busy ? 'Saving…' : 'Save Entry'}</button>{' '}
+            <button disabled={busy} onClick={() => { setEditing(null); setForm(null); }}>Cancel</button>
+          </p>
+        </div>
+      )}
+
+      <div className="tbl-wrap">
+        <table><thead><tr><th>Day &amp; Time</th><th>Subject</th><th>Class</th><th>Teacher</th><th>Room</th><th>Effective</th><th>Status</th><th></th></tr></thead>
+          <tbody>{(entries || []).map((e) => (
+            <tr key={e.id} style={e.active === false ? { opacity: 0.55 } : undefined}>
+              <td style={{ whiteSpace: 'nowrap' }}>{e.day}<br /><span className="muted">{e.startTime}–{e.endTime}</span></td>
+              <td>{e.subject}</td>
+              <td>{e.department}<br /><span className="muted">{e.programme} · {e.session} · Sem {e.semester} · {e.shift}</span></td>
+              <td>{e.teacherName}<br /><span className="muted">{e.teacherId}</span></td>
+              <td>{e.room || '—'}</td>
+              <td style={{ whiteSpace: 'nowrap' }}>{e.effectiveFrom} → {e.effectiveTo}</td>
+              <td>{e.active === false ? 'Inactive' : 'Active'}</td>
+              <td style={{ whiteSpace: 'nowrap' }}>
+                <button disabled={busy} onClick={() => { setForm({ ...e }); setEditing(e.id); setErr(''); setMsg(''); }}>Edit</button>{' '}
+                <button disabled={busy} onClick={() => act(e, 'generate')}>Regenerate</button>{' '}
+                {e.active === false
+                  ? <button disabled={busy} onClick={() => act(e, 'reactivate')}>Reactivate</button>
+                  : <button disabled={busy} onClick={() => act(e, 'deactivate')}>Deactivate</button>}
+              </td>
+            </tr>))}
+          </tbody></table>
+      </div>
+      {(entries || []).length === 0 && <p className="muted">No timetable entries yet. Add the first entry above — its lectures for the next 30 days are generated automatically.</p>}
+    </div>
+  );
+}
+
 export default function AdminPortal({ data, refresh, tab = 'dashboard', preset = null, goTo }) {
   const [epoch, setEpoch] = useState(0);
   const [msg, setMsg] = useState('');
@@ -480,6 +637,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'teachers' && <TeacherManagement data={data} refresh={refresh} />}
       {tab === 'register' && <Register data={data} refresh={refresh} role="admin" preset={preset} />}
       {tab === 'lectures' && <LecturesView />}
+      {tab === 'timetable' && <TimetableManager data={data} />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName="Super Admin" />}

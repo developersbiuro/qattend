@@ -1387,3 +1387,286 @@ test('phase3 academic structure: CRUD, duplicate rejection, deactivate-instead-o
   assert.equal((await req('GET', '/api/admin/storage', { token: tokens.t101 })).status, 403);
   await resetAll();
 });
+
+/* ------------------------------------------------- phase 4: timetable */
+/* GAP-009 + GAP-010: timetable CRUD + conflict matrix, idempotent
+   lecture generation, the Scheduled → Open → Closed lifecycle with
+   server-side marking gates, cancel + calculation exclusion, and the
+   canCreateLectures toggle for ad-hoc ("instant") lectures. */
+const p4dstr = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const p4today = () => p4dstr(new Date());
+const p4plus = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return p4dstr(d); };
+const p4dayName = () => new Date().toLocaleDateString('en-US', { weekday: 'long' });
+const TT_BASE = () => ({
+  department: 'Information Technology', programme: 'BS-IT', session: '2023-2027',
+  semester: '7th', shift: 'Evening', subject: 'Programming Fundamentals', teacherId: 'T-101',
+  day: p4dayName(), startTime: '09:00', endTime: '10:00', room: 'Lab 1',
+  effectiveFrom: p4today(), effectiveTo: p4plus(40),
+});
+
+test('phase4 timetable: conflict matrix (teacher/class/duplicate 409, invalid 400, inactive 400, admin-only)', async () => {
+  await resetAll();
+  const base = TT_BASE();
+  // Admin only
+  assert.equal((await req('POST', '/api/timetable', { token: tokens.t101, body: base })).status, 403);
+  assert.equal((await req('GET', '/api/timetable', { token: tokens.t101 })).status, 403);
+  // Create OK — and lectures are generated for the effective range
+  const created = await req('POST', '/api/timetable', { token: tokens.admin, body: base });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  assert.ok(created.json.entry.id.startsWith('TT-'));
+  assert.ok(created.json.generation.created >= 1, 'at least today\u2019s lecture is generated');
+  // Duplicate (same scope+subject+teacher+day+times, overlapping range) → 409
+  const dup = await req('POST', '/api/timetable', { token: tokens.admin, body: base });
+  assert.equal(dup.status, 409, JSON.stringify(dup.json));
+  // Teacher conflict: same teacher, overlapping time, same day → 409
+  const tClash = await req('POST', '/api/timetable', {
+    token: tokens.admin,
+    body: { ...base, department: 'Computer Science', programme: 'BS-CS', semester: '5th', shift: 'Morning', subject: 'Operating Systems', startTime: '09:30', endTime: '10:30' },
+  });
+  assert.equal(tClash.status, 409, JSON.stringify(tClash.json));
+  assert.match(tClash.json.error, /Teacher conflict/);
+  // Class conflict: same class scope + semester, overlapping time, other teacher → 409
+  const cClash = await req('POST', '/api/timetable', {
+    token: tokens.admin,
+    body: { ...base, subject: 'Database Systems', teacherId: 'T-103', startTime: '09:15', endTime: '09:45' },
+  });
+  assert.equal(cClash.status, 409, JSON.stringify(cClash.json));
+  assert.match(cClash.json.error, /Class conflict/);
+  // Non-overlapping time for the same teacher and class is fine
+  const ok2 = await req('POST', '/api/timetable', { token: tokens.admin, body: { ...base, subject: 'Database Systems', startTime: '11:00', endTime: '12:00' } });
+  assert.equal(ok2.status, 200, JSON.stringify(ok2.json));
+  // Invalid: end <= start → 400; effectiveTo < effectiveFrom → 400; bad semester → 400; unknown teacher → 400
+  assert.equal((await req('POST', '/api/timetable', { token: tokens.admin, body: { ...base, subject: 'Web Engineering', startTime: '13:00', endTime: '13:00' } })).status, 400);
+  assert.equal((await req('POST', '/api/timetable', { token: tokens.admin, body: { ...base, subject: 'Web Engineering', startTime: '13:00', endTime: '14:00', effectiveFrom: p4plus(10), effectiveTo: p4plus(5) } })).status, 400);
+  assert.equal((await req('POST', '/api/timetable', { token: tokens.admin, body: { ...base, subject: 'Web Engineering', semester: '9th', startTime: '13:00', endTime: '14:00' } })).status, 400);
+  assert.equal((await req('POST', '/api/timetable', { token: tokens.admin, body: { ...base, subject: 'Web Engineering', teacherId: 'T-999', startTime: '13:00', endTime: '14:00' } })).status, 400);
+  // Inactive teacher → 400
+  const nt = await req('POST', '/api/teachers', { token: tokens.admin, body: { name: 'Temp Teacher', teacherId: 'T-900', password: 'Temp#900', department: 'Information Technology', shift: 'Evening' } });
+  assert.equal(nt.status, 200, JSON.stringify(nt.json));
+  assert.equal((await req('PUT', '/api/teachers/T-900', { token: tokens.admin, body: { active: false } })).status, 200);
+  const inactT = await req('POST', '/api/timetable', { token: tokens.admin, body: { ...base, subject: 'Web Engineering', teacherId: 'T-900', startTime: '13:00', endTime: '14:00' } });
+  assert.equal(inactT.status, 400, JSON.stringify(inactT.json));
+  assert.match(inactT.json.error, /deactivated/);
+  // Inactive subject → 400
+  const ns = await req('POST', '/api/subjects', { token: tokens.admin, body: { name: 'ZZ Temp Subject', department: 'Information Technology', code: 'ZZT101', program: 'BS-IT', semester: '7th' } });
+  assert.equal(ns.status, 200, JSON.stringify(ns.json));
+  assert.equal((await req('POST', `/api/academic/subjects/${ns.json.subject.id}/deactivate`, { token: tokens.admin, body: {} })).status, 200);
+  const inactS = await req('POST', '/api/timetable', { token: tokens.admin, body: { ...base, subject: 'ZZ Temp Subject', startTime: '13:00', endTime: '14:00' } });
+  assert.equal(inactS.status, 400, JSON.stringify(inactS.json));
+  assert.match(inactS.json.error, /deactivated/);
+  await resetAll();
+});
+
+test('phase4 generation: idempotent re-save, deactivate removes future Scheduled, reactivate regenerates', async () => {
+  await resetAll();
+  const created = await req('POST', '/api/timetable', { token: tokens.admin, body: TT_BASE() });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  const entry = created.json.entry;
+  const countGenerated = async () => {
+    const r = await req('GET', '/api/lectures/mine?status=Scheduled,Open,Closed,Cancelled&all=1', { token: tokens.admin });
+    assert.equal(r.status, 200);
+    return r.json.lectures.filter((l) => l.timetableId === entry.id);
+  };
+  const first = await countGenerated();
+  assert.ok(first.length >= 4, `weekly entry over 30 days generates several lectures, got ${first.length}`);
+  assert.ok(first.every((l) => l.status === 'Scheduled' && l.startTime === '09:00' && l.room === 'Lab 1'));
+  // Re-save unchanged → nothing new created, count identical
+  const resave = await req('PUT', `/api/timetable/${entry.id}`, { token: tokens.admin, body: TT_BASE() });
+  assert.equal(resave.status, 200, JSON.stringify(resave.json));
+  assert.equal(resave.json.generation.created, 0);
+  assert.equal((await countGenerated()).length, first.length);
+  // Explicit regenerate → still nothing new
+  const regen = await req('POST', `/api/timetable/${entry.id}/generate`, { token: tokens.admin, body: {} });
+  assert.equal(regen.status, 200);
+  assert.equal(regen.json.generation.created, 0);
+  assert.equal((await countGenerated()).length, first.length);
+  // Deactivate → future Scheduled lectures (all of them are future/today, unheld) removed
+  const deact = await req('POST', `/api/timetable/${entry.id}/deactivate`, { token: tokens.admin, body: {} });
+  assert.equal(deact.status, 200);
+  assert.ok(deact.json.generation.removed >= first.length, JSON.stringify(deact.json.generation));
+  assert.equal((await countGenerated()).length, 0);
+  // Reactivate → regenerated to the same count
+  const react = await req('POST', `/api/timetable/${entry.id}/reactivate`, { token: tokens.admin, body: {} });
+  assert.equal(react.status, 200);
+  assert.equal((await countGenerated()).length, first.length);
+  // The generation runs were audit-logged as summaries
+  const audit = await req('GET', '/api/audit', { token: tokens.admin });
+  assert.ok(audit.json.audit.some((a) => a.type === 'lecture-generate'));
+  assert.ok(audit.json.audit.some((a) => a.type === 'timetable-create'));
+  await resetAll();
+});
+
+test('phase4 lifecycle: Scheduled → Open → Closed → correction → reopen, with marking gates', async () => {
+  await resetAll();
+  const created = await req('POST', '/api/timetable', { token: tokens.admin, body: TT_BASE() });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  // The teacher's My Lectures shows today's generated lecture as Scheduled
+  const mine = await req('GET', '/api/lectures/mine', { token: tokens.t101 });
+  assert.equal(mine.status, 200);
+  const lec = mine.json.lectures.find((l) => l.date === p4today() && l.timetableId === created.json.entry.id);
+  assert.ok(lec, 'today\u2019s generated lecture is in My Lectures');
+  assert.equal(lec.status, 'Scheduled');
+  const markBody = (extra = {}) => ({ ...SCOPE, subject: 'Programming Fundamentals', teacherId: 'T-101', date: p4today(), lectureId: lec.id, ...extra });
+  // Marking while Scheduled → 409 (manual + scan)
+  const early = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: markBody({ studentId: 'ST-1', status: 'Present' }) });
+  assert.equal(early.status, 409, JSON.stringify(early.json));
+  assert.match(early.json.error, /not open/);
+  assert.equal((await req('POST', '/api/attendance/scan', { token: tokens.t101, body: markBody({ roll: '232838' }) })).status, 409);
+  // An unassigned teacher cannot open it
+  assert.equal((await req('POST', `/api/lectures/${lec.id}/open`, { token: tokens.t102, body: {} })).status, 403);
+  // Assigned teacher opens → Open
+  const opened = await req('POST', `/api/lectures/${lec.id}/open`, { token: tokens.t101, body: {} });
+  assert.equal(opened.status, 200, JSON.stringify(opened.json));
+  assert.equal(opened.json.lecture.status, 'Open');
+  // Mark → 200; duplicate → alreadyMarked, still one record
+  const m1 = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: markBody({ studentId: 'ST-1', status: 'Present' }) });
+  assert.equal(m1.status, 200, JSON.stringify(m1.json));
+  const m2 = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: markBody({ studentId: 'ST-1', status: 'Present' }) });
+  assert.equal(m2.status, 200);
+  assert.equal(m2.json.alreadyMarked, true);
+  // Close with unmarked students and no confirmation → 400 with the count
+  const closeBare = await req('POST', `/api/lectures/${lec.id}/close`, { token: tokens.t101, body: {} });
+  assert.equal(closeBare.status, 400, JSON.stringify(closeBare.json));
+  assert.equal(closeBare.json.needsConfirmation, true);
+  assert.equal(closeBare.json.unmarked, 3);
+  // An unassigned teacher cannot close it either
+  assert.equal((await req('POST', `/api/lectures/${lec.id}/close`, { token: tokens.t102, body: { markRemainingAbsent: true } })).status, 403);
+  // Close running the mark-all-absent flow → Closed with a counts snapshot
+  const closed = await req('POST', `/api/lectures/${lec.id}/close`, { token: tokens.t101, body: { markRemainingAbsent: true } });
+  assert.equal(closed.status, 200, JSON.stringify(closed.json));
+  assert.equal(closed.json.lecture.status, 'Closed');
+  assert.equal(closed.json.markedAbsent, 3);
+  assert.equal(closed.json.counts.present, 1);
+  assert.equal(closed.json.counts.absent, 3);
+  // New marks on a Closed lecture → 409; scan too
+  const lateMark = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: markBody({ studentId: 'ST-2', status: 'Present', reason: 'trying' }) });
+  assert.equal(lateMark.status, 200, 'ST-2 has an Absent record from the close — this is a correction, allowed with a reason');
+  const noRecordStudent = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: markBody({ roll: '232838' }) });
+  assert.equal(noRecordStudent.status, 409);
+  assert.match(noRecordStudent.json.error, /closed/);
+  // Correction without a reason → 400; with a reason by the assigned teacher → 200 + flagged audit entry
+  assert.equal((await req('POST', '/api/attendance/mark', { token: tokens.t101, body: markBody({ studentId: 'ST-1', status: 'Late' }) })).status, 400);
+  const corr = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: markBody({ studentId: 'ST-1', status: 'Late', reason: 'Came in after the register call' }) });
+  assert.equal(corr.status, 200, JSON.stringify(corr.json));
+  assert.equal(corr.json.corrected, true);
+  // Correction by another teacher → 403
+  assert.equal((await req('POST', '/api/attendance/mark', { token: tokens.t102, body: { ...markBody({ studentId: 'ST-1', status: 'Present', reason: 'x' }), teacherId: 'T-102' } })).status, 403);
+  const audit = await req('GET', '/api/audit', { token: tokens.admin });
+  const corrEntry = audit.json.audit.find((a) => a.type === 'attendance-correction' && a.lectureId === lec.id);
+  assert.ok(corrEntry, 'correction is audit-logged');
+  assert.equal(corrEntry.closedLectureCorrection, true, 'flagged as a closed-lecture correction');
+  assert.ok(audit.json.audit.some((a) => a.type === 'lecture-open' && a.lectureId === lec.id));
+  assert.ok(audit.json.audit.some((a) => a.type === 'lecture-close' && a.lectureId === lec.id));
+  // Reopen: teacher cannot (admin only), admin without reason → 400, with reason → 200 Open again
+  assert.equal((await req('POST', `/api/lectures/${lec.id}/reopen`, { token: tokens.t101, body: { reason: 'please' } })).status, 403);
+  assert.equal((await req('POST', `/api/lectures/${lec.id}/reopen`, { token: tokens.admin, body: {} })).status, 400);
+  const reopened = await req('POST', `/api/lectures/${lec.id}/reopen`, { token: tokens.admin, body: { reason: 'Register was closed early by mistake' } });
+  assert.equal(reopened.status, 200, JSON.stringify(reopened.json));
+  assert.equal(reopened.json.lecture.status, 'Open');
+  assert.equal(reopened.json.lecture.reopenHistory.length, 1);
+  // Marking works again after reopen (ST-3 corrects the Absent recorded at close)
+  const m3 = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: markBody({ studentId: 'ST-3', status: 'Present', reason: 'Was marked Absent at close; actually present' }) });
+  assert.equal(m3.status, 200, JSON.stringify(m3.json));
+  await resetAll();
+});
+
+test('phase4 cancel: reason required, admin only, cancelled lecture leaves the denominator', async () => {
+  await resetAll();
+  const sum0 = await req('GET', '/api/student/ST-1/summary', { token: tokens.admin });
+  assert.equal(sum0.status, 200);
+  const baseEligible = sum0.json.overall.total;
+  const basePct = sum0.json.overall.percentage;
+  const created = await req('POST', '/api/timetable', {
+    token: tokens.admin,
+    body: { ...TT_BASE(), startTime: '11:00', endTime: '12:00' },
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  const mine = await req('GET', '/api/lectures/mine', { token: tokens.t101 });
+  const lec = mine.json.lectures.find((l) => l.date === p4today() && l.timetableId === created.json.entry.id);
+  assert.ok(lec);
+  // Open + mark Absent → the held lecture enters the student's denominator
+  assert.equal((await req('POST', `/api/lectures/${lec.id}/open`, { token: tokens.t101, body: {} })).status, 200);
+  const mk = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: 'Programming Fundamentals', teacherId: 'T-101', date: p4today(), lectureId: lec.id, studentId: 'ST-1', status: 'Absent' } });
+  assert.equal(mk.status, 200, JSON.stringify(mk.json));
+  const sum1 = await req('GET', '/api/student/ST-1/summary', { token: tokens.admin });
+  assert.equal(sum1.json.overall.total, baseEligible + 1, 'held lecture counts before cancellation');
+  // Cancel guards: teacher → 403; no reason → 400
+  assert.equal((await req('POST', `/api/lectures/${lec.id}/cancel`, { token: tokens.t101, body: { reason: 'x' } })).status, 403);
+  assert.equal((await req('POST', `/api/lectures/${lec.id}/cancel`, { token: tokens.admin, body: {} })).status, 400);
+  const cancelled = await req('POST', `/api/lectures/${lec.id}/cancel`, { token: tokens.admin, body: { reason: 'Class suspended — university holiday' } });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.json));
+  assert.equal(cancelled.json.lecture.status, 'Cancelled');
+  // The cancelled lecture is out of the denominator again — totals identical to baseline
+  const sum2 = await req('GET', '/api/student/ST-1/summary', { token: tokens.admin });
+  assert.equal(sum2.json.overall.total, baseEligible);
+  assert.equal(sum2.json.overall.percentage, basePct);
+  // Marking a cancelled lecture → 409
+  const mk2 = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: 'Programming Fundamentals', teacherId: 'T-101', date: p4today(), lectureId: lec.id, studentId: 'ST-2', status: 'Present' } });
+  assert.equal(mk2.status, 409);
+  assert.match(mk2.json.error, /cancelled/);
+  // A Closed (historical) lecture cannot be cancelled
+  const all = await req('GET', '/api/lectures/mine?status=Scheduled,Open,Closed,Cancelled&all=1', { token: tokens.admin });
+  const historical = all.json.lectures.find((l) => !l.timetableId);
+  assert.ok(historical);
+  assert.equal((await req('POST', `/api/lectures/${historical.id}/cancel`, { token: tokens.admin, body: { reason: 'x' } })).status, 409);
+  await resetAll();
+});
+
+test('phase4 ad-hoc lectures: canCreateLectures toggle gates instant creation only', async () => {
+  await resetAll();
+  /* The two ad-hoc subjects must sit inside T-101's assigned subjects
+     for the IT/Evening scope (assignment checks run before the toggle),
+     so extend his assignment first — exactly what the Super Admin does
+     in Teacher Management. */
+  const boot = await req('GET', '/api/bootstrap', { token: tokens.admin });
+  const t101 = boot.json.teachers.find((t) => t.teacherId === 'T-101');
+  const assignments = t101.assignments.map((a) => (a.department === 'Information Technology' && a.session === '2023-2027' && a.shift === 'Evening')
+    ? { ...a, subjects: [...new Set([...(a.subjects || []), 'Web Engineering', 'Artificial Intelligence'])] }
+    : a);
+  assert.equal((await req('PUT', '/api/teachers/T-101', { token: tokens.admin, body: { assignments } })).status, 200);
+  const instantBody = (subject) => ({ ...SCOPE, subject, teacherId: 'T-101', date: p4today(), studentId: 'ST-1', status: 'Present' });
+  // Toggle ON (default): marking with no existing lecture creates an Open instant lecture
+  const m1 = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: instantBody('Web Engineering') });
+  assert.equal(m1.status, 200, JSON.stringify(m1.json));
+  assert.equal(m1.json.lecture.status, 'Open');
+  assert.equal(m1.json.lecture.timetableId, null);
+  // Switch the toggle OFF
+  const perms = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true, canCreateLectures: false };
+  const upd = await req('PUT', '/api/teachers/T-101', { token: tokens.admin, body: { permissions: perms } });
+  assert.equal(upd.status, 200, JSON.stringify(upd.json));
+  assert.equal(upd.json.teacher.permissions.canCreateLectures, false);
+  // New instant lecture → 403
+  const m2 = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: instantBody('Artificial Intelligence') });
+  assert.equal(m2.status, 403, JSON.stringify(m2.json));
+  // Marking on the EXISTING lecture still works with the toggle off
+  const m3 = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...instantBody('Web Engineering'), studentId: 'ST-2' } });
+  assert.equal(m3.status, 200, JSON.stringify(m3.json));
+  // Toggle back ON → instant creation works again
+  const upd2 = await req('PUT', '/api/teachers/T-101', { token: tokens.admin, body: { permissions: { ...perms, canCreateLectures: true } } });
+  assert.equal(upd2.status, 200);
+  const m4 = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: instantBody('Artificial Intelligence') });
+  assert.equal(m4.status, 200, JSON.stringify(m4.json));
+  await resetAll();
+});
+
+test('phase4 migration defaults: seed lectures are Closed with null times; totals unchanged', async () => {
+  await resetAll();
+  const mine = await req('GET', '/api/lectures/mine?status=Scheduled,Open,Closed,Cancelled&all=1', { token: tokens.admin });
+  assert.equal(mine.status, 200);
+  const lectures = mine.json.lectures;
+  assert.equal(lectures.length, 152);
+  for (const l of lectures) {
+    assert.equal(l.status, 'Closed', `${l.id} carries the migrated Closed status`);
+    assert.equal(l.timetableId, null);
+    assert.equal(l.startTime, null);
+  }
+  // The shared formula is untouched by the lifecycle: seed totals stand.
+  const ov = await req('GET', '/api/overview', { token: tokens.admin });
+  assert.equal(ov.status, 200);
+  assert.equal(ov.json.overall.present, 254);
+  assert.equal(ov.json.overall.total, 304);
+  assert.equal(ov.json.overall.percentage, 83.6);
+  const def = await req('GET', '/api/reports/defaulters', { token: tokens.admin });
+  assert.equal(def.json.defaulters.length, 2);
+  await resetAll();
+});

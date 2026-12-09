@@ -259,6 +259,97 @@ export function Dashboard({ data, teacher = null, goTo }) {
   );
 }
 
+/* Phase 4 (GAP-010): the lecture lifecycle list — Scheduled and Open
+   lectures from today onward (for a teacher: his own; for the Super
+   Admin: everyone's, with Cancel / Reopen). Open starts marking,
+   Close locks it (unmarked students are marked Absent as part of the
+   close, after confirmation). Closed lectures reopen only by the
+   Super Admin, with a reason; Cancel needs a reason too. Both are
+   audit-logged by the server. */
+function LifecycleLectures({ teacher = null }) {
+  const [rows, setRows] = useState(null);
+  const [showAll, setShowAll] = useState(false);
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+  const isAdmin = !teacher;
+
+  async function load() {
+    try {
+      const qs = showAll ? '?status=Scheduled,Open,Closed,Cancelled&all=1' : '';
+      const r = await api.get(`/api/lectures/mine${qs}`);
+      setRows(r.lectures);
+    } catch (ex) { setErr(ex.message); setRows([]); }
+  }
+  useEffect(() => { load(); }, [showAll]);
+
+  async function act(l, action) {
+    setErr(''); setMsg('');
+    try {
+      if (action === 'open') {
+        await api.post(`/api/lectures/${l.id}/open`, {});
+        setMsg(`Lecture opened: ${l.subject} (${l.date}).`);
+      } else if (action === 'close') {
+        try {
+          await api.post(`/api/lectures/${l.id}/close`, {});
+          setMsg(`Lecture closed: ${l.subject} (${l.date}).`);
+        } catch (ex) {
+          if (!/not marked yet/.test(ex.message)) throw ex;
+          if (!window.confirm(`${ex.message}\n\nOK = mark the unmarked students Absent and close the lecture.`)) return;
+          const r = await api.post(`/api/lectures/${l.id}/close`, { markRemainingAbsent: true });
+          setMsg(`Lecture closed: ${l.subject} (${l.date}) — ${r.markedAbsent} unmarked student(s) marked Absent.`);
+        }
+      } else if (action === 'cancel') {
+        const reason = window.prompt(`Cancel this lecture?\n\n${l.subject} — ${l.date}\nA cancelled lecture never counts in attendance percentages.\n\nReason (required, saved in the audit log):`, '') || '';
+        if (!reason.trim()) return;
+        await api.post(`/api/lectures/${l.id}/cancel`, { reason: reason.trim() });
+        setMsg(`Lecture cancelled: ${l.subject} (${l.date}).`);
+      } else if (action === 'reopen') {
+        const reason = window.prompt(`Reopen this closed lecture?\n\n${l.subject} — ${l.date}\nIt goes back to Open and marking resumes.\n\nReason (required, saved in the audit log):`, '') || '';
+        if (!reason.trim()) return;
+        await api.post(`/api/lectures/${l.id}/reopen`, { reason: reason.trim() });
+        setMsg(`Lecture reopened: ${l.subject} (${l.date}).`);
+      }
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  const chipFor = (s) => (s === 'Open' ? 'present' : s === 'Cancelled' ? 'absent' : s === 'Closed' ? 'late' : 'none');
+  return (
+    <div className="card" style={{ marginBottom: 16 }}>
+      <h3>{teacher ? 'My Lectures — Scheduled & Open' : 'Lectures — Scheduled & Open'}</h3>
+      <p className="muted">Lectures generated from the Timetable appear here as <b>Scheduled</b>. Open a lecture when the class starts — attendance can only be marked while it is Open — and Close it when the class ends. Ad-hoc lectures started from Mark Attendance are created already Open.</p>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok">{msg}</div>}
+      <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', margin: '6px 0' }}>
+        <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} /> Show closed &amp; cancelled lectures too
+      </label>
+      {rows === null ? <p className="muted">Loading…</p> : (
+        <div className="tbl-wrap">
+          <table><thead><tr><th>Date</th><th>Time</th><th>Subject</th><th>Class</th>{isAdmin && <th>Teacher</th>}<th>Marked</th><th>Status</th><th></th></tr></thead>
+            <tbody>{rows.map((l) => (
+              <tr key={l.id}>
+                <td style={{ whiteSpace: 'nowrap' }}>{l.date}</td>
+                <td style={{ whiteSpace: 'nowrap' }}>{l.startTime ? `${l.startTime}–${l.endTime}` : '—'}{l.room ? <><br /><span className="muted">{l.room}</span></> : null}</td>
+                <td>{l.subject}{l.timetableId ? <><br /><span className="muted">Timetable</span></> : <><br /><span className="muted">Ad-hoc</span></>}</td>
+                <td>{l.department}<br /><span className="muted">{l.session} · {l.shift}</span></td>
+                {isAdmin && <td>{l.teacherName}</td>}
+                <td>{l.marked}/{l.total}</td>
+                <td><span className={`chip ${chipFor(l.status)}`}>{l.status}</span>{l.status === 'Cancelled' && l.cancelReason ? <><br /><span className="muted">{l.cancelReason}</span></> : null}</td>
+                <td style={{ whiteSpace: 'nowrap' }}>
+                  {l.status === 'Scheduled' && <button className="btn small green" onClick={() => act(l, 'open')}>Open</button>}
+                  {l.status === 'Open' && <button className="btn small red" onClick={() => act(l, 'close')}>Close</button>}
+                  {isAdmin && (l.status === 'Scheduled' || l.status === 'Open') && <> <button className="btn small ghost" onClick={() => act(l, 'cancel')}>Cancel</button></>}
+                  {isAdmin && l.status === 'Closed' && <> <button className="btn small amber" onClick={() => act(l, 'reopen')}>Reopen</button></>}
+                </td>
+              </tr>))}
+            </tbody></table>
+        </div>
+      )}
+      {rows && rows.length === 0 && <p className="muted">No {showAll ? '' : 'scheduled or open '}lectures{teacher ? ' assigned to you' : ''} right now. Timetable lectures appear here automatically; ad-hoc lectures appear once marking starts.</p>}
+    </div>
+  );
+}
+
 /* ------------------------------ Lectures ------------------------------ */
 /* Read-only lecture list for one date (from the real register data).
    Teachers see only their own lectures; the Super Admin sees all. */
@@ -276,8 +367,9 @@ export function LecturesView({ teacher = null }) {
   const rows = (lectures || []).map((l) => ({ ...l, ...lectureProgress(l) }));
   return (
     <div>
+      <LifecycleLectures teacher={teacher} />
       <div className="card" style={{ marginBottom: 16 }}>
-        <h3>{teacher ? 'My Lectures' : 'Lectures'}</h3>
+        <h3>{teacher ? 'Lecture Register' : 'Lecture Register'}</h3>
         <div className="row">
           <div style={{ maxWidth: 220 }}>
             <label>Date</label>
@@ -285,7 +377,7 @@ export function LecturesView({ teacher = null }) {
           </div>
         </div>
         <p className="muted" style={{ marginTop: 8 }}>
-          A lecture appears here once its class roster has been opened for marking.
+          The register for one day, from the actual attendance records.
           Status follows marking progress: Upcoming (nothing marked), Ongoing (partly marked), Completed (whole class marked).
         </p>
       </div>
@@ -745,6 +837,11 @@ export function QrCards({ data, refresh, teacher = null }) {
 export function Scanner({ data, teacher }) {
   const [scope, setScope] = useState({ department: teacher.department || '', session: '', shift: teacher.shift || '', subject: '' });
   const [roster, setRoster] = useState([]);
+  /* Phase 4: the lecture behind this roster (null = no lecture yet —
+     the first mark creates an ad-hoc "instant" lecture, already Open).
+     Its lifecycle status gates every marking control below; the server
+     enforces the same rules. */
+  const [lecture, setLecture] = useState(null);
   const [status, setStatus] = useState('');
   const [err, setErr] = useState('');
   const [camOn, setCamOn] = useState(false);
@@ -754,13 +851,45 @@ export function Scanner({ data, teacher }) {
   const busyRef = useRef(false);
 
   const ready = scope.department && scope.session && scope.shift && scope.subject;
+  const lecStatus = lecture ? (lecture.status || 'Closed') : null;
+  const markingOpen = !lecture || lecStatus === 'Open';
+  const lectureId = lecture ? lecture.id : undefined;
 
   async function loadRoster() {
     if (!ready) return;
     const r = await api.post('/api/lectures/roster', { ...scope, teacherId: teacher.teacherId, date: today() });
     setRoster(r.roster);
+    setLecture(r.lecture || null);
   }
   useEffect(() => { loadRoster().catch(() => {}); }, [scope.department, scope.session, scope.shift, scope.subject]);
+
+  async function openLecture() {
+    if (!lecture) return;
+    try {
+      await api.post(`/api/lectures/${lecture.id}/open`, {});
+      setErr('');
+      setStatus(`✔ Lecture opened — marking is now live for ${lecture.subject}.`);
+    } catch (ex) { setErr(ex.message); }
+    loadRoster();
+  }
+
+  async function closeLecture() {
+    if (!lecture) return;
+    const unmarked = roster.filter((s) => !s.status && s.active !== false).length;
+    try {
+      if (unmarked > 0) {
+        if (!window.confirm(`Close this lecture?\n\n${unmarked} student(s) are not marked yet. They will be marked ABSENT as part of this close.\n\nAfter closing, marking is locked — only corrections with a reason (audit-logged) are possible, and only the Super Admin can reopen the lecture.\n\nContinue?`)) return;
+        await api.post(`/api/lectures/${lecture.id}/close`, { markRemainingAbsent: true });
+        setStatus(`✔ Lecture closed — ${unmarked} unmarked student(s) marked Absent.`);
+      } else {
+        if (!window.confirm(`Close this lecture?\n\nAfter closing, marking is locked — only corrections with a reason (audit-logged) are possible, and only the Super Admin can reopen the lecture.\n\nContinue?`)) return;
+        await api.post(`/api/lectures/${lecture.id}/close`, {});
+        setStatus('✔ Lecture closed.');
+      }
+      setErr('');
+    } catch (ex) { setErr(ex.message); }
+    loadRoster();
+  }
 
   async function mark(student, st) {
     // Changing a status that is already marked is a correction: the server
@@ -771,7 +900,7 @@ export function Scanner({ data, teacher }) {
       if (!reason.trim()) { setErr('Correction cancelled — a reason is required to change marked attendance.'); return; }
     }
     try {
-      const r = await api.post('/api/attendance/mark', { ...scope, teacherId: teacher.teacherId, date: today(), studentId: student.id, status: st, reason });
+      const r = await api.post('/api/attendance/mark', { ...scope, teacherId: teacher.teacherId, date: today(), lectureId, studentId: student.id, status: st, reason });
       setErr('');
       setStatus(r.alreadyMarked
         ? `ℹ ${r.studentName} — already marked ${st} for this lecture (no change).`
@@ -787,8 +916,17 @@ export function Scanner({ data, teacher }) {
   async function handleScanText(text) {
     const roll = String(text || '').trim();
     if (!roll) return;
+    /* Phase 4: a scan is a mark — while this lecture is not Open the
+       server would refuse it anyway; say so once instead of per scan. */
+    if (lecture && lecStatus !== 'Open') {
+      setStatus('');
+      setErr(lecStatus === 'Scheduled'
+        ? 'Lecture is not open — open the lecture before scanning.'
+        : lecStatus === 'Closed' ? 'Lecture closed — scanning is locked.' : 'Lecture cancelled — scanning is locked.');
+      return;
+    }
     try {
-      const r = await api.post('/api/attendance/scan', { ...scope, teacherId: teacher.teacherId, date: today(), roll });
+      const r = await api.post('/api/attendance/scan', { ...scope, teacherId: teacher.teacherId, date: today(), lectureId, roll });
       setErr('');
       if (r.alreadyMarked) {
         setStatus(`ℹ ${r.studentName} — Already marked present for this lecture.`);
@@ -862,12 +1000,16 @@ export function Scanner({ data, teacher }) {
   async function markAllAbsent() {
     const unmarked = roster.filter((s) => !s.status && s.active !== false).length;
     if (unmarked === 0) { setStatus('No unmarked students left in this lecture — nothing to mark absent.'); return; }
-    // Closing the lecture this way is a deliberate, bulk action — it always
-    // needs an explicit confirmation first. It never touches students who
-    // are already marked, and deactivated students are never marked.
-    if (!window.confirm(`Mark All Absent — close this lecture?\n\n${unmarked} unmarked student(s) will be marked ABSENT for this lecture (${scope.subject}). Students already marked keep their status.\n\nLater corrections need a reason and are audit-logged.\n\nContinue?`)) return;
-    await api.post('/api/attendance/mark-all-absent', { ...scope, teacherId: teacher.teacherId, date: today() });
-    setStatus('Lecture closed — all unmarked students marked Absent for this lecture.');
+    // A deliberate bulk action — it always needs an explicit confirmation
+    // first. It never touches students who are already marked, and
+    // deactivated students are never marked. (Phase 4: this no longer
+    // closes the lecture — use Close Lecture for that.)
+    if (!window.confirm(`Mark All Unmarked Absent?\n\n${unmarked} unmarked student(s) will be marked ABSENT for this lecture (${scope.subject}). Students already marked keep their status. The lecture stays open.\n\nContinue?`)) return;
+    try {
+      await api.post('/api/attendance/mark-all-absent', { ...scope, teacherId: teacher.teacherId, date: today(), lectureId });
+      setStatus(`All unmarked students marked Absent for this lecture (${unmarked}). The lecture is still open.`);
+      setErr('');
+    } catch (ex) { setErr(ex.message); }
     loadRoster();
   }
 
@@ -883,14 +1025,25 @@ export function Scanner({ data, teacher }) {
       {status && <div className="success">{status}</div>}
       {ready && (
         <>
+          {lecture && (
+            <div style={{ marginTop: 12, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span className={`chip ${lecStatus === 'Open' ? 'present' : lecStatus === 'Cancelled' ? 'absent' : lecStatus === 'Closed' ? 'late' : 'none'}`}>Lecture: {lecStatus}</span>
+              {lecture.startTime && <span className="muted">{lecture.startTime}–{lecture.endTime}{lecture.room ? ` · Room ${lecture.room}` : ''}{lecture.timetableId ? ' · from Timetable' : ''}</span>}
+              {lecStatus === 'Scheduled' && <button className="btn small green" onClick={openLecture}>Open Lecture</button>}
+              {lecStatus === 'Open' && <button className="btn small red" onClick={closeLecture}>Close Lecture</button>}
+              {lecStatus === 'Scheduled' && <span className="muted">Open the lecture to start marking — marking is refused while it is Scheduled.</span>}
+              {lecStatus === 'Closed' && <span className="muted">Marking is locked. A marked student's status can still be corrected with a reason (audit-logged); only the Super Admin can reopen this lecture.</span>}
+              {lecStatus === 'Cancelled' && <span className="muted">This lecture was cancelled{lecture.cancelReason ? `: ${lecture.cancelReason}` : ''} — it does not count in attendance.</span>}
+            </div>
+          )}
           <div className="row" style={{ marginTop: 12 }}>
             {!camOn
-              ? <button className="btn amber" onClick={startCamera}>📷 Camera se Scan Karein</button>
+              ? <button className="btn amber" disabled={!markingOpen} onClick={startCamera}>📷 Camera se Scan Karein</button>
               : <button className="btn red" onClick={stopCamera}>Stop Camera</button>}
-            <label className="btn ghost" style={{ textAlign: 'center', margin: 0 }}>
+            <label className="btn ghost" style={{ textAlign: 'center', margin: 0, ...(markingOpen ? {} : { opacity: 0.5, pointerEvents: 'none' }) }}>
               🖼 Photo Scan<input type="file" accept="image/*" capture="environment" style={{ display: 'none' }} onChange={photoScan} />
             </label>
-            <button className="btn ghost" onClick={markAllAbsent}>Mark All Unmarked Absent</button>
+            <button className="btn ghost" disabled={!markingOpen} onClick={markAllAbsent}>Mark All Unmarked Absent</button>
           </div>
           {camOn && <div style={{ marginTop: 12 }}><video ref={videoRef} className="scan-video" muted playsInline /></div>}
           <h3 style={{ marginTop: 18 }}>Class Roster — {presentCount}/{roster.length} present{lateCount ? ` • ${lateCount} late` : ''}</h3>
@@ -902,9 +1055,12 @@ export function Scanner({ data, teacher }) {
                   ? <span className="chip absent">Inactive — cannot be marked</span>
                   : (<>
                     {s.status ? <span className={`chip ${s.status.toLowerCase()}`}>{s.status}</span> : <span className="chip none">Not marked</span>}
-                    <button className="btn small green" onClick={() => mark(s, 'Present')}>Present</button>
-                    <button className="btn small amber" onClick={() => mark(s, 'Late')}>Late</button>
-                    <button className="btn small red" onClick={() => mark(s, 'Absent')}>Absent</button>
+                    {/* Phase 4 gating: while Scheduled/Cancelled nothing can be
+                        marked; while Closed only an existing mark can be
+                        corrected (with a reason) — new marks are refused. */}
+                    <button className="btn small green" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Present')}>Present</button>
+                    <button className="btn small amber" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Late')}>Late</button>
+                    <button className="btn small red" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Absent')}>Absent</button>
                   </>)}
               </div>
             </div>

@@ -33,6 +33,19 @@ function migrate(data) {
   if (!Number.isFinite(Number(data.settings.defaulterThreshold))) { data.settings.defaulterThreshold = 75; changed = true; }
   if (!data.counters) data.counters = {};
   if (!Number.isFinite(Number(data.counters.export))) { data.counters.export = 0; changed = true; }
+  /* Phase 4: the timetable (recurring weekly entries) lives in the
+     main document; lecture INSTANCES live in the records layer. */
+  if (!Array.isArray(data.timetable)) { data.timetable = []; changed = true; }
+  if (!Number.isFinite(Number(data.counters.timetable))) { data.counters.timetable = 0; changed = true; }
+  /* Phase 4: lectures that predate the lifecycle gain its fields in
+     the document copy too (status Closed — they were held and marked
+     under the old flow). The collections get the same treatment from
+     records.backfillLectureLifecycle() during init; keeping both in
+     step preserves the legacy rollback's view of the data. */
+  (data.lectures || []).forEach((l) => {
+    const patch = records.lectureLifecycleDefaults(l);
+    if (Object.keys(patch).length) { Object.assign(l, patch); changed = true; }
+  });
   (data.students || []).forEach((s) => {
     if (!s.program) { s.program = 'BS-IT'; changed = true; }
     if (!s.semester) { s.semester = '7th'; changed = true; }
@@ -53,7 +66,14 @@ function migrate(data) {
   (data.teachers || []).forEach((t) => {
     if (t.active === undefined) { t.active = true; changed = true; }
     if (!t.permissions || typeof t.permissions !== 'object') {
-      t.permissions = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true };
+      t.permissions = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true, canCreateLectures: true };
+      changed = true;
+    } else if (t.permissions.canCreateLectures === undefined) {
+      /* Phase 4: the ad-hoc ("instant") lecture toggle is new; existing
+         teachers keep the ability they have always had — creating a
+         lecture by opening a roster — until the Super Admin switches
+         it off in Teacher Management. */
+      t.permissions.canCreateLectures = true;
       changed = true;
     }
     if (!Array.isArray(t.assignments)) {
@@ -122,6 +142,12 @@ async function initRecords(mongoose) {
   }
   try {
     records.bindMongo(mongoose);
+    /* Phase 4: every stored lecture gains the lifecycle fields
+       (pre-lifecycle lectures become Closed). Idempotent — after the
+       first boot there is nothing left to patch. Runs BEFORE the
+       stamp shortcut so even a stamp-matched boot is covered. */
+    const backfilled = await records.backfillLectureLifecycle();
+    if (backfilled) console.log(`[RollSync] lecture lifecycle backfill: ${backfilled} lecture(s) gained lifecycle fields (status Closed).`);
     const stamp = db.storageMigration;
     const have = await records.counts();
     if (stamp && stamp.lectures === have.lectures && stamp.attendance === have.attendance && stamp.audit === have.audit) return;

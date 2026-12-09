@@ -155,7 +155,7 @@ function buildSeed() {
      are derived from the lecture plans above — the scopes and subjects
      he actually teaches — and every permission toggle starts enabled.
      The Super Admin can narrow both in Teacher Management. */
-  const TEACHER_PERMISSIONS = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true };
+  const TEACHER_PERMISSIONS = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true, canCreateLectures: true };
   teachers.forEach((t) => {
     const byScope = new Map();
     Object.entries(plans).forEach(([key, combos]) => {
@@ -207,6 +207,14 @@ function buildSeed() {
           subject: combo.subject,
           teacherId: combo.teacherId,
           teacherName: (teachers.find((t) => t.teacherId === combo.teacherId) || {}).name || '',
+          /* Phase 4 lifecycle: seed lectures are historical — held and
+             marked under the old flow — so they are Closed, with no
+             timetable origin and no scheduled times. */
+          timetableId: null, startTime: null, endTime: null, room: null,
+          status: 'Closed',
+          openedBy: combo.teacherId, openedAt: null,
+          closedBy: combo.teacherId, closedAt: null, closeSummary: null,
+          cancelReason: null, reopenHistory: [],
         };
         lectures.push(lecture);
         classStudents.forEach((st, sIdx) => {
@@ -271,12 +279,15 @@ function buildSeed() {
     attendance,
     leaves,
     audit: [],
+    /* Phase 4: recurring timetable entries (Admin-managed). Lecture
+       instances generated from them live with the other lectures. */
+    timetable: [],
     academic: seededAcademic.academic,
     // NOTE: no `sessions` here — login tokens live in their own store
     // (see sessions.js), never inside this document.
     exports: [], // export history
     settings: { defaulterThreshold: 75 },
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter },
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0 },
   };
 }
 

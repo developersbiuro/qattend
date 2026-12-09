@@ -13,6 +13,8 @@
 /* EXCLUDING lectures on dates covered by his APPROVED leave          */
 /* (pending / rejected leave has no effect), and excluding lectures   */
 /* held after his deactivation date, if he was deactivated.           */
+/* Phase 4: Cancelled lectures and not-yet-held Scheduled lectures    */
+/* are never eligible (see isEligible).                               */
 /* A held, eligible lecture with no record for the student counts in  */
 /* the denominator and is reported as "Not Marked".                   */
 /* ------------------------------------------------------------------ */
@@ -56,6 +58,15 @@ function buildIndex(db) {
 }
 
 function isEligible(idx, student, lecture) {
+  /* Phase 4 lifecycle: a Cancelled lecture is not an attendance
+     session at all, and a Scheduled lecture has not been held yet —
+     neither ever enters a denominator. (A record created before the
+     lifecycle existed carries no status; it was held and marked under
+     the old flow, so it reads as Closed.) Open and Closed lectures
+     count exactly as lectures always have: once the lecture actually
+     took place (at least one attendance record exists). */
+  const status = lecture.status || 'Closed';
+  if (status === 'Cancelled' || status === 'Scheduled') return false;
   if (!idx.heldLectureIds.has(lecture.id)) return false;
   const leaveSet = idx.leaveDates.get(student.id);
   if (leaveSet && leaveSet.has(lecture.date)) return false;

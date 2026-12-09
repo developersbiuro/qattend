@@ -167,7 +167,7 @@ function safeStudent(s, { gcRoll = true } = {}) {
    toggles gate whole capabilities; assignments gate the data scope. */
 const TEACHER_PERMISSION_DEFAULTS = {
   canRegisterStudents: true, canImportStudents: true, canReissueCards: true,
-  canApproveLeaves: true, canViewReports: true,
+  canApproveLeaves: true, canViewReports: true, canCreateLectures: true,
 };
 function teacherPermissions(t) {
   return { ...TEACHER_PERMISSION_DEFAULTS, ...((t && t.permissions) || {}) };
@@ -1029,6 +1029,431 @@ app.post('/api/settings', (req, res) => {
   res.json({ ok: true, defaulterThreshold: t });
 });
 
+/* ================= Phase 4: timetable & lecture lifecycle ================= */
+/* GAP-009 + GAP-010. A TIMETABLE entry is the recurring weekly rule
+   (Admin-managed, stored in the main document); a LECTURE is an actual
+   instance in the records layer, generated from an entry or created
+   ad hoc by the marking flow. Lecture lifecycle:
+     Scheduled → Open → Closed        (+ Cancelled from Scheduled/Open)
+   Attendance is accepted only while a lecture is Open. A Closed
+   lecture reopens only by the Super Admin, with a reason. Cancelled
+   and not-yet-held Scheduled lectures never count in attendance
+   percentages (see stats.js). */
+
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const LECTURE_STATUSES = ['Scheduled', 'Open', 'Closed', 'Cancelled'];
+/* A record created before the lifecycle existed carries no status: it
+   was held and marked under the old flow, so it reads as Closed. */
+const lectureStatus = (l) => (l && LECTURE_STATUSES.includes(l.status) ? l.status : 'Closed');
+const dayNameOf = (dateStr) => DAY_NAMES[new Date(`${dateStr}T12:00:00Z`).getUTCDay()];
+const isDateStr = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')) && !Number.isNaN(new Date(`${s}T12:00:00Z`).getTime());
+const isTimeStr = (s) => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(s || ''));
+const addDays = (dateStr, n) => { const d = new Date(`${dateStr}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const GENERATION_HORIZON_DAYS = 30;
+
+function timetableList() {
+  if (!Array.isArray(db().timetable)) db().timetable = [];
+  return db().timetable;
+}
+
+/* Validate a timetable entry body (create + edit). Returns { entry }
+   or { status, error }. Every rule is enforced here, on the server:
+   field presence, semester/time/date sanity, end after start,
+   effective range order, teacher exists and is active, subject exists
+   and is active, and — among ACTIVE entries whose effective ranges
+   overlap — duplicate, teacher-conflict and class-conflict checks. */
+function validateTimetable(b, selfId) {
+  const entry = {
+    department: String(b.department || '').trim(),
+    programme: String(b.programme || b.program || '').trim(),
+    session: String(b.session || '').trim(),
+    semester: String(b.semester || '').trim(),
+    shift: String(b.shift || '').trim(),
+    subject: String(b.subject || '').trim(),
+    teacherId: String(b.teacherId || '').trim(),
+    day: '',
+    startTime: String(b.startTime || '').trim(),
+    endTime: String(b.endTime || '').trim(),
+    room: String(b.room || '').trim(),
+    effectiveFrom: String(b.effectiveFrom || '').trim(),
+    effectiveTo: String(b.effectiveTo || '').trim(),
+  };
+  const dayRaw = String(b.day || '').trim().toLowerCase();
+  entry.day = DAY_NAMES.find((d) => d.toLowerCase() === dayRaw) || '';
+  for (const f of ['department', 'programme', 'session', 'semester', 'shift', 'subject', 'teacherId', 'day', 'startTime', 'endTime', 'effectiveFrom', 'effectiveTo']) {
+    if (!entry[f]) return { status: 400, error: `Missing field: ${f}` };
+  }
+  if (!SEMESTER_VALUES.includes(entry.semester)) {
+    return { status: 400, error: `Invalid semester "${entry.semester}" — use one of ${SEMESTER_VALUES.join(', ')}.` };
+  }
+  if (!isTimeStr(entry.startTime) || !isTimeStr(entry.endTime)) {
+    return { status: 400, error: 'Start and end times must be in 24-hour HH:MM format.' };
+  }
+  if (entry.endTime <= entry.startTime) return { status: 400, error: 'End time must be after start time.' };
+  if (!isDateStr(entry.effectiveFrom) || !isDateStr(entry.effectiveTo)) {
+    return { status: 400, error: 'Effective From / To must be valid dates (YYYY-MM-DD).' };
+  }
+  if (entry.effectiveTo < entry.effectiveFrom) return { status: 400, error: 'Effective To date cannot be before Effective From date.' };
+  const teacher = db().teachers.find((t) => t.teacherId === entry.teacherId);
+  if (!teacher) return { status: 400, error: `Teacher "${entry.teacherId}" does not exist.` };
+  if (teacher.active === false) return { status: 400, error: `Teacher ${teacher.name} (${teacher.teacherId}) is deactivated and cannot be assigned timetable entries.` };
+  entry.teacherName = teacher.name;
+  const subject = db().subjects.find((x) => x.name === entry.subject);
+  if (!subject) return { status: 400, error: `Subject "${entry.subject}" does not exist — add it under Subjects / Academic Structure first.` };
+  if (subject.active === false) return { status: 400, error: `Subject "${entry.subject}" is deactivated and cannot be scheduled.` };
+  const overlapping = timetableList().filter((e) => e.id !== selfId && e.active !== false &&
+    e.day === entry.day &&
+    e.effectiveFrom <= entry.effectiveTo && entry.effectiveFrom <= e.effectiveTo &&
+    e.startTime < entry.endTime && entry.startTime < e.endTime);
+  const dup = overlapping.find((e) => e.department === entry.department && e.session === entry.session && e.shift === entry.shift &&
+    e.semester === entry.semester && e.subject === entry.subject && e.teacherId === entry.teacherId &&
+    e.startTime === entry.startTime && e.endTime === entry.endTime);
+  if (dup) return { status: 409, error: 'Duplicate timetable entry — this class, subject, teacher, day and time already exists.' };
+  const tClash = overlapping.find((e) => e.teacherId === entry.teacherId);
+  if (tClash) return { status: 409, error: `Teacher conflict — ${entry.teacherName} already has "${tClash.subject}" on ${entry.day} ${tClash.startTime}–${tClash.endTime} within that period.` };
+  const cClash = overlapping.find((e) => e.department === entry.department && e.session === entry.session && e.shift === entry.shift && e.semester === entry.semester);
+  if (cClash) return { status: 409, error: `Class conflict — this class already has "${cClash.subject}" on ${entry.day} ${cClash.startTime}–${cClash.endTime} within that period.` };
+  return { entry };
+}
+
+/* Generate (or refresh) the actual lecture instances of one timetable
+   entry, from today up to a 30-day horizon inside its effective range.
+   IDEMPOTENT, keyed by (timetableId + date) with the composite lecture
+   key as backstop: re-running creates nothing twice. A lecture that
+   has attendance, or has left the Scheduled state, is NEVER modified
+   or removed. A still-Scheduled lecture with no attendance is
+   refreshed when the entry's times/room/teacher change, and removed
+   when it no longer matches the entry (day moved, range shrunk, entry
+   deactivated) — it was never held, so nothing of record is lost. */
+async function generateLecturesForEntry(entry) {
+  const result = { created: 0, updated: 0, removed: 0, skipped: 0, existing: 0 };
+  const today = todayStr();
+  const all = await records.listLectures();
+  const attendance = await records.listAttendance();
+  const attCount = new Map();
+  attendance.forEach((a) => attCount.set(a.lectureId, (attCount.get(a.lectureId) || 0) + 1));
+  const hasAttendance = (id) => (attCount.get(id) || 0) > 0;
+  const byEntryDate = new Map(all.filter((l) => l.timetableId === entry.id).map((l) => [l.date, l]));
+  const byKey = new Map(all.map((l) => [records.lectureKeyOf(l), l]));
+
+  if (entry.active !== false) {
+    const from = entry.effectiveFrom > today ? entry.effectiveFrom : today;
+    const horizon = addDays(today, GENERATION_HORIZON_DAYS);
+    const to = entry.effectiveTo < horizon ? entry.effectiveTo : horizon;
+    for (let date = from; date <= to; date = addDays(date, 1)) {
+      if (dayNameOf(date) !== entry.day) continue;
+      const mine = byEntryDate.get(date);
+      if (mine) {
+        if (lectureStatus(mine) !== 'Scheduled' || hasAttendance(mine.id)) { result.skipped++; continue; }
+        const patch = {};
+        const fields = {
+          department: entry.department, session: entry.session, shift: entry.shift,
+          programme: entry.programme, semester: entry.semester, subject: entry.subject,
+          teacherId: entry.teacherId, teacherName: entry.teacherName,
+          startTime: entry.startTime, endTime: entry.endTime, room: entry.room || null,
+        };
+        for (const [k, v] of Object.entries(fields)) if (String(mine[k] ?? '') !== String(v ?? '')) patch[k] = v;
+        if (!Object.keys(patch).length) { result.existing++; continue; }
+        try {
+          await records.updateLecture(mine.id, patch);
+          result.updated++;
+        } catch (err) {
+          if (err && err.code === 11000) result.skipped++; // another lecture owns that key now
+          else throw err;
+        }
+        continue;
+      }
+      const keyFields = { date, department: entry.department, session: entry.session, shift: entry.shift, subject: entry.subject, teacherId: entry.teacherId };
+      if (byKey.has(records.lectureKeyOf(keyFields))) { result.existing++; continue; }
+      const doc = {
+        id: `LEC-${++db().counters.lecture}`,
+        ...keyFields,
+        teacherName: entry.teacherName,
+        programme: entry.programme, semester: entry.semester,
+        timetableId: entry.id, startTime: entry.startTime, endTime: entry.endTime, room: entry.room || null,
+        status: 'Scheduled',
+        openedBy: null, openedAt: null, closedBy: null, closedAt: null,
+        closeSummary: null, cancelReason: null, reopenHistory: [],
+      };
+      const { lecture, created } = await records.createLecture(doc);
+      if (created) {
+        result.created++;
+        byKey.set(records.lectureKeyOf(lecture), lecture);
+        await backfillLeaveForLecture(lecture);
+      } else {
+        result.existing++;
+      }
+    }
+  }
+
+  /* Cleanup: generated lectures that no longer match the entry (or
+     whose entry was deactivated) are removed — only while they are
+     still Scheduled, in the future, and carry no attendance at all. */
+  for (const l of all) {
+    if (l.timetableId !== entry.id) continue;
+    if (lectureStatus(l) !== 'Scheduled' || hasAttendance(l.id) || l.date < today) continue;
+    const stillValid = entry.active !== false &&
+      l.date >= entry.effectiveFrom && l.date <= entry.effectiveTo && dayNameOf(l.date) === entry.day;
+    if (!stillValid) {
+      await records.removeLecture(l.id);
+      result.removed++;
+    }
+  }
+  return result;
+}
+
+/* Generation runs are audit-logged as one summary entry (not one per
+   lecture) whenever they changed anything. */
+async function runGeneration(req, entry) {
+  const g = await generateLecturesForEntry(entry);
+  if (g.created || g.updated || g.removed) {
+    await addAudit({
+      type: 'lecture-generate', ...auditActor(req),
+      reason: `Lectures generated from timetable entry ${entry.id} (${entry.subject} — ${entry.day} ${entry.startTime}–${entry.endTime}): ${g.created} created, ${g.updated} updated, ${g.removed} removed, ${g.skipped} left untouched`,
+    });
+    store.persist();
+  }
+  return g;
+}
+
+app.get('/api/timetable', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ ok: true, timetable: timetableList() });
+});
+
+app.post('/api/timetable', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const v = validateTimetable(req.body || {}, null);
+  if (v.error) return res.status(v.status).json({ ok: false, error: v.error });
+  if (!db().counters) db().counters = {};
+  db().counters.timetable = (db().counters.timetable || 0) + 1;
+  const entry = { id: `TT-${db().counters.timetable}`, ...v.entry, active: true, createdAt: new Date().toISOString() };
+  timetableList().push(entry);
+  await addAudit({
+    type: 'timetable-create', ...auditActor(req),
+    reason: `Timetable entry created: ${entry.subject} — ${entry.department} / ${entry.programme} / ${entry.session} / ${entry.semester} / ${entry.shift}, ${entry.day} ${entry.startTime}–${entry.endTime}${entry.room ? `, Room ${entry.room}` : ''}, teacher ${entry.teacherName} (${entry.teacherId}), ${entry.effectiveFrom} → ${entry.effectiveTo}`,
+  });
+  store.persist();
+  const generation = await runGeneration(req, entry);
+  res.json({ ok: true, entry, generation });
+}));
+
+app.put('/api/timetable/:id', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const entry = timetableList().find((e) => e.id === req.params.id);
+  if (!entry) return res.status(404).json({ ok: false, error: 'Timetable entry not found' });
+  const v = validateTimetable(req.body || {}, entry.id);
+  if (v.error) return res.status(v.status).json({ ok: false, error: v.error });
+  const changed = [];
+  for (const f of ['department', 'programme', 'session', 'semester', 'shift', 'subject', 'teacherId', 'teacherName', 'day', 'startTime', 'endTime', 'room', 'effectiveFrom', 'effectiveTo']) {
+    if (String(entry[f] ?? '') !== String(v.entry[f] ?? '')) changed.push(f);
+  }
+  Object.assign(entry, v.entry);
+  if (changed.length) {
+    await addAudit({
+      type: 'timetable-update', ...auditActor(req),
+      reason: `Timetable entry ${entry.id} updated (${changed.join(', ')}): ${entry.subject} — ${entry.day} ${entry.startTime}–${entry.endTime}, teacher ${entry.teacherName}`,
+    });
+    store.persist();
+  }
+  const generation = await runGeneration(req, entry);
+  res.json({ ok: true, entry, generation, changed: changed.length > 0 });
+}));
+
+for (const action of ['deactivate', 'reactivate']) {
+  app.post(`/api/timetable/:id/${action}`, ah(async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const entry = timetableList().find((e) => e.id === req.params.id);
+    if (!entry) return res.status(404).json({ ok: false, error: 'Timetable entry not found' });
+    const target = action === 'reactivate';
+    if ((entry.active !== false) === target) return res.json({ ok: true, entry, changed: false });
+    entry.active = target;
+    await addAudit({
+      type: `timetable-${action}`, ...auditActor(req),
+      reason: `Timetable entry ${entry.id} ${action}d: ${entry.subject} — ${entry.day} ${entry.startTime}–${entry.endTime} (${entry.teacherName})`,
+    });
+    store.persist();
+    const generation = await runGeneration(req, entry);
+    res.json({ ok: true, entry, generation, changed: true });
+  }));
+}
+
+/* Re-run generation for one entry (extends the 30-day horizon as time
+   passes, without editing the entry). */
+app.post('/api/timetable/:id/generate', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const entry = timetableList().find((e) => e.id === req.params.id);
+  if (!entry) return res.status(404).json({ ok: false, error: 'Timetable entry not found' });
+  const generation = await runGeneration(req, entry);
+  res.json({ ok: true, entry, generation });
+}));
+
+/* ------------------------- Lecture lifecycle ------------------------ */
+
+/* My Lectures: the signed-in teacher's assigned lectures (today and
+   upcoming by default). The Super Admin may pass ?teacherId= or see
+   all. Each row carries its lifecycle status and marking progress. */
+app.get('/api/lectures/mine', ah(async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const teacherId = req.actor.role === 'teacher' ? req.actor.id : String(req.query.teacherId || '');
+  const today = todayStr();
+  const statuses = String(req.query.status || 'Scheduled,Open').split(',').map((s) => s.trim()).filter(Boolean);
+  const includePast = req.query.all === '1';
+  const lectures = (await records.listLectures())
+    .filter((l) => (!teacherId || l.teacherId === teacherId) && statuses.includes(lectureStatus(l)) && (includePast || l.date >= today))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1
+      : String(a.startTime || '').localeCompare(String(b.startTime || '')) || a.subject.localeCompare(b.subject)));
+  const out = [];
+  for (const l of lectures) {
+    const recs = await records.attendanceForLecture(l.id);
+    const total = db().students.filter((s) => s.department === l.department && s.session === l.session && s.shift === l.shift).length;
+    out.push({ ...l, status: lectureStatus(l), marked: recs.length, total });
+  }
+  res.json({ ok: true, lectures: out });
+}));
+
+/* Load a lecture for a lifecycle action and authorise the actor: the
+   Super Admin may act on any lecture; a teacher only on a lecture
+   assigned to him, inside his assigned class scopes. */
+async function loadLectureForAction(req, res) {
+  const lecture = await records.getLectureById(req.params.id);
+  if (!lecture) { res.status(404).json({ ok: false, error: 'Lecture not found' }); return null; }
+  if (req.actor.role === 'teacher') {
+    if (lecture.teacherId !== req.actor.id) {
+      res.status(403).json({ ok: false, error: 'This lecture is not assigned to you.' });
+      return null;
+    }
+    if (!scopeAssigned(req.actor.record, { department: lecture.department, session: lecture.session, shift: lecture.shift, subject: lecture.subject })) {
+      res.status(403).json({ ok: false, error: 'This class is not in your assigned classes — ask the Super Admin to update your assignments.' });
+      return null;
+    }
+  }
+  return lecture;
+}
+
+app.post('/api/lectures/:id/open', ah(async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const lecture = await loadLectureForAction(req, res);
+  if (!lecture) return;
+  const status = lectureStatus(lecture);
+  if (status === 'Open') return res.json({ ok: true, lecture, alreadyOpen: true });
+  if (status === 'Closed') return res.status(409).json({ ok: false, error: 'Lecture closed — only the Super Admin can reopen it.' });
+  if (status === 'Cancelled') return res.status(409).json({ ok: false, error: 'Lecture cancelled — it cannot be opened.' });
+  const updated = await records.updateLecture(lecture.id, {
+    status: 'Open', openedBy: req.actor.id, openedByName: req.actor.name, openedAt: new Date().toISOString(),
+  });
+  await addAudit({
+    type: 'lecture-open', ...auditActor(req),
+    lectureId: lecture.id, ...lectureSnapshot(lecture),
+    reason: `Lecture opened: ${lecture.subject} (${lecture.date})`,
+  });
+  store.persist();
+  res.json({ ok: true, lecture: updated });
+}));
+
+app.post('/api/lectures/:id/close', ah(async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const lecture = await loadLectureForAction(req, res);
+  if (!lecture) return;
+  const status = lectureStatus(lecture);
+  if (status === 'Scheduled') return res.status(409).json({ ok: false, error: 'Lecture is not open — open it before closing.' });
+  if (status === 'Closed') return res.status(409).json({ ok: false, error: 'Lecture already closed.' });
+  if (status === 'Cancelled') return res.status(409).json({ ok: false, error: 'Lecture cancelled — it cannot be closed.' });
+  const b = req.body || {};
+  const roster = await rosterFor(lecture);
+  const unmarked = roster.filter((s) => !s.status && isActive(s));
+  /* Closing over unmarked students is a deliberate act: the caller must
+     either run the Mark-All-Unmarked-Absent flow as part of the close
+     (markRemainingAbsent) or explicitly confirm closing as-is. */
+  if (unmarked.length && !b.markRemainingAbsent && !b.confirm) {
+    return res.status(400).json({
+      ok: false, needsConfirmation: true, unmarked: unmarked.length,
+      error: `${unmarked.length} student(s) are not marked yet. Confirm closing — either mark them Absent as part of this close, or close the lecture leaving them unmarked.`,
+    });
+  }
+  let markedAbsent = 0;
+  if (unmarked.length && b.markRemainingAbsent) {
+    for (const st of unmarked) {
+      const { inserted } = await records.insertAttendance({
+        id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: st.id, status: 'Absent', markedBy: lecture.teacherId,
+      });
+      if (inserted) markedAbsent++;
+    }
+    if (markedAbsent) {
+      await addAudit({
+        type: 'mark-all-absent', ...auditActor(req),
+        lectureId: lecture.id, ...lectureSnapshot(lecture), count: markedAbsent,
+        reason: `Lecture closed — ${markedAbsent} unmarked student(s) marked Absent`,
+      });
+    }
+  }
+  const recs = await records.attendanceForLecture(lecture.id);
+  const byStudent = new Map(recs.map((r) => [r.studentId, r.status]));
+  const counts = { present: 0, late: 0, absent: 0, leave: 0, notMarked: 0, total: roster.length };
+  roster.forEach((s) => {
+    const st = byStudent.get(s.id);
+    if (st === 'Present') counts.present++;
+    else if (st === 'Late') counts.late++;
+    else if (st === 'Absent') counts.absent++;
+    else if (st === 'Leave') counts.leave++;
+    else counts.notMarked++;
+  });
+  const updated = await records.updateLecture(lecture.id, {
+    status: 'Closed', closedBy: req.actor.id, closedByName: req.actor.name,
+    closedAt: new Date().toISOString(), closeSummary: counts,
+  });
+  await addAudit({
+    type: 'lecture-close', ...auditActor(req),
+    lectureId: lecture.id, ...lectureSnapshot(lecture), count: counts.total,
+    reason: `Lecture closed: ${lecture.subject} (${lecture.date}) — Present ${counts.present}, Late ${counts.late}, Absent ${counts.absent}, Leave ${counts.leave}, Not Marked ${counts.notMarked}`,
+  });
+  store.persist();
+  res.json({ ok: true, lecture: updated, counts, markedAbsent });
+}));
+
+app.post('/api/lectures/:id/cancel', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const lecture = await records.getLectureById(req.params.id);
+  if (!lecture) return res.status(404).json({ ok: false, error: 'Lecture not found' });
+  const reason = String((req.body || {}).reason || '').trim();
+  if (!reason) return res.status(400).json({ ok: false, error: 'A reason is required to cancel a lecture.' });
+  const status = lectureStatus(lecture);
+  if (status === 'Closed') return res.status(409).json({ ok: false, error: 'A closed lecture cannot be cancelled.' });
+  if (status === 'Cancelled') return res.status(409).json({ ok: false, error: 'Lecture already cancelled.' });
+  const updated = await records.updateLecture(lecture.id, {
+    status: 'Cancelled', cancelReason: reason, cancelledBy: req.actor.id, cancelledAt: new Date().toISOString(),
+  });
+  await addAudit({
+    type: 'lecture-cancel', ...auditActor(req),
+    lectureId: lecture.id, ...lectureSnapshot(lecture), reason,
+  });
+  store.persist();
+  res.json({ ok: true, lecture: updated });
+}));
+
+app.post('/api/lectures/:id/reopen', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const lecture = await records.getLectureById(req.params.id);
+  if (!lecture) return res.status(404).json({ ok: false, error: 'Lecture not found' });
+  const reason = String((req.body || {}).reason || '').trim();
+  if (!reason) return res.status(400).json({ ok: false, error: 'A reason is required to reopen a closed lecture.' });
+  const status = lectureStatus(lecture);
+  if (status === 'Open') return res.status(409).json({ ok: false, error: 'Lecture is already open.' });
+  if (status === 'Scheduled') return res.status(409).json({ ok: false, error: 'This lecture has not been held yet — open it instead of reopening.' });
+  if (status === 'Cancelled') return res.status(409).json({ ok: false, error: 'A cancelled lecture cannot be reopened.' });
+  const history = [...(Array.isArray(lecture.reopenHistory) ? lecture.reopenHistory : []),
+    { by: req.actor.id, byName: req.actor.name, at: new Date().toISOString(), reason, previousClosedAt: lecture.closedAt || null }];
+  const updated = await records.updateLecture(lecture.id, {
+    status: 'Open', reopenHistory: history, reopenedBy: req.actor.id, reopenedAt: new Date().toISOString(),
+  });
+  await addAudit({
+    type: 'lecture-reopen', ...auditActor(req),
+    lectureId: lecture.id, ...lectureSnapshot(lecture), reason,
+  });
+  store.persist();
+  res.json({ ok: true, lecture: updated });
+}));
+
 /* ----------------------------- Lectures ----------------------------- */
 
 function approvedLeaveCovers(studentId, date) {
@@ -1039,6 +1464,7 @@ function approvedLeaveCovers(studentId, date) {
    APPROVED leave for that date immediately get their Leave record — the
    approval may have happened before the lecture was ever opened. */
 async function backfillLeaveForLecture(lecture) {
+  if (!lecture || lectureStatus(lecture) === 'Cancelled') return;
   const eligible = db().students.filter(
     (x) => x.department === lecture.department && x.session === lecture.session && x.shift === lecture.shift && isActive(x)
   );
@@ -1063,6 +1489,11 @@ async function findOrCreateLecture({ date, department, session, shift, subject, 
     id: `LEC-${++db().counters.lecture}`,
     date, department, session, shift, subject,
     teacherId, teacherName: t ? t.name : '',
+    /* Phase 4: an ad-hoc ("instant") lecture — created already Open by
+       the marking flow itself, with no timetable origin. */
+    timetableId: null, startTime: null, endTime: null, room: null,
+    status: 'Open', openedBy: teacherId, openedAt: new Date().toISOString(),
+    closedBy: null, closedAt: null, closeSummary: null, cancelReason: null, reopenHistory: [],
   };
   const { lecture, created } = await records.createLecture(doc);
   if (created) await backfillLeaveForLecture(lecture);
@@ -1080,6 +1511,57 @@ async function rosterFor(lecture) {
     });
 }
 
+/* Phase 4: resolve the EXISTING lecture a marking request applies to
+   (never creates one). With a lectureId the lecture must exist, belong
+   to the marking teacher, and sit inside his assigned scopes. Without
+   one, the lecture is found by its composite key after the usual
+   assignment check on the request's own scope fields. Returns
+   { lecture } (null when none exists yet) or { failed: true } after
+   sending an error response. */
+async function findMarkingLecture(req, res, b, teacherId) {
+  if (b.lectureId) {
+    const lecture = await records.getLectureById(String(b.lectureId));
+    if (!lecture) { res.status(404).json({ ok: false, error: 'Lecture not found' }); return { failed: true }; }
+    if (lecture.teacherId !== teacherId) {
+      res.status(403).json({ ok: false, error: 'This lecture belongs to another teacher.' });
+      return { failed: true };
+    }
+    if (!requireTeacherScope(req, res, { department: lecture.department, session: lecture.session, shift: lecture.shift, subject: lecture.subject })) return { failed: true };
+    return { lecture };
+  }
+  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return { failed: true };
+  const lecture = await records.findLectureByKey({
+    date: b.date || todayStr(), department: b.department, session: b.session, shift: b.shift, subject: b.subject, teacherId,
+  });
+  return { lecture: lecture || null };
+}
+
+/* Create the ad-hoc ("instant") lecture for a marking request that has
+   no lecture yet. Gated by the teacher's canCreateLectures toggle
+   (Phase 4) — the Super Admin, marking on a teacher's behalf, is never
+   toggled. The lecture is born Open (the teacher is holding it now). */
+async function createInstantLecture(req, res, b, teacherId) {
+  if (req.actor.role === 'teacher' && !actorCan(req, 'canCreateLectures')) {
+    res.status(403).json({ ok: false, error: 'Creating lectures directly is switched off for your account — mark attendance from a scheduled lecture in My Lectures, or ask the Super Admin.' });
+    return null;
+  }
+  return findOrCreateLecture({
+    date: b.date || todayStr(), department: b.department, session: b.session, shift: b.shift, subject: b.subject, teacherId,
+  });
+}
+
+/* The lifecycle gate shared by scan / mark-all-absent (and the
+   new-record path of /mark): attendance is accepted only while the
+   lecture is Open. Returns true when marking may proceed. */
+function requireLectureOpen(res, lecture) {
+  const status = lectureStatus(lecture);
+  if (status === 'Open') return true;
+  if (status === 'Scheduled') res.status(409).json({ ok: false, error: 'Lecture is not open — open the lecture before marking attendance.' });
+  else if (status === 'Closed') res.status(409).json({ ok: false, error: 'Lecture closed — attendance can no longer be marked.' });
+  else res.status(409).json({ ok: false, error: 'Lecture cancelled — attendance cannot be marked.' });
+  return false;
+}
+
 /* Roster rows never carry password material; teachers additionally
    never receive GC Roll numbers (an activation-time identity proof). */
 async function scopeRosterForActor(lecture, actorRole) {
@@ -1091,9 +1573,21 @@ async function scopeRosterForActor(lecture, actorRole) {
 // Roster for one lecture (teacher selects Department + Session + Shift + Subject).
 app.post('/api/lectures/roster', ah(async (req, res) => {
   if (!requireStaff(req, res)) return;
+  const b = req.body || {};
+  /* Phase 4: opening a specific lecture (from My Lectures) — the
+     lecture's own scope drives the assignment check, and the response
+     carries its lifecycle status so the marking screen can gate its
+     controls. Viewing a roster never changes the lecture. */
+  if (b.lectureId) {
+    const lecture = await records.getLectureById(String(b.lectureId));
+    if (!lecture) return res.status(404).json({ ok: false, error: 'Lecture not found' });
+    if (req.actor.role === 'teacher' && lecture.teacherId !== req.actor.id)
+      return res.status(403).json({ ok: false, error: 'This lecture belongs to another teacher.' });
+    if (!requireTeacherScope(req, res, { department: lecture.department, session: lecture.session, shift: lecture.shift, subject: lecture.subject })) return;
+    return res.json({ ok: true, lecture, roster: await scopeRosterForActor(lecture, req.actor.role) });
+  }
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
-  const b = req.body || {};
   /* GAP-006: a teacher opens only lectures in his assigned scopes. */
   if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return;
   const date = b.date || todayStr();
@@ -1113,28 +1607,48 @@ app.post('/api/attendance/mark', ah(async (req, res) => {
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
   const b = req.body || {};
-  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return;
+  /* Phase 4: resolve the lecture first (by id or composite key) — the
+     student/class checks run against the lecture's own scope, and a
+     NEW instant lecture is created only after every check passes. */
+  const found = await findMarkingLecture(req, res, b, teacherId);
+  if (found.failed) return;
+  let lecture = found.lecture;
   const student = studentById(b.studentId);
   if (!student) return res.status(404).json({ ok: false, error: 'Student not found' });
   if (!isActive(student))
     return res.status(400).json({ ok: false, error: `${student.name} is deactivated and cannot be marked. Ask the Super Admin to reactivate the student first.` });
-  if (student.department !== b.department || student.session !== b.session || student.shift !== b.shift)
+  const scopeOf = lecture || b;
+  if (student.department !== scopeOf.department || student.session !== scopeOf.session || student.shift !== scopeOf.shift)
     return res.status(400).json({ ok: false, error: 'This student is not in the selected class (Department + Session + Shift)' });
   const newStatus = b.status || 'Present';
   if (!MARK_STATUSES.includes(newStatus))
     return res.status(400).json({ ok: false, error: `Invalid attendance status "${newStatus}" — use Present, Late or Absent.` });
-  const lecture = await findOrCreateLecture({
-    date: b.date || todayStr(), department: b.department, session: b.session,
-    shift: b.shift, subject: b.subject, teacherId,
-  });
+  if (!lecture) {
+    lecture = await createInstantLecture(req, res, b, teacherId);
+    if (!lecture) return;
+  }
+  const status = lectureStatus(lecture);
   const existing = await records.findAttendance(lecture.id, student.id);
+  /* Lifecycle gate (Phase 4): a Scheduled lecture must be opened first;
+     a Cancelled lecture never takes attendance; a Closed lecture takes
+     no NEW marks — only the correction of an existing record, and only
+     by the Super Admin or the lecture's assigned teacher (which the
+     resolution above has already enforced: a teacher reaches this
+     point only for his own lectures). */
+  if (status === 'Scheduled')
+    return res.status(409).json({ ok: false, error: 'Lecture is not open — open the lecture before marking attendance.' });
+  if (status === 'Cancelled')
+    return res.status(409).json({ ok: false, error: 'Lecture cancelled — attendance cannot be marked.' });
+  if (status === 'Closed' && !existing)
+    return res.status(409).json({ ok: false, error: 'Lecture closed — attendance can no longer be marked.' });
   if (existing) {
     if (existing.status === newStatus) {
       // Same status again — no second record, no change.
       return res.json({ ok: true, lecture, record: existing, studentName: student.name, alreadyMarked: true });
     }
     // Changing attendance that is already marked is a CORRECTION: a reason
-    // is required and the change is written to the audit log.
+    // is required and the change is written to the audit log. On a Closed
+    // lecture the entry is flagged as a closed-lecture correction.
     const reason = String(b.reason || '').trim();
     if (!reason)
       return res.status(400).json({ ok: false, error: 'A reason is required to change attendance that is already marked.' });
@@ -1144,6 +1658,7 @@ app.post('/api/attendance/mark', ah(async (req, res) => {
       type: 'attendance-correction', ...auditActor(req),
       studentId: student.id, studentName: student.name, collegeRoll: student.collegeRoll,
       lectureId: lecture.id, ...lectureSnapshot(lecture), oldStatus, newStatus, reason,
+      ...(status === 'Closed' ? { closedLectureCorrection: true } : {}),
     });
     store.persist();
     return res.json({ ok: true, lecture, record, studentName: student.name, corrected: true });
@@ -1172,7 +1687,9 @@ app.post('/api/attendance/scan', ah(async (req, res) => {
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
   const b = req.body || {};
-  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return;
+  const found = await findMarkingLecture(req, res, b, teacherId);
+  if (found.failed) return;
+  let lecture = found.lecture;
   let roll = String(b.roll ?? b.text ?? '').trim();
   // Tolerate cards printed with the old multi-field format: pull the roll out.
   const legacy = roll.match(/College Roll No:\s*([0-9A-Za-z-]+)/);
@@ -1182,12 +1699,17 @@ app.post('/api/attendance/scan', ah(async (req, res) => {
     return res.status(404).json({ ok: false, error: `QR code not recognised — no student with College Roll No. "${roll || '?'}" is registered. Attendance not marked.` });
   if (!isActive(student))
     return res.status(400).json({ ok: false, error: `${student.name} (College Roll ${student.collegeRoll}) is deactivated — attendance cannot be marked for this student.` });
-  if (student.department !== b.department || student.session !== b.session || student.shift !== b.shift)
+  const scopeOf = lecture || b;
+  if (student.department !== scopeOf.department || student.session !== scopeOf.session || student.shift !== scopeOf.shift)
     return res.status(400).json({ ok: false, error: `${student.name} is not in the selected class (Department + Session + Shift) — scan refused.` });
-  const lecture = await findOrCreateLecture({
-    date: b.date || todayStr(), department: b.department, session: b.session,
-    shift: b.shift, subject: b.subject, teacherId,
-  });
+  if (!lecture) {
+    lecture = await createInstantLecture(req, res, b, teacherId);
+    if (!lecture) return;
+  }
+  /* Phase 4: a scan is a mark — accepted only while the lecture is
+     Open (a scan-correction on a Closed lecture is refused too; use
+     the manual correction flow with a reason instead). */
+  if (!requireLectureOpen(res, lecture)) return;
   let rec = await records.findAttendance(lecture.id, student.id);
   if (rec && rec.status === 'Present') {
     return res.json({ ok: true, alreadyMarked: true, lecture, record: rec, studentName: student.name, message: `${student.name} is already marked present for this lecture.` });
@@ -1220,11 +1742,17 @@ app.post('/api/attendance/mark-all-absent', ah(async (req, res) => {
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
   const b = req.body || {};
-  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return;
-  const lecture = await findOrCreateLecture({
-    date: b.date || todayStr(), department: b.department, session: b.session,
-    shift: b.shift, subject: b.subject, teacherId,
-  });
+  const found = await findMarkingLecture(req, res, b, teacherId);
+  if (found.failed) return;
+  let lecture = found.lecture;
+  if (!lecture) {
+    lecture = await createInstantLecture(req, res, b, teacherId);
+    if (!lecture) return;
+  }
+  /* Phase 4: this endpoint no longer closes the lecture — closing is
+     the explicit Close action. It stays usable only while the lecture
+     is Open, exactly like every other marking operation. */
+  if (!requireLectureOpen(res, lecture)) return;
   let marked = 0;
   const roster = await rosterFor(lecture);
   for (const st of roster) {
@@ -1237,7 +1765,7 @@ app.post('/api/attendance/mark-all-absent', ah(async (req, res) => {
     await addAudit({
       type: 'mark-all-absent', ...auditActor(req),
       lectureId: lecture.id, ...lectureSnapshot(lecture), count: marked,
-      reason: `Lecture closed — ${marked} unmarked student(s) marked Absent`,
+      reason: `Mark All Unmarked Absent — ${marked} unmarked student(s) marked Absent`,
     });
   }
   store.persist();
@@ -1609,8 +2137,11 @@ app.post('/api/leaves/:id/decision', ah(async (req, res) => {
   if (decision === 'Approved') {
     const st = studentById(leave.studentId);
     if (st) {
+      /* Phase 4: Cancelled lectures are skipped entirely — a cancelled
+         lecture is not an attendance session and must never gain or
+         convert attendance records. */
       const lectures = (await records.listLectures()).filter((l) => l.department === st.department && l.session === st.session && l.shift === st.shift &&
-        l.date >= leave.fromDate && l.date <= leave.toDate);
+        l.date >= leave.fromDate && l.date <= leave.toDate && lectureStatus(l) !== 'Cancelled');
       for (const l of lectures) {
         const rec = await records.findAttendance(l.id, st.id);
         if (!rec) {

@@ -20,6 +20,7 @@ const NAV = {
     { id: 'students', tab: 'register', kind: 'student', label: 'Students', icon: 'userPlus' },
     { id: 'subjects', tab: 'register', kind: 'subject', label: 'Subjects', icon: 'book' },
     { id: 'lectures', tab: 'lectures', label: 'Lectures', icon: 'clock' },
+    { id: 'timetable', tab: 'timetable', label: 'Timetable', icon: 'calendar' },
     { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
     { id: 'leaves', tab: 'leaves', label: 'Leave Requests', icon: 'send', badge: 'pendingLeaves' },
     { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
