@@ -170,20 +170,29 @@ export function academicLists(data) {
   };
 }
 
-/* Phase 6 (owner item): cascading academic selectors. A programme
-   record may belong to a department (record.department; null/absent =
-   belongs to every department). Choosing a department filters the
-   programme list; choosing a programme limits the semester list
-   (BS-* and others → 1st–8th, ADP-* → 1st–4th). The server enforces
-   the same rules (server/src/index.js cascadeError) — these helpers
-   only keep the UI honest. When the bootstrap carries no programme
-   records, everything stays selectable (fallback constants). */
+/* Phase 6 (owner item): cascading academic selectors. Choosing a
+   department filters the programme list; choosing a programme limits
+   the semester list (BS-* and others → 1st–8th, ADP-* → 1st–4th).
+   The server enforces the same rules (server/src/index.js
+   cascadeError) — these helpers only keep the UI honest. When the
+   bootstrap carries no programme records, everything stays selectable
+   (fallback constants).
+   Phase 7 (C23, owner-reported defect): the filter is STRICT — a
+   programme record whose department is null/empty/unassigned appears
+   in NO department's list (the old "unassigned = belongs to every
+   department" fallback was wrong). Unassigned programmes remain
+   visible only in Academic Structure, where the Admin can assign
+   them a department. */
 export function programmesForDepartment(data, department) {
   const a = (data && data.academic) || null;
   const recs = Array.isArray(a && a.programmes) ? a.programmes.filter((r) => r && r.active !== false) : [];
   if (!recs.length) return academicLists(data).programmes;
   const d = String(department || '').trim().toLowerCase();
-  return recs.filter((r) => !r.department || !d || String(r.department).toLowerCase() === d).map((r) => r.name).filter(Boolean);
+  if (!d) return [];
+  return recs
+    .filter((r) => String(r.department || '').trim() && String(r.department).trim().toLowerCase() === d)
+    .map((r) => r.name)
+    .filter(Boolean);
 }
 export function semesterMaxForProgramme(programme) {
   return /^ADP/i.test(String(programme || '').trim()) ? 4 : 8;

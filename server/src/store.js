@@ -9,7 +9,7 @@
  * restarts. Any Mongo failure falls back to in-memory mode automatically.
  */
 
-const { buildSeed, seedAcademic } = require('./seed');
+const { buildSeed, seedAcademic, inferProgrammeDepartment } = require('./seed');
 const { isHashed, hashPassword } = require('./passwords');
 const sessions = require('./sessions');
 const throttle = require('./throttle');
@@ -118,6 +118,40 @@ function migrate(data) {
     data.academic = seeded.academic;
     if (!data.counters) data.counters = {};
     data.counters.academic = seeded.counter;
+    changed = true;
+  }
+  /* Phase 7 (S25) — ONE-TIME stamped migration `cascadeStrictV7`.
+     The Phase 6 cascade seeding left BS-SE under Computer Science
+     and the commerce programmes (BBA, ADP Commerce) with department
+     null — and null meant "appears under every department" in the
+     selectors (the owner's live Register-form defect). This pass
+     runs ONCE: it creates the Commerce department when commerce
+     programmes exist and none does, corrects BS-SE to Software
+     Engineering (when that department exists), and fills any other
+     null programme department by inference. The stamp guarantees it
+     never re-applies — afterwards the Super Admin's own Academic
+     Structure choices are final and are never fought. */
+  if (!data.migrations || typeof data.migrations !== 'object') data.migrations = {};
+  if (!data.migrations.cascadeStrictV7) {
+    if (data.academic && Array.isArray(data.academic.departments) && Array.isArray(data.academic.programmes)) {
+      const deptNames = () => data.academic.departments.map((d) => d.name);
+      const hasCommerceProg = data.academic.programmes.some((p) => /commerce|business|bba/i.test(String(p.name || '')));
+      if (hasCommerceProg && !deptNames().some((n) => /commerce|business/i.test(String(n)))) {
+        if (!data.counters) data.counters = {};
+        data.counters.academic = (Number.isFinite(Number(data.counters.academic)) ? Number(data.counters.academic) : 0) + 1;
+        data.academic.departments.push({ id: `DEP-${data.counters.academic}`, name: 'Commerce', active: true });
+      }
+      const names = deptNames();
+      for (const rec of data.academic.programmes) {
+        if (/[- ]SE$/i.test(String(rec.name || '')) && names.some((n) => String(n).toLowerCase() === 'software engineering')) {
+          if (rec.department !== 'Software Engineering') { rec.department = 'Software Engineering'; }
+        } else if (rec.department === null || rec.department === undefined) {
+          const inferred = inferProgrammeDepartment(rec.name, names);
+          if (inferred) rec.department = inferred;
+        }
+      }
+    }
+    data.migrations.cascadeStrictV7 = new Date().toISOString();
     changed = true;
   }
   (data.subjects || []).forEach((x) => {

@@ -2261,11 +2261,17 @@ test('phase6 add-ons: cascading rules, class promotion, subject teachers, grid d
   assert.equal(progs['BS-IT'], 'Information Technology');
   assert.equal(progs['ADP-IT'], 'Information Technology');
   assert.equal(progs['BS-CS'], 'Computer Science');
-  assert.equal(progs['BS-SE'], 'Computer Science');
+  assert.equal(progs['BS-SE'], 'Software Engineering', 'Phase 7 (S25): the Software Engineering department exists in the seed, so BS-SE belongs to it (was Computer Science under the old first-match inference)');
   assert.equal(progs['BS English'], 'English');
   assert.equal(progs['BS Mathematics'], 'Mathematics');
-  assert.equal(progs['ADP Commerce'], null, 'no Commerce department exists — unassigned (appears under all)');
-  assert.equal(progs['BBA'], null);
+  /* Phase 7 (S25) supersedes the two assertions that stood here:
+     ADP Commerce / BBA are no longer department-null — seedAcademic
+     creates the 'Commerce' department and the strict seeding assigns
+     them to it (null used to mean "appears under all", the owner's
+     live defect). The full strict mapping is asserted in the
+     'phase7 cascade strict' group below. */
+  assert.equal(progs['ADP Commerce'], 'Commerce');
+  assert.equal(progs['BBA'], 'Commerce');
 
   /* --- Cascade: server validation on student create --- */
   const mismatch = await req('POST', '/api/students', { ...ADM, body: stu({ department: 'Computer Science', program: 'BS-IT' }) });
@@ -2378,5 +2384,70 @@ test('phase6 add-ons: cascading rules, class promotion, subject teachers, grid d
   assert.equal(grid.json.timetable.length, 2, 'the grid source returns exactly the new teacher\u2019s entries');
   assert.ok(grid.json.timetable.every((e) => e.teacherId === 'T-300'), 'no other teacher\u2019s entries are mixed in');
   assert.deepEqual(grid.json.timetable.map((e) => e.day).sort(), ['Monday', 'Wednesday']);
+  await resetAll();
+});
+
+test('phase7 cascade strict + relationships: complete seeding, unassigned programmes unusable, references must resolve', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const stu = (over) => ({
+    name: 'Strict Probe', collegeRoll: '239971', gcRoll: '119971', phone: '0300-0000071',
+    department: 'Commerce', program: 'ADP Commerce', semester: '2nd', session: SCOPE.session, shift: SCOPE.shift, ...over,
+  });
+
+  /* --- Complete seeding: ZERO programmes without a department --- */
+  const acad = await req('GET', '/api/academic', ADM);
+  assert.equal(acad.status, 200);
+  const deptNames = acad.json.departments.map((d) => d.name);
+  assert.ok(deptNames.includes('Commerce'), 'a Commerce department exists (created by the strict seeding)');
+  const progs = Object.fromEntries(acad.json.programmes.map((p) => [p.name, p.department]));
+  for (const p of acad.json.programmes) {
+    assert.ok(p.department, `programme ${p.name} has a department assigned — zero unassigned programmes`);
+    assert.ok(deptNames.includes(p.department), `programme ${p.name} points at a real department record (${p.department})`);
+  }
+  assert.equal(progs['ADP Commerce'], 'Commerce');
+  assert.equal(progs['BBA'], 'Commerce');
+  assert.equal(progs['BS-IT'], 'Information Technology');
+  assert.equal(progs['BS-CS'], 'Computer Science');
+
+  /* --- ADP Commerce is a Commerce programme ONLY --- */
+  const wrongDept = await req('POST', '/api/students', { ...ADM, body: stu({ department: 'Software Engineering' }) });
+  assert.equal(wrongDept.status, 400, JSON.stringify(wrongDept.json));
+  assert.match(wrongDept.json.error, /belongs to the Commerce department/);
+  const rightDept = await req('POST', '/api/students', { ...ADM, body: stu({}) });
+  assert.equal(rightDept.status, 200, JSON.stringify(rightDept.json));
+
+  /* --- An unassigned programme can be RECORDED but never USED --- */
+  const unassigned = await req('POST', '/api/academic/programmes', { ...ADM, body: { name: 'BS Unassigned Probe', department: '' } });
+  assert.equal(unassigned.status, 200, JSON.stringify(unassigned.json));
+  assert.equal(unassigned.json.record.department, null, 'Academic Structure may hold the unassigned state');
+  const useUnassigned = await req('POST', '/api/students', { ...ADM, body: stu({ collegeRoll: '239972', gcRoll: '119972', department: 'Commerce', program: 'BS Unassigned Probe' }) });
+  assert.equal(useUnassigned.status, 400, JSON.stringify(useUnassigned.json));
+  assert.match(useUnassigned.json.error, /has no department assigned/);
+
+  /* --- S26: references must resolve to real records on write --- */
+  const ghostDept = await req('POST', '/api/academic/programmes', { ...ADM, body: { name: 'BS Ghost Probe', department: 'Nowhere' } });
+  assert.equal(ghostDept.status, 400, 'a programme cannot point at a department that does not exist');
+  assert.match(ghostDept.json.error, /not an existing active department/);
+  const ghostSubjectProg = await req('POST', '/api/academic/subjects', { ...ADM, body: { name: 'Ref Probe Subject', department: 'Information Technology', programme: 'BS-Nope' } });
+  assert.equal(ghostSubjectProg.status, 400, 'a subject cannot point at a programme that does not exist');
+  assert.match(ghostSubjectProg.json.error, /does not exist/);
+  const ghostSession = await req('POST', '/api/timetable', { ...ADM, body: { ...TT_BASE(), session: '1999-2003' } });
+  assert.equal(ghostSession.status, 400, JSON.stringify(ghostSession.json));
+  assert.match(ghostSession.json.error, /not an existing active session/);
+  const ghostAssign = await req('POST', '/api/teachers', { ...ADM, body: { name: 'Ghost Assign', teacherId: 'T-399', department: 'Information Technology', shift: 'Evening', password: 'Ghost#399', assignments: [{ department: 'No Such Department', session: '2023-2027', shift: 'Evening', subjects: [] }] } });
+  assert.equal(ghostAssign.status, 400, 'an assignment cannot name a department that does not exist');
+  assert.match(ghostAssign.json.error, /does not exist/);
+
+  /* --- A deactivated parent cannot receive new children --- */
+  const tempDept = await req('POST', '/api/academic/departments', { ...ADM, body: { name: 'Temp Dept Probe' } });
+  assert.equal(tempDept.status, 200, JSON.stringify(tempDept.json));
+  const tempProg = await req('POST', '/api/academic/programmes', { ...ADM, body: { name: 'BS Temp Probe', department: 'Temp Dept Probe' } });
+  assert.equal(tempProg.status, 200, JSON.stringify(tempProg.json));
+  const deactivate = await req('POST', `/api/academic/departments/${tempDept.json.record.id}/deactivate`, { ...ADM, body: {} });
+  assert.equal(deactivate.status, 200, JSON.stringify(deactivate.json));
+  const childOfInactive = await req('POST', '/api/students', { ...ADM, body: stu({ collegeRoll: '239973', gcRoll: '119973', department: 'Temp Dept Probe', program: 'BS Temp Probe' }) });
+  assert.equal(childOfInactive.status, 400, 'a student cannot be saved under a deactivated department');
+  assert.match(childOfInactive.json.error, /not an existing active department/);
   await resetAll();
 });

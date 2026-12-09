@@ -47,10 +47,23 @@ function inferProgrammeDepartment(name, departmentNames) {
   const depts = (departmentNames || []).map((d) => String(d));
   const pick = (...cands) => depts.find((d) => cands.some((c) => d.toLowerCase() === c.toLowerCase())) || null;
   if (/[- ]IT$/i.test(n) || /^IT$/i.test(n)) return pick('Information Technology');
-  if (/[- ](CS|SE)$/i.test(n)) return pick('Computer Science');
+  /* Phase 7 (S25, owner defect): BS-SE belongs to Software
+     Engineering when that department exists — it was wrongly folded
+     into Computer Science, and commerce programmes were left with
+     department null, which made them appear under EVERY department
+     in the cascading selectors. */
+  if (/[- ]SE$/i.test(n)) {
+    /* Candidate order matters here (pick() scans departments in
+       list order, and Computer Science precedes Software
+       Engineering) — try Software Engineering FIRST. */
+    return pick('Software Engineering') || pick('Computer Science');
+  }
+  if (/[- ]CS$/i.test(n)) return pick('Computer Science');
   if (/english/i.test(n)) return pick('English');
   if (/math/i.test(n)) return pick('Mathematics');
-  if (/commerce|business|bba/i.test(n)) return pick('Commerce', 'Business', 'Business Administration', 'Commerce/Business');
+  if (/commerce|business|bba/i.test(n)) {
+    return depts.find((d) => /commerce/i.test(d)) || depts.find((d) => /business/i.test(d)) || pick('Commerce');
+  }
   return null;
 }
 
@@ -78,6 +91,15 @@ function seedAcademic(data) {
       ...(data.students || []).map((x) => x.semester)]],
   ];
   const departmentNames = [...new Set(kinds[0][2].map((v) => String(v == null ? '' : v).trim()).filter(Boolean))];
+  /* Phase 7 (S25): if any programme is a commerce/business one and
+     no Commerce/Business department exists, the 'Commerce'
+     department is created (as a normal active academic record) so
+     those programmes have a real home instead of department null. */
+  const programmeNames = [...new Set(kinds[1][2].map((v) => String(v == null ? '' : v).trim()).filter(Boolean))];
+  if (programmeNames.some((n) => /commerce|business|bba/i.test(n)) && !departmentNames.some((n) => /commerce|business/i.test(n))) {
+    kinds[0][2].push('Commerce');
+    departmentNames.push('Commerce');
+  }
   for (const [kind, prefix, values] of kinds) {
     if (!Array.isArray(academic[kind])) { academic[kind] = []; changed = true; }
     const have = new Set(academic[kind].map((r) => String(r.name || '').toLowerCase()));

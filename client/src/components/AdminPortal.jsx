@@ -498,9 +498,12 @@ function AcademicStructure({ data, refresh }) {
             </>
           )}
           {kind === 'programmes' && (
-            <div><label>Department (blank = all departments)</label>
+            <div><label>Department</label>
               <select value={form.department} onChange={(e) => set('department', e.target.value)}>
-                <option value="">—</option>
+                {/* Phase 7 (C23): this explicit empty choice exists ONLY
+                    here — an unassigned programme shows in no form
+                    dropdown until the Admin assigns it a department. */}
+                <option value="">— No department —</option>
                 {lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}
               </select></div>
           )}
@@ -529,7 +532,7 @@ function AcademicStructure({ data, refresh }) {
                 : (() => { const t = teacherById(r.teacherId); return t
                     ? (t.active === false ? <span className="chip absent">{t.name} — deactivated</span> : <span>{t.name} ({t.teacherId})</span>)
                     : <span className="chip absent">Unknown teacher ({r.teacherId})</span>; })()}</td></>}
-            {kind === 'programmes' && <td>{r.department || '—'}</td>}
+            {kind === 'programmes' && <td>{r.department || <span className="chip warn">No department assigned</span>}</td>}
             <td>{r.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               <button type="button" className="btn small" onClick={() => startEdit(r)}>Edit</button>
@@ -598,7 +601,7 @@ function TimetableManager({ data }) {
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(null); // null | 'new' | entry id
   const blank = () => ({
-    department: lists.departments[0] || '', programme: programmesForDepartment(data, lists.departments[0])[0] || 'BS-IT',
+    department: lists.departments[0] || '', programme: programmesForDepartment(data, lists.departments[0])[0] || '',
     session: lists.sessions[0] || '', semester: SEMESTER_VALUES[0], shift: SHIFTS[0],
     subject: subjectNames[0] || '', teacherId: teachers[0] ? teachers[0].teacherId : '',
     day: 'Monday', startTime: '09:00', endTime: '10:00', room: '',

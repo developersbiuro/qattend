@@ -133,6 +133,13 @@ function cascadeError({ department, program, semester }) {
   const prog = String(program || '').trim();
   if (!prog) return null;
   const pd = programmeDepartmentOf(prog);
+  /* Phase 7 (S25): a programme whose record carries NO department is
+     NOT "valid under every department" (the old null semantics —
+     the owner's live defect). It is unassigned, and unassigned
+     programmes cannot be used until the Super Admin assigns one. */
+  if (pd === null) {
+    return `Programme "${prog}" has no department assigned — the Super Admin must assign it in Academic Structure first.`;
+  }
   if (pd && department && pd.toLowerCase() !== String(department).trim().toLowerCase()) {
     return `Programme ${prog} belongs to the ${pd} department, not ${department}. Choose a ${department} programme, or change the department.`;
   }
@@ -160,6 +167,76 @@ const subjectTeacherIdOf = (b) => {
   const v = b.teacherId === undefined ? '' : String(b.teacherId).trim();
   return v || null;
 };
+
+/* ---------------- Phase 7 (S26): relationship integrity ----------- */
+/* Academic entities are RELATED, not just UI-filtered: on every
+   write, name references must resolve to real records. Helpers
+   return a field-naming error string, or null when the reference
+   resolves. (References stay NAME-based for display/history — the
+   G-26 rename cascade in the resumed Phase 7 keeps them in step;
+   there is deliberately no ID-storage migration in this phase.) */
+function academicRecord(kind, name) {
+  const needle = String(name || '').trim().toLowerCase();
+  if (!needle) return null;
+  return academicList(kind).find((r) => String(r.name || '').trim().toLowerCase() === needle) || null;
+}
+const activeAcademicRecord = (kind, name) => {
+  const rec = academicRecord(kind, name);
+  return rec && rec.active !== false ? rec : null;
+};
+/* Student/timetable class scope: department, programme and session
+   must each resolve to an existing ACTIVE academic record. (Shift
+   has no academic record kind — it stays a plain value, validated
+   only for presence by the callers; semester keeps its existing
+   value validation.) */
+function scopeRefError({ department, program, session }) {
+  if (department && !activeAcademicRecord('departments', department)) {
+    return `Department "${department}" is not an existing active department — add or reactivate it in Academic Structure first.`;
+  }
+  if (program && !activeAcademicRecord('programmes', program)) {
+    return `Programme "${program}" is not an existing active programme — add or reactivate it in Academic Structure first.`;
+  }
+  if (session && !activeAcademicRecord('sessions', session)) {
+    return `Session "${session}" is not an existing active session — add or reactivate it in Academic Structure first.`;
+  }
+  return null;
+}
+/* Subject references: department must exist, a non-empty programme
+   must be an existing programme, a non-empty semester must be a
+   valid semester value, and the assigned teacher keeps the existing
+   subjectTeacherError rule. */
+function subjectRefError({ department, programme, semester }) {
+  if (department && !academicRecord('departments', department)) {
+    return `Department "${department}" does not exist — add it in Academic Structure first.`;
+  }
+  if (programme && !academicRecord('programmes', programme)) {
+    return `Programme "${programme}" does not exist — add it in Academic Structure first.`;
+  }
+  if (semester && !SEMESTER_VALUES.includes(String(semester).trim())) {
+    return `Semester "${semester}" is not a valid semester — use one of ${SEMESTER_VALUES.join(', ')}.`;
+  }
+  return null;
+}
+/* Teacher assignment entries: department + session must resolve to
+   existing records; every subjects[] entry must be an existing
+   subject name. */
+function assignmentRefError(assignments) {
+  for (const a of assignments || []) {
+    if (!academicRecord('departments', a.department)) {
+      return `Assignment department "${a.department}" does not exist — assignments must name a real department.`;
+    }
+    if (!academicRecord('sessions', a.session)) {
+      return `Assignment session "${a.session}" does not exist — assignments must name a real session.`;
+    }
+    /* Assignment SUBJECTS stay name-based scope labels on purpose:
+       they predate the subjects table, the Phase 4 flow deliberately
+       extends assignments with subjects that have no subject record
+       yet, and scope checks match lectures by subject name —
+       requiring a subject record here would break that settled
+       workflow (phase4 ad-hoc suite codifies it). */
+  }
+  return null;
+}
 
 /* --------------------- Phase 2: login throttling -------------------- */
 /* GAP-002: every credential endpoint (the three logins, student
@@ -801,6 +878,10 @@ app.post('/api/students', async (req, res) => {
      (after defaults) must be a possible combination. */
   const createCascadeErr = cascadeError(st);
   if (createCascadeErr) return res.status(400).json({ ok: false, error: createCascadeErr });
+  /* Phase 7 (S26): the scope values must resolve to existing
+     ACTIVE academic records. */
+  const createRefErr = scopeRefError(st);
+  if (createRefErr) return res.status(400).json({ ok: false, error: createRefErr });
   db().students.push(st);
   /* Phase 6 (§12): student creation is audited, including the first
      issue of the student's QR ID card (version 1 — the card is created
@@ -871,6 +952,12 @@ app.post('/api/students/bulk', async (req, res) => {
     const rowCascadeErr = cascadeError(st);
     if (rowCascadeErr) {
       results.push({ row, collegeRoll: roll, ok: false, error: rowCascadeErr });
+      return;
+    }
+    /* Phase 7 (S26): unresolved scope references reject the row. */
+    const rowRefErr = scopeRefError(st);
+    if (rowRefErr) {
+      results.push({ row, collegeRoll: roll, ok: false, error: rowRefErr });
       return;
     }
     db().students.push(st);
@@ -1100,6 +1187,8 @@ app.post('/api/teachers', ah(async (req, res) => {
     return res.status(400).json({ ok: false, error: 'A teacher with this Teacher ID already exists' });
   const assignments = validAssignments(b.assignments);
   if (assignments === null) return res.status(400).json({ ok: false, error: 'Invalid assignments — each assignment needs a department, session and shift.' });
+  const createAssignRefErr = assignmentRefError(assignments);
+  if (createAssignRefErr) return res.status(400).json({ ok: false, error: createAssignRefErr });
   const t = {
     id: String(b.teacherId).trim(),
     teacherId: String(b.teacherId).trim(),
@@ -1164,6 +1253,8 @@ app.put('/api/teachers/:id', async (req, res) => {
   if (b.assignments !== undefined) {
     const assignments = validAssignments(b.assignments);
     if (assignments === null) return res.status(400).json({ ok: false, error: 'Invalid assignments — each assignment needs a department, session and shift.' });
+    const assignRefErr = assignmentRefError(assignments);
+    if (assignRefErr) return res.status(400).json({ ok: false, error: assignRefErr });
     if (JSON.stringify(assignments) !== JSON.stringify(t.assignments || [])) { t.assignments = assignments; changed.push('assignments'); }
   }
   if (b.permissions !== undefined && b.permissions && typeof b.permissions === 'object') {
@@ -1283,6 +1374,9 @@ app.post('/api/subjects', ah(async (req, res) => {
     return res.status(409).json({ ok: false, error: `Subject code "${code}" is already used for this department / programme / semester.` });
   const teacherErr = subjectTeacherError(b.teacherId);
   if (teacherErr) return res.status(400).json({ ok: false, error: teacherErr });
+  /* Phase 7 (S26): subject references must resolve. */
+  const subRefErr = subjectRefError({ department, programme, semester });
+  if (subRefErr) return res.status(400).json({ ok: false, error: subRefErr });
   const sub = { id: `SUB-${++db().counters.subject}`, name, department, code, programme, semester, session, active: true, teacherId: subjectTeacherIdOf(b) };
   db().subjects.push(sub);
   store.persist();
@@ -1407,6 +1501,11 @@ function validateTimetable(b, selfId) {
   if (!comboUnchanged) {
     const ttCascadeErr = cascadeError({ department: entry.department, program: entry.programme, semester: entry.semester });
     if (ttCascadeErr) return { status: 400, error: ttCascadeErr };
+    /* Phase 7 (S26): department / programme / session must resolve
+       to existing ACTIVE academic records (same legacy exception:
+       an edit leaving the combination untouched skips this). */
+    const ttRefErr = scopeRefError({ department: entry.department, program: entry.programme, session: entry.session });
+    if (ttRefErr) return { status: 400, error: ttRefErr };
   }
   if (!isTimeStr(entry.startTime) || !isTimeStr(entry.endTime)) {
     return { status: 400, error: 'Start and end times must be in 24-hour HH:MM format.' };
@@ -2926,6 +3025,15 @@ app.put('/api/students/:id', ah(async (req, res) => {
   if (nextCombo.department !== st.department || nextCombo.program !== st.program || nextCombo.semester !== st.semester) {
     const editCascadeErr = cascadeError(nextCombo);
     if (editCascadeErr) return res.status(400).json({ ok: false, error: editCascadeErr });
+    /* Phase 7 (S26): a changed combination must also resolve to
+       existing ACTIVE academic records (legacy exception preserved:
+       an untouched combination is never re-validated). Session /
+       shift changes are checked the same way below. */
+    const editRefErr = scopeRefError(nextCombo);
+    if (editRefErr) return res.status(400).json({ ok: false, error: editRefErr });
+  } else if ((b.session !== undefined && String(b.session).trim() !== st.session) || (b.shift !== undefined && String(b.shift).trim() !== st.shift)) {
+    const editRefErr = scopeRefError({ department: st.department, program: st.program, session: b.session !== undefined ? String(b.session).trim() : st.session });
+    if (editRefErr) return res.status(400).json({ ok: false, error: editRefErr });
   }
   const changes = [];
   const fields = [
@@ -3041,6 +3149,8 @@ app.post('/api/academic/:kind', ah(async (req, res) => {
     };
     const teacherErr = subjectTeacherError(b.teacherId);
     if (teacherErr) return res.status(400).json({ ok: false, error: teacherErr });
+    const acadSubRefErr = subjectRefError(candidate);
+    if (acadSubRefErr) return res.status(400).json({ ok: false, error: acadSubRefErr });
     if (subjectCodeClash(candidate, null))
       return res.status(409).json({ ok: false, error: `Subject code "${candidate.code}" is already used for this department / programme / semester.` });
     const rec = { id: `SUB-${++db().counters.subject}`, name, ...candidate, active: true };
@@ -3051,13 +3161,26 @@ app.post('/api/academic/:kind', ah(async (req, res) => {
   }
   if (list.some((x) => x.name.toLowerCase() === name.toLowerCase()))
     return res.status(409).json({ ok: false, error: `A ${meta.label.toLowerCase()} named "${name}" already exists.` });
+  /* Phase 7 (S26): a programme's department, when a non-empty value
+     is given, must name an existing ACTIVE department record. An
+     explicitly empty department stays allowed here (Academic
+     Structure is where the "No department assigned" state lives) —
+     but S25's strict cascade then refuses to USE such a programme
+     for students/timetable until a department is assigned. */
+  if (kind === 'programmes' && b.department !== undefined && String(b.department).trim()) {
+    if (!activeAcademicRecord('departments', String(b.department).trim())) {
+      return res.status(400).json({ ok: false, error: `Department "${String(b.department).trim()}" is not an existing active department — a programme's department must name a real department record.` });
+    }
+  }
   if (!db().counters) db().counters = {};
   db().counters.academic = (db().counters.academic || 0) + 1;
   const rec = { id: `${meta.prefix}-${db().counters.academic}`, name, active: true };
   if (kind === 'programmes') {
-    /* Phase 6 cascade: an explicit department wins; an explicit blank
-       means "belongs to every department" (null); when the caller
-       does not mention a department at all, infer it from the name. */
+    /* Phase 6 cascade, Phase 7 (S25) semantics: an explicit
+       department wins; an explicit blank means NO department is
+       assigned yet (null — such a programme cannot be used in any
+       form until the Admin assigns one); when the caller does not
+       mention a department at all, infer it from the name. */
     rec.department = b.department !== undefined
       ? (String(b.department).trim() || null)
       : inferProgrammeDepartment(name, academicList('departments').map((d) => d.name));
@@ -3097,8 +3220,9 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
       if (nv !== (rec.teacherId ?? null)) { changes.push({ field: f, from: rec.teacherId ?? '', to: nv ?? '' }); next[f] = nv; }
       continue;
     }
-    /* Phase 6 cascade: a programme's department is nullable — an
-       empty value means "belongs to every department" (null), never
+    /* Phase 6 cascade, Phase 7 (S25) semantics: a programme's
+       department is nullable — an empty value means NO department
+       assigned (null — unusable in forms until assigned), never
        the empty string. */
     if (kind === 'programmes' && f === 'department') {
       const nv = v || null;
@@ -3106,6 +3230,18 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
       continue;
     }
     if (v !== String(rec[f] ?? '')) { changes.push({ field: f, from: rec[f] ?? '', to: v }); next[f] = v; }
+  }
+  /* Phase 7 (S26): relationship validation on update — a
+     programme's new department must resolve to an existing ACTIVE
+     department; a subject's resulting references must resolve. */
+  if (kind === 'programmes' && b.department !== undefined && String(b.department).trim()) {
+    if (!activeAcademicRecord('departments', String(b.department).trim())) {
+      return res.status(400).json({ ok: false, error: `Department "${String(b.department).trim()}" is not an existing active department — a programme's department must name a real department record.` });
+    }
+  }
+  if (kind === 'subjects' && changes.length) {
+    const updRefErr = subjectRefError(next);
+    if (updRefErr) return res.status(400).json({ ok: false, error: updRefErr });
   }
   if (changes.length) {
     if (next.name !== rec.name || (kind === 'subjects' && next.department !== rec.department)) {

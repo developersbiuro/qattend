@@ -591,7 +591,15 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
      are always in the lists, so a record with a legacy combination
      still loads untouched — a reset happens only when the user
      actually changes the department or programme. */
-  const programOptions = [...new Set([...programmesForDepartment(data, form.department), student.program].filter(Boolean))];
+  /* Phase 7 (C23): STRICT programme list — a programme with no
+     department assigned is offered in NO dropdown. A legacy record
+     whose stored programme is unassigned (or belongs to another
+     department) keeps the form loadable: the stored value is shown
+     as a disabled current-value option with a note, never silently
+     dropped and never offered as a fresh choice. */
+  const strictProgramOptions = programmesForDepartment(data, form.department);
+  const legacyProgram = student.program && !strictProgramOptions.includes(student.program) ? student.program : null;
+  const programOptions = strictProgramOptions;
   const sessionOptions = [...new Set([...lists.sessions, student.session].filter(Boolean))];
   const semesterOptions = [...new Set([...semestersForProgramme(lists.semesters, form.program), student.semester].filter(Boolean))];
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
@@ -627,7 +635,14 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
         </div>
         <div className="row">
           <ListDropdown label="Department" value={form.department} onChange={onDeptChange} options={deptOptions} />
-          <ListDropdown label="Program" value={form.program} onChange={onProgramChange} options={programOptions} />
+          <div>
+            <label>Program</label>
+            <select value={form.program} onChange={(e) => onProgramChange(e.target.value)} required>
+              {legacyProgram && <option value={legacyProgram} disabled>{legacyProgram} (current — no department assigned)</option>}
+              {programOptions.map((x) => <option key={x} value={x}>{x}</option>)}
+            </select>
+            {legacyProgram && <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>Current programme “{legacyProgram}” has no department assigned, so it is not offered in dropdowns — pick a programme above to change it, or ask the Super Admin to assign it a department in Settings → Academic Structure.</div>}
+          </div>
           <div>
             <label>Semester</label>
             <select value={form.semester} onChange={(e) => set('semester', e.target.value)} required>
@@ -690,7 +705,10 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
   /* Phase 6 cascade: the programme list follows the department being
      picked, and the semester list follows the programme (ADP → 1st–4th).
      Changing a parent resets a child that is no longer valid. */
-  const programOptions = useMemo(() => [...new Set([...programmesForDepartment(data, form.department), form.program].filter(Boolean))], [data, form.department, form.program]);
+  /* Phase 7 (C23): STRICT programme list — programmes with no
+     department assigned appear in no form dropdown (the current
+     form value is NOT appended back in). */
+  const programOptions = useMemo(() => programmesForDepartment(data, form.department), [data, form.department]);
   const sessionOptions = useMemo(() => [...new Set([...academicLists(data).sessions, ...data.students.map((s) => s.session)])], [data]);
   const allSemesters = useMemo(() => [...new Set([...academicLists(data).semesters, ...data.students.map((s) => s.semester).filter(Boolean)])], [data]);
   const semesterOptions = useMemo(() => semestersForProgramme(allSemesters, form.program), [allSemesters, form.program]);
