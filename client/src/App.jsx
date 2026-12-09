@@ -5,7 +5,7 @@ import TeacherPortal from './components/TeacherPortal.jsx';
 import AdminPortal from './components/AdminPortal.jsx';
 import StudentPortal from './components/StudentPortal.jsx';
 import { I } from './components/Dashboard.jsx';
-import { ROLLSYNC_MARK } from './assets/rollsyncMark.js';
+import { ROLLSYNC_LOGO } from './assets/rollsyncLogo.js';
 import { COLLEGE_BUILDING } from './assets/collegeBuilding.js';
 
 const KEY = 'qattend_session';
@@ -181,9 +181,11 @@ export default function App() {
       {drawer && <div className="drawer-overlay no-print" onClick={() => setDrawer(false)} />}
       <aside className={`sidebar no-print ${drawer ? 'open' : ''}`}>
         <div className="side-head">
-          <div className="side-crest"><img src={ROLLSYNC_MARK} alt="RollSync logo" /></div>
-          <div className="side-brand">Roll<span>Sync</span></div>
-          <div className="side-tag">College Smart<br />Attendance System</div>
+          {/* Phase 8 (owner's instruction): the FULL logo lockup on a
+              light panel — the artwork carries the name + tagline
+              itself, so the old mark-only crest and the HTML
+              wordmark/subtitle are gone. */}
+          <div className="side-logo-card"><img src={ROLLSYNC_LOGO} alt="RollSync — Smart University Attendance System" /></div>
         </div>
         <nav className="side-nav">
           {items.map((item) => (
