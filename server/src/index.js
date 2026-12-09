@@ -346,6 +346,22 @@ async function addAudit(entry) {
 const lectureSnapshot = (lec) => (lec ? { subject: lec.subject, date: lec.date, teacherName: lec.teacherName || '' } : {});
 const auditActor = (req) => ({ actorRole: req.actor.role, actorId: req.actor.id, actorName: req.actor.name });
 
+/* Phase 6 (§12 full coverage): authentication events are audited too —
+   successful AND failed logins for every role, plus logouts. The entry
+   carries the role and the identifier that was presented (Teacher ID /
+   Admin ID / College Roll) and a plain outcome reason — NEVER the
+   password or any credential material. Best-effort by design: an audit
+   write must never break a login, so failures are swallowed. */
+async function auditAuth(type, role, identifier, name, reason) {
+  try {
+    await addAudit({
+      type, actorRole: role, actorId: identifier || '', actorName: name || '',
+      reason: reason || '',
+    });
+    store.persist();
+  } catch { /* audit is evidence, not a login dependency */ }
+}
+
 function defaulterThreshold() {
   const t = Number(db().settings && db().settings.defaulterThreshold);
   return Number.isFinite(t) && t > 0 ? t : 75;
@@ -452,12 +468,15 @@ app.post(['/api/auth/teacher-login', '/api/auth/teacher/login'], async (req, res
   const t = db().teachers.find((x) => x.teacherId === id);
   if (!t || !verifyPassword(password, t.password)) {
     await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
+    await auditAuth('login-failed', 'teacher', id, t ? t.name : '', 'Failed teacher login — invalid Teacher ID or password');
     return res.status(401).json({ ok: false, error: 'Invalid Teacher ID or password' });
   }
   if (t.active === false) {
+    await auditAuth('login-failed', 'teacher', id, t.name, 'Teacher login refused — account deactivated');
     return res.status(403).json({ ok: false, error: 'This teacher account has been deactivated — contact the Super Admin.' });
   }
   await throttle.success(acctKey);
+  await auditAuth('login-success', 'teacher', t.teacherId, t.name, 'Teacher signed in');
   t.lastLogin = new Date().toISOString();
   store.persist();
   const { password: _pw, ...safe } = t;
@@ -474,9 +493,11 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
   const a = (db().admins || []).find((x) => x.id === id);
   if (!a || !verifyPassword(password, a.password)) {
     await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
+    await auditAuth('login-failed', 'admin', id, a ? a.name : '', 'Failed Super Admin login — invalid ID or password');
     return res.status(401).json({ ok: false, error: 'Invalid Super Admin ID or password' });
   }
   await throttle.success(acctKey);
+  await auditAuth('login-success', 'admin', a.id, a.name, 'Super Admin signed in');
   const { password: _pw, ...safe } = a;
   const token = await issueSession('admin', a.id, a.name);
   if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
@@ -495,19 +516,24 @@ app.post(['/api/auth/student-login', '/api/auth/student/login'], async (req, res
   const s = studentByRoll(roll);
   if (!s) {
     await throttleFailure(req, acctKey, THROTTLE_STUDENT);
+    await auditAuth('login-failed', 'student', roll, '', 'Failed student login — College Roll No. not found');
     return res.status(401).json({ ok: false, error: 'Invalid College Roll No. or password' });
   }
   if (!isActive(s)) {
+    await auditAuth('login-failed', 'student', roll, s.name, 'Student login refused — account deactivated');
     return res.status(403).json({ ok: false, error: 'This student account has been deactivated — contact the college office or the Super Admin.' });
   }
   if (!s.passwordHash || s.authStatus !== 'active') {
+    await auditAuth('login-failed', 'student', roll, s.name, 'Student login refused — account not activated yet');
     return res.status(401).json({ ok: false, error: 'This account is not activated yet — use "First time? Activate your account" with your GC Roll No. to set a password.' });
   }
   if (!verifyPassword(password, s.passwordHash)) {
     await throttleFailure(req, acctKey, THROTTLE_STUDENT);
+    await auditAuth('login-failed', 'student', roll, s.name, 'Failed student login — invalid password');
     return res.status(401).json({ ok: false, error: 'Invalid College Roll No. or password' });
   }
   await throttle.success(acctKey);
+  await auditAuth('login-success', 'student', roll, s.name, 'Student signed in');
   const token = await issueSession('student', s.id, s.name);
   if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
   res.json({ ok: true, student: safeStudent(s), token });
@@ -601,6 +627,7 @@ app.post('/api/auth/logout', async (req, res) => {
   // The invalidation (a delete in the sessions collection) must be
   // durable before we confirm it — same serverless reasoning as the
   // logins.
+  await auditAuth('logout', req.actor.role, req.actor.id, req.actor.name, `${req.actor.role === 'admin' ? 'Super Admin' : req.actor.role === 'teacher' ? 'Teacher' : 'Student'} signed out`);
   await sessions.remove(req.actor.token);
   res.json({ ok: true });
 });
@@ -684,7 +711,7 @@ app.get('/api/bootstrap', (req, res) => {
 
 /* --------------------------- Registration --------------------------- */
 
-app.post('/api/students', (req, res) => {
+app.post('/api/students', async (req, res) => {
   if (!requireStaff(req, res)) return;
   const b = req.body || {};
   /* GAP-006: a teacher registers students only when his registration
@@ -720,6 +747,14 @@ app.post('/api/students', (req, res) => {
     passwordHash: null,
   };
   db().students.push(st);
+  /* Phase 6 (§12): student creation is audited, including the first
+     issue of the student's QR ID card (version 1 — the card is created
+     with the record; reissues are audited separately). */
+  await addAudit({
+    type: 'student-create', ...auditActor(req),
+    studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+    reason: `Student registered (${st.department}, ${st.session}, ${st.shift}); QR ID card issued (version 1)`,
+  });
   store.persist();
   res.json({ ok: true, student: safeStudent(st) });
 });
@@ -728,7 +763,7 @@ app.post('/api/students', (req, res) => {
    re-validates every row on the server, imports the valid ones and reports
    each skipped row — duplicates (existing or repeated inside the file) and
    incomplete rows never corrupt the student list. */
-app.post('/api/students/bulk', (req, res) => {
+app.post('/api/students/bulk', async (req, res) => {
   if (!requireStaff(req, res)) return;
   /* GAP-006: CSV import is a separate teacher toggle, and a teacher
      imports only into his assigned class scopes (other rows are
@@ -781,7 +816,66 @@ app.post('/api/students/bulk', (req, res) => {
     results.push({ row, collegeRoll: roll, ok: true, student: safeStudent(st) });
   });
   if (imported) store.persist();
-  res.json({ ok: true, imported, skipped: results.length - imported, results });
+  /* Phase 6: the summary separates duplicate rejections from other
+     failures, and the whole import operation is audit-logged (§12)
+     with its outcome counts — including an import that imported
+     nothing, which is exactly the case an auditor wants to see. */
+  const rejected = results.filter((r) => !r.ok);
+  const duplicates = rejected.filter((r) => /^Duplicate College Roll/.test(r.error || '')).length;
+  const failed = rejected.length - duplicates;
+  await addAudit({
+    type: 'student-import', ...auditActor(req),
+    count: imported,
+    reason: `CSV import: ${imported} imported, ${duplicates} duplicate(s) skipped, ${failed} failed (of ${results.length} row(s) submitted)`,
+  });
+  store.persist();
+  res.json({ ok: true, imported, skipped: results.length - imported, duplicates, failed, results });
+});
+
+/* Phase 6 (Spec 2 Part 4): downloadable sample CSV template for the
+   bulk import — the exact headers the importer accepts plus two
+   example rows. Staff-gated; a teacher additionally needs his CSV
+   import toggle, exactly like the import itself. */
+app.get('/api/students/import-template', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  if (req.actor.role === 'teacher' && !actorCan(req, 'canImportStudents')) {
+    return res.status(403).json({ ok: false, error: 'CSV import is disabled for your account — contact the Super Admin.' });
+  }
+  const lines = [
+    'name,collegeRoll,gcRoll,phone,department,program,semester,session,shift',
+    'Example Student One,233001,113601,0300-1111111,Information Technology,BS-IT,1st,2024-2028,Morning',
+    'Example Student Two,233002,113602,0300-2222222,Computer Science,BS-CS,3rd,2023-2027,Evening',
+  ];
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="rollsync-student-import-template.csv"');
+  res.send(`\uFEFF${lines.join('\r\n')}`);
+});
+
+/* Phase 6: the import ERROR REPORT — a downloadable CSV of exactly
+   the rows an import rejected, with the file row number and the
+   reason for each. The client posts the rejected rows it collected
+   (preview-flagged rows + server-skipped rows); the file itself is
+   generated here, server-side, with the same CSV safety rules as the
+   report exports (UTF-8 BOM, formula-injection guard). */
+app.post('/api/students/import-error-report', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  if (req.actor.role === 'teacher' && !actorCan(req, 'canImportStudents')) {
+    return res.status(403).json({ ok: false, error: 'CSV import is disabled for your account — contact the Super Admin.' });
+  }
+  const rows = Array.isArray(req.body && req.body.rows) ? req.body.rows : [];
+  if (!rows.length) return res.status(400).json({ ok: false, error: 'No rejected rows to report.' });
+  if (rows.length > 5000) return res.status(400).json({ ok: false, error: 'Too many rows for one error report.' });
+  const cols = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'program', 'semester', 'session', 'shift'];
+  const header = ['Row', 'Name', 'College Roll No.', 'GC Roll No.', 'Phone', 'Department', 'Program', 'Semester', 'Session', 'Shift', 'Reason'];
+  const lines = [header.map(exportLib.csvEscape).join(',')];
+  for (const r of rows) {
+    const v = (r && r.values) || {};
+    const cells = [String(r && r.row != null ? r.row : ''), ...cols.map((c) => String(v[c] ?? '')), String((r && r.error) || '')];
+    lines.push(cells.map((c) => exportLib.csvEscape(exportLib.guardCell(c))).join(','));
+  }
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="rollsync-import-error-report.csv"');
+  res.send(`\uFEFF${lines.join('\r\n')}`);
 });
 
 /* GAP-012 (DP-4): there is deliberately NO permanent student-delete

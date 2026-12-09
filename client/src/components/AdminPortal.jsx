@@ -10,10 +10,16 @@ import ReportsCenter from './ReportsCenter.jsx';
 function AuditLog() {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState('');
+  const [typeFilter, setTypeFilter] = useState('');
   useEffect(() => {
     api.get('/api/audit').then((r) => setRows(r.audit)).catch((ex) => setErr(ex.message));
   }, []);
   const label = {
+    'login-success': 'Signed in',
+    'login-failed': 'Failed sign-in attempt',
+    'logout': 'Signed out',
+    'student-create': 'Student registered (card issued)',
+    'student-import': 'CSV import',
     'attendance-correction': 'Attendance corrected',
     'card-reissue': 'Card reissued',
     'student-deactivate': 'Student deactivated',
@@ -40,6 +46,12 @@ function AuditLog() {
     'teacher-reactivate': 'Teacher reactivated',
     'teacher-password-reset': 'Teacher password reset by Admin',
     'student-edit': 'Student record edited',
+    'settings-change': 'Settings changed',
+    'leave-override': 'Leave decision overridden by Admin',
+    'leave-reversal': 'Leave attendance effect reversed',
+    'leave-submitted': 'Leave applied',
+    'dispute-decided': 'Correction request decided',
+    'attendance-dispute': 'Correction requested by student',
     'academic-create': 'Academic record created',
     'academic-update': 'Academic record updated',
     'academic-deactivate': 'Academic record deactivated',
@@ -47,13 +59,23 @@ function AuditLog() {
   };
   if (err) return <div className="card"><h3>Audit Log</h3><div className="error">{err}</div></div>;
   if (!rows) return <div className="card">Loading…</div>;
+  const typeOptions = [...new Set(rows.map((a) => a.type))].sort();
+  const shown = typeFilter ? rows.filter((a) => a.type === typeFilter) : rows;
   return (
     <div className="card">
-      <h3>Audit Log — {rows.length}</h3>
-      <p className="muted">Every attendance change made after marking is recorded here with the old status, new status, the reason given, who made it and when. Card reissues and student deactivations are recorded too.</p>
+      <h3>Audit Log — {shown.length}{typeFilter ? ` of ${rows.length}` : ''}</h3>
+      <p className="muted">Every attendance change made after marking is recorded here with the old status, new status, the reason given, who made it and when. Sign-ins (successful and failed), registrations, imports, card reissues, settings changes and student deactivations are recorded too. Entries are append-only — they cannot be edited or deleted.</p>
+      <div className="row" style={{ marginBottom: 10 }}>
+        <label className="muted">Filter by action
+          <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} style={{ marginLeft: 8 }}>
+            <option value="">All actions</option>
+            {typeOptions.map((t) => <option key={t} value={t}>{label[t] || t}</option>)}
+          </select>
+        </label>
+      </div>
       <div className="tbl-wrap">
       <table><thead><tr><th>When</th><th>Action</th><th>Student</th><th>Change</th><th>Reason</th><th>By</th></tr></thead>
-        <tbody>{rows.map((a) => (
+        <tbody>{shown.map((a) => (
           <tr key={a.id}>
             <td style={{ whiteSpace: 'nowrap' }}>{new Date(a.at).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</td>
             <td>{label[a.type] || a.type}</td>

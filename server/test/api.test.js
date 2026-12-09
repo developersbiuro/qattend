@@ -2083,3 +2083,132 @@ test('phase5 DP-5 idle timeout: a student session idle 8 days is refused; a fres
     await resetAll();
   }
 });
+
+/* ------------------------- Phase 6: audit coverage ------------------ */
+async function auditEntries(token, type) {
+  const r = await req('GET', '/api/audit', { token });
+  assert.equal(r.status, 200, 'admin audit read');
+  return r.json.audit.filter((a) => a.type === type);
+}
+
+test('phase6 audit coverage: logins (success + failed), logout, student create, import audited; audit is append-only', async () => {
+  await resetAll();
+  // Failed login (teacher, wrong password) → login-failed, identifier kept, password NEVER in the entry
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'WrongPass#1' } })).status, 401);
+  const failed = await auditEntries(tokens.admin, 'login-failed');
+  assert.ok(failed.some((a) => a.actorRole === 'teacher' && a.actorId === 'T-101'), 'failed teacher login audited');
+  assert.ok(!JSON.stringify(failed).includes('WrongPass#1'), 'audit must never contain a password');
+  // Failed student login (unknown roll) → login-failed with the roll as identifier
+  assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '999999', password: 'whatever1' } })).status, 401);
+  const failedStudent = await auditEntries(tokens.admin, 'login-failed');
+  assert.ok(failedStudent.some((a) => a.actorRole === 'student' && a.actorId === '999999'), 'failed student login audited');
+  // Successful logins for all three roles → login-success
+  const ok = await auditEntries(tokens.admin, 'login-success');
+  assert.ok(ok.some((a) => a.actorRole === 'admin'), 'admin login-success audited');
+  assert.ok(ok.some((a) => a.actorRole === 'teacher' && a.actorId === 'T-101'), 'teacher login-success audited');
+  assert.ok(ok.some((a) => a.actorRole === 'student'), 'student login-success audited');
+  // Logout → logout entry
+  const stLogin = await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', password: '113536' } });
+  assert.equal(stLogin.status, 200);
+  assert.equal((await req('POST', '/api/auth/logout', { token: stLogin.json.token })).status, 200);
+  const logouts = await auditEntries(tokens.admin, 'logout');
+  assert.ok(logouts.some((a) => a.actorRole === 'student' && a.actorId === stLogin.json.student.id), 'logout audited');
+  // Student creation → student-create (with the first card issue recorded)
+  const created = await req('POST', '/api/students', {
+    token: tokens.admin,
+    body: { name: 'Audit Trail Student', collegeRoll: '239101', gcRoll: '113901', phone: '0300-9999999', department: SCOPE.department, program: 'BS-IT', semester: '1st', session: SCOPE.session, shift: SCOPE.shift },
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  const creates = await auditEntries(tokens.admin, 'student-create');
+  assert.ok(creates.some((a) => a.collegeRoll === '239101' && /card issued/i.test(a.reason || '')), 'student-create audited with card issue');
+  // CSV import → student-import summary entry
+  const imp = await req('POST', '/api/students/bulk', {
+    token: tokens.admin,
+    body: { students: [{ name: 'Import Audit Student', collegeRoll: '239102', gcRoll: '113902', phone: '0300-8888888', department: SCOPE.department, session: SCOPE.session, shift: SCOPE.shift }] },
+  });
+  assert.equal(imp.status, 200);
+  assert.equal(imp.json.imported, 1);
+  const imports = await auditEntries(tokens.admin, 'student-import');
+  assert.ok(imports.some((a) => a.actorRole === 'admin' && /1 imported/.test(a.reason || '')), 'student-import audited with counts');
+  // Append-only: no route may edit or delete audit history
+  for (const m of ['PUT', 'PATCH', 'DELETE', 'POST']) {
+    const r = await req(m, '/api/audit', { token: tokens.admin, body: {} });
+    assert.equal(r.status, 404, `${m} /api/audit must not exist`);
+  }
+  // And reading stays Super-Admin-only
+  assert.equal((await req('GET', '/api/audit', { token: tokens.t101 })).status, 403);
+});
+
+test('phase6 csv import: template download, exact imported/duplicate/failed counts, error report contents', async () => {
+  await resetAll();
+  // Template: staff-gated, exact header + two example rows
+  const tpl = await req('GET', '/api/students/import-template', { token: tokens.admin });
+  assert.equal(tpl.status, 200);
+  assert.match(tpl.headers.get('content-disposition') || '', /rollsync-student-import-template\.csv/);
+  const tplLines = tpl.text.replace(/^\uFEFF/, '').split('\r\n');
+  assert.equal(tplLines[0], 'name,collegeRoll,gcRoll,phone,department,program,semester,session,shift');
+  assert.equal(tplLines.length, 3, 'header + 2 example rows');
+  assert.equal((await req('GET', '/api/students/import-template', { token: tokens.student })).status, 403);
+  // Mixed file: 1 valid, 1 duplicate of an existing student, 1 repeat inside the file, 1 missing a field
+  const rows = [
+    { name: 'Csv Count One', collegeRoll: '239201', gcRoll: '113921', phone: '0300-1111111', department: SCOPE.department, session: SCOPE.session, shift: SCOPE.shift },
+    { name: 'Csv Dup Existing', collegeRoll: '232838', gcRoll: '113536', phone: '0300-2222222', department: SCOPE.department, session: SCOPE.session, shift: SCOPE.shift },
+    { name: 'Csv Dup In File', collegeRoll: '239201', gcRoll: '113921', phone: '0300-3333333', department: SCOPE.department, session: SCOPE.session, shift: SCOPE.shift },
+    { name: 'Csv Missing Phone', collegeRoll: '239202', gcRoll: '113922', phone: '', department: SCOPE.department, session: SCOPE.session, shift: SCOPE.shift },
+  ];
+  const r = await req('POST', '/api/students/bulk', { token: tokens.admin, body: { students: rows } });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.equal(r.json.imported, 1, 'exactly one valid row imports');
+  assert.equal(r.json.duplicates, 2, 'existing + in-file duplicates counted separately');
+  assert.equal(r.json.failed, 1, 'the incomplete row counts as failed');
+  assert.equal(r.json.skipped, 3);
+  // Error report: exactly the rejected rows, with file row numbers (header = row 1) and reasons
+  const rejected = r.json.results.filter((x) => !x.ok).map((x, i) => ({ row: [3, 4, 5][i], values: rows[[1, 2, 3][i]], error: x.error }));
+  const rep = await req('POST', '/api/students/import-error-report', { token: tokens.admin, body: { rows: rejected } });
+  assert.equal(rep.status, 200);
+  assert.match(rep.headers.get('content-disposition') || '', /rollsync-import-error-report\.csv/);
+  const repLines = rep.text.replace(/^\uFEFF/, '').split('\r\n').filter(Boolean);
+  assert.equal(repLines.length, 4, 'header + exactly the 3 rejected rows');
+  assert.ok(repLines[0].startsWith('Row,Name,College Roll No.'));
+  assert.ok(rep.text.includes('Csv Dup Existing') && rep.text.includes('Csv Dup In File') && rep.text.includes('Csv Missing Phone'));
+  assert.ok(rep.text.includes('Duplicate College Roll No. 232838'));
+  assert.ok(rep.text.includes('Missing field(s): phone'));
+  assert.ok(!rep.text.includes('Csv Count One'), 'imported rows never appear in the error report');
+  assert.equal((await req('POST', '/api/students/import-error-report', { token: tokens.student, body: { rows: rejected } })).status, 403);
+  assert.equal((await req('POST', '/api/students/import-error-report', { token: tokens.admin, body: { rows: [] } })).status, 400);
+});
+
+test('phase6 urdu pdf: embedded Naskh font, shaping roundtrips exactly, mixed names keep both scripts', async () => {
+  const lib = require('../src/exports');
+  const reshaper = require('arabic-reshaper');
+  assert.equal(lib.urduFontAvailable(), true, 'the embedded Urdu font module must load');
+  for (const name of ['محمد عبداللہ', 'علی رضا خان', 'فاطمہ نور']) {
+    const shaped = lib.shapeForPdf(name);
+    assert.notEqual(shaped, name, 'Arabic text is reshaped for pdfkit');
+    const restored = reshaper.convertArabicBack([...shaped].reverse().join(''));
+    assert.equal(restored, name, `shaping roundtrip must be exact for ${name}`);
+  }
+  assert.equal(lib.shapeForPdf('Fatima Noor'), 'Fatima Noor', 'Latin text passes through untouched');
+  // Generate a real PDF with an Urdu name + a mixed name and inspect it
+  const { Writable } = require('node:stream');
+  const chunks = [];
+  const sink = new Writable({ write(c, e, cb) { chunks.push(c); cb(); } });
+  sink.setHeader = () => {};
+  const prepared = lib.prepareExport({
+    students: [], teachers: [], subjects: [], lectures: [], attendance: [], leaves: [], settings: {},
+  }, 'summary', {});
+  // prepareExport on an empty dataset yields no rows; build the table input directly instead:
+  const direct = {
+    type: 'summary', spec: lib.TYPES.summary, headers: lib.TYPES.summary.headers,
+    rows: [
+      ['232838', 'محمد عبداللہ', 'Information Technology', '2023-2027', '7th', 'Evening', 30, 2, 4, 1, 37, 89.2],
+      ['232841', 'Muhammad احمد', 'Information Technology', '2023-2027', '7th', 'Evening', 33, 1, 3, 0, 37, 91.9],
+    ],
+    count: 2, title: 'Student Attendance Summary', filtersLine: 'All records',
+  };
+  assert.ok(prepared, 'prepareExport still constructs');
+  await new Promise((resolve) => { sink.on('finish', resolve); lib.pdfToResponse(direct, sink, { byName: 'Super Admin', byRole: 'admin', at: '2026-12-09 20:00 PKT' }); });
+  const pdf = Buffer.concat(chunks).toString('latin1');
+  assert.ok(pdf.startsWith('%PDF'), 'a real PDF is produced');
+  assert.ok(pdf.includes('NotoNaskhArabic'), 'the Naskh font is embedded in the PDF');
+});

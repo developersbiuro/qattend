@@ -421,14 +421,16 @@ const CSV_OPTIONAL = ['program', 'semester']; // optional columns — program de
 export function CsvImport({ data, refresh, onDone }) {
   const [preview, setPreview] = useState(null); // [{ values, ok, error }]
   const [result, setResult] = useState(null);
+  const [rejected, setRejected] = useState([]); // [{ row, values, error }] — for the error report
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [dlBusy, setDlBusy] = useState('');
 
   function onFile(e) {
     const file = e.target.files && e.target.files[0];
     e.target.value = '';
     if (!file) return;
-    setErr(''); setResult(null);
+    setErr(''); setResult(null); setRejected([]);
     const reader = new FileReader();
     reader.onload = () => {
       try {
@@ -464,17 +466,54 @@ export function CsvImport({ data, refresh, onDone }) {
   }
 
   async function confirmImport() {
-    const good = (preview || []).filter((p) => p.ok);
-    if (!good.length) return;
+    const rows = preview || [];
+    if (!rows.some((p) => p.ok)) return;
     setBusy(true); setErr('');
     try {
-      const r = await api.post('/api/students/bulk', { students: good.map((p) => p.values) });
+      /* Phase 6: ALL previewed rows are sent — the server re-validates
+         every one and reports each rejection, so the final counts and
+         the downloadable error report cover the whole file, including
+         the rows the on-screen preview had already flagged. Server
+         results come back in the same order as the rows sent. */
+      const r = await api.post('/api/students/bulk', { students: rows.map((p) => p.values) });
+      const rej = [];
+      rows.forEach((p, i) => {
+        const sr = (r.results || [])[i];
+        if (sr && !sr.ok) rej.push({ row: p.row, values: p.values, error: sr.error });
+        else if (sr && sr.ok && !p.ok) { /* server accepted a preview-flagged row — counts as imported */ }
+      });
+      setRejected(rej);
       setResult(r);
       setPreview(null);
       refresh();
-      if (onDone) onDone(`CSV import finished — ${r.imported} student(s) imported, ${r.skipped} skipped.`);
+      if (onDone) onDone(`CSV import finished — ${r.imported} imported, ${r.duplicates ?? 0} duplicate(s) skipped, ${r.failed ?? 0} failed.`);
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
+  }
+
+  async function downloadTemplate() {
+    setDlBusy('template'); setErr('');
+    try {
+      const { blob, filename } = await api.download('/api/students/import-template');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename; a.click();
+      URL.revokeObjectURL(url);
+    } catch (ex) { setErr(ex.message); }
+    finally { setDlBusy(''); }
+  }
+
+  async function downloadErrorReport() {
+    if (!rejected.length) return;
+    setDlBusy('report'); setErr('');
+    try {
+      const { blob, filename } = await api.downloadPost('/api/students/import-error-report', { rows: rejected });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename; a.click();
+      URL.revokeObjectURL(url);
+    } catch (ex) { setErr(ex.message); }
+    finally { setDlBusy(''); }
   }
 
   const readyCount = (preview || []).filter((p) => p.ok).length;
@@ -485,13 +524,25 @@ export function CsvImport({ data, refresh, onDone }) {
       <h3>Import Students from CSV</h3>
       <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). Optional <b>program</b> (e.g. BS-IT, ADP-CS — defaults to {DEFAULT_PROGRAM}) and <b>semester</b> (1st–8th — defaults to 7th) columns are also accepted. You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
       {err && <div className="error">{err}</div>}
-      <label className="btn ghost" style={{ textAlign: 'center', margin: 0, display: 'inline-block' }}>
-        📄 Choose CSV file<input type="file" accept=".csv,text/csv" style={{ display: 'none' }} onChange={onFile} />
-      </label>
+      <div className="row" style={{ gap: 8 }}>
+        <label className="btn ghost" style={{ textAlign: 'center', margin: 0, display: 'inline-block' }}>
+          📄 Choose CSV file<input type="file" accept=".csv,text/csv" style={{ display: 'none' }} onChange={onFile} />
+        </label>
+        <button type="button" className="btn ghost" disabled={dlBusy === 'template'} onClick={downloadTemplate}>
+          {dlBusy === 'template' ? 'Preparing…' : '⬇ Download sample template'}
+        </button>
+      </div>
       {result && (
         <div className="success" style={{ marginTop: 10 }}>
-          Import complete: <b>{result.imported}</b> imported, <b>{result.skipped}</b> skipped.
-          {result.results.filter((x) => !x.ok).map((x) => <div key={x.row}>Row {x.row}: {x.error}</div>)}
+          Import complete: <b>{result.imported}</b> imported, <b>{result.duplicates ?? 0}</b> duplicate(s) skipped, <b>{result.failed ?? 0}</b> failed — {(result.imported ?? 0) + (result.duplicates ?? 0) + (result.failed ?? 0)} row(s) processed in total.
+          {rejected.map((x) => <div key={x.row}>Row {x.row}: {x.error}</div>)}
+          {rejected.length > 0 && (
+            <div style={{ marginTop: 8 }}>
+              <button type="button" className="btn ghost" disabled={dlBusy === 'report'} onClick={downloadErrorReport}>
+                {dlBusy === 'report' ? 'Preparing…' : `⬇ Download error report (${rejected.length} rejected row${rejected.length === 1 ? '' : 's'})`}
+              </button>
+            </div>
+          )}
         </div>
       )}
       {preview && (

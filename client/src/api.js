@@ -84,12 +84,32 @@ async function download(path) {
   return { blob, filename: m ? m[1] : 'rollsync-export' };
 }
 
+/* Authenticated download whose parameters travel in a POST body
+   (e.g. the CSV import error report, whose rows are the payload). */
+async function downloadPost(path, body) {
+  const doFetch = () => fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body || {}),
+  });
+  const res = await withSessionRetry(path, doFetch);
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Download failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get('Content-Disposition') || '';
+  const m = /filename="([^"]+)"/.exec(cd);
+  return { blob, filename: m ? m[1] : 'rollsync-export' };
+}
+
 export const api = {
   get: (path) => call(path),
   post: (path, body) => call(path, { method: 'POST', body: JSON.stringify(body || {}) }),
   put: (path, body) => call(path, { method: 'PUT', body: JSON.stringify(body || {}) }),
   del: (path) => call(path, { method: 'DELETE' }),
   download,
+  downloadPost,
 };
 
 export const DEPARTMENTS = [
