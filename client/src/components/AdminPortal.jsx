@@ -273,36 +273,106 @@ function AdminScanner({ data }) {
   );
 }
 
-/* Defaulter threshold: students below this attendance % are reported
-   as defaulters everywhere (Reports Center, exports, dashboard). */
+/* Attendance policy (Phase 5): the defaulter threshold AND the two
+   calculation toggles live together — one card, one save. The
+   toggles are read by the single shared calculation service on the
+   server, so the dashboards, Reports Center, exports and the
+   student portal all follow them at once. Both default ON, which is
+   the behaviour the system has always had. */
 function ThresholdSetting() {
   const [value, setValue] = useState('');
+  const [lateCounts, setLateCounts] = useState(true);
+  const [leaveExcluded, setLeaveExcluded] = useState(true);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   useEffect(() => {
-    api.get('/api/settings').then((r) => setValue(String(r.defaulterThreshold))).catch(() => {});
+    api.get('/api/settings').then((r) => {
+      setValue(String(r.defaulterThreshold));
+      setLateCounts(r.lateCountsAsAttended !== false);
+      setLeaveExcluded(r.excludeApprovedLeave !== false);
+    }).catch(() => {});
   }, []);
   async function save() {
     setMsg(''); setErr('');
     try {
-      const r = await api.post('/api/settings', { defaulterThreshold: Number(value) });
+      const r = await api.post('/api/settings', {
+        defaulterThreshold: Number(value),
+        lateCountsAsAttended: lateCounts,
+        excludeApprovedLeave: leaveExcluded,
+      });
       setValue(String(r.defaulterThreshold));
-      setMsg(`Defaulter threshold saved — students below ${r.defaulterThreshold}% are now defaulters.`);
+      setLateCounts(r.lateCountsAsAttended !== false);
+      setLeaveExcluded(r.excludeApprovedLeave !== false);
+      setMsg('Attendance policy saved — every dashboard, report, export and student page now uses it.');
     } catch (ex) { setErr(ex.message); }
   }
   return (
     <div className="card" style={{ marginTop: 16 }}>
-      <h3>Defaulter Threshold</h3>
-      <p className="muted">Students whose attendance percentage falls below this value appear in the Defaulter Report and defaulter exports.</p>
+      <h3>Attendance Policy &amp; Defaulter Threshold</h3>
+      <p className="muted">Students whose attendance percentage falls below the threshold appear in the Defaulter Report and defaulter exports. The two policy switches change how every percentage in the system is calculated.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
       <div className="row" style={{ alignItems: 'end' }}>
         <div style={{ maxWidth: 220 }}>
-          <label>Threshold (%)</label>
+          <label>Defaulter Threshold (%)</label>
           <input type="number" min="1" max="100" value={value} onChange={(e) => setValue(e.target.value)} />
         </div>
+      </div>
+      <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 12 }}>
+        <input type="checkbox" checked={lateCounts} onChange={(e) => setLateCounts(e.target.checked)} style={{ marginTop: 3 }} />
+        <span><b>Late counts as attended</b><br /><span className="muted">ON: percentage = (Present + Late) ÷ Eligible. OFF: Late no longer counts — percentage = Present ÷ Eligible.</span></span>
+      </label>
+      <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 10 }}>
+        <input type="checkbox" checked={leaveExcluded} onChange={(e) => setLeaveExcluded(e.target.checked)} style={{ marginTop: 3 }} />
+        <span><b>Exclude approved leave from eligible lectures</b><br /><span className="muted">ON: a lecture on an approved-leave day is left out of the student&apos;s total. OFF: approved-leave lectures count in the total (shown as Leave, not attended).</span></span>
+      </label>
+      <div style={{ marginTop: 14 }}>
+        <button className="btn amber" onClick={save}>Save Attendance Policy</button>
+      </div>
+    </div>
+  );
+}
+
+/* Phase 5: Admin announcement — posts a real notification to every
+   active teacher and/or student in the chosen audience. */
+function AnnouncementCard() {
+  const [audience, setAudience] = useState('all');
+  const [message, setMessage] = useState('');
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function post() {
+    setMsg(''); setErr('');
+    if (!message.trim()) { setErr('Write the announcement first.'); return; }
+    setBusy(true);
+    try {
+      const r = await api.post('/api/notifications/announce', { audience, message: message.trim() });
+      setMsg(`Announcement sent to ${r.sent} recipient(s). It appears under their bell icon.`);
+      setMessage('');
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>Post an Announcement</h3>
+      <p className="muted">The announcement is delivered as a notification to the chosen audience — it appears under their bell icon.</p>
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
+      <div className="row" style={{ alignItems: 'end' }}>
+        <div style={{ maxWidth: 220 }}>
+          <label>Audience</label>
+          <select value={audience} onChange={(e) => setAudience(e.target.value)}>
+            <option value="all">All (Teachers + Students)</option>
+            <option value="teachers">Teachers only</option>
+            <option value="students">Students only</option>
+          </select>
+        </div>
+        <div>
+          <label>Announcement</label>
+          <input value={message} onChange={(e) => setMessage(e.target.value)} placeholder="e.g. College will remain closed tomorrow" />
+        </div>
         <div style={{ flex: '0 0 auto' }}>
-          <button className="btn amber" onClick={save}>Save Threshold</button>
+          <button className="btn amber" onClick={post} disabled={busy}>{busy ? 'Sending…' : 'Post Announcement'}</button>
         </div>
       </div>
     </div>
@@ -452,6 +522,7 @@ function Settings({ onReset, msg, data, refresh }) {
       )}
       {msg && <div className="success">{msg}</div>}
       <ThresholdSetting />
+      <AnnouncementCard />
       <AcademicStructure data={data} refresh={refresh} />
       <ChangePassword />
       <AuditLog />
@@ -640,7 +711,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'timetable' && <TimetableManager data={data} />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
       {tab === 'reports' && <ReportsCenter data={data} />}
-      {tab === 'leaves' && <Leaves approverName="Super Admin" />}
+      {tab === 'leaves' && <Leaves approverName="Super Admin" isAdmin />}
       {tab === 'settings' && <Settings onReset={resetDemo} msg={msg} data={data} refresh={refresh} />}
     </div>
   );

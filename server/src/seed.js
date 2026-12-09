@@ -286,8 +286,12 @@ function buildSeed() {
     // NOTE: no `sessions` here — login tokens live in their own store
     // (see sessions.js), never inside this document.
     exports: [], // export history
-    settings: { defaulterThreshold: 75 },
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0 },
+    /* Phase 5: real in-app notifications + student correction
+       requests (disputes), stored with the other document data. */
+    notifications: [],
+    disputes: [],
+    settings: { defaulterThreshold: 75, lateCountsAsAttended: true, excludeApprovedLeave: true },
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0, notification: 0, dispute: 0 },
   };
 }
 

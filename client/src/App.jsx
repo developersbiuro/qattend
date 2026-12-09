@@ -22,7 +22,7 @@ const NAV = {
     { id: 'lectures', tab: 'lectures', label: 'Lectures', icon: 'clock' },
     { id: 'timetable', tab: 'timetable', label: 'Timetable', icon: 'calendar' },
     { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
-    { id: 'leaves', tab: 'leaves', label: 'Leave Requests', icon: 'send', badge: 'pendingLeaves' },
+    { id: 'leaves', tab: 'leaves', label: 'Leave Requests', icon: 'send' },
     { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
     { id: 'settings', tab: 'settings', label: 'Settings', icon: 'sliders' },
   ],
@@ -32,7 +32,7 @@ const NAV = {
     { id: 'register', tab: 'register', label: 'Register', icon: 'userPlus' },
     { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
     { id: 'lectures', tab: 'lectures', label: 'My Lectures', icon: 'clock' },
-    { id: 'leaves', tab: 'leaves', label: 'Leaves', icon: 'send', badge: 'pendingLeaves' },
+    { id: 'leaves', tab: 'leaves', label: 'Leaves', icon: 'send' },
     { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
     { id: 'account', tab: 'account', label: 'My Account', icon: 'key' },
   ],
@@ -65,7 +65,14 @@ export default function App() {
   const [data, setData] = useState({ students: [], teachers: [], subjects: [] });
   const [nav, setNav] = useState({ tab: 'dashboard', preset: null });
   const [drawer, setDrawer] = useState(false);
-  const [pendingLeaves, setPendingLeaves] = useState(0);
+  /* Phase 5: the bell is the REAL notifications system — the count
+     is the caller's unread notifications (leave applications,
+     decisions, corrections, warnings, announcements), not a
+     pending-leave tally. Pending-leave counts still live inside the
+     Leaves screens themselves. */
+  const [unread, setUnread] = useState(0);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifs, setNotifs] = useState([]);
   const [query, setQuery] = useState('');
   const [loginNotice, setLoginNotice] = useState('');
 
@@ -95,13 +102,39 @@ export default function App() {
   }, [session]);
   useEffect(() => { if (session) refresh(); }, [session, refresh]);
 
-  const loadPending = useCallback(() => {
-    if (!session || session.type === 'student') { setPendingLeaves(0); return; }
-    api.get('/api/leaves')
-      .then((r) => setPendingLeaves((r.leaves || []).filter((l) => l.status === 'Pending').length))
+  const loadUnread = useCallback(() => {
+    if (!session) { setUnread(0); return; }
+    api.get('/api/notifications/unread-count')
+      .then((r) => setUnread(r.unread || 0))
       .catch(() => {});
   }, [session]);
-  useEffect(loadPending, [loadPending, data, nav.tab]);
+  useEffect(loadUnread, [loadUnread, data, nav.tab]);
+
+  const toggleNotifs = useCallback(() => {
+    setNotifOpen((open) => !open);
+    api.get('/api/notifications?limit=50')
+      .then((r) => { setNotifs(r.notifications || []); setUnread(r.unread || 0); })
+      .catch(() => {});
+  }, []);
+
+  async function markNotifRead(n) {
+    if (!n.read) {
+      try { await api.post(`/api/notifications/${n.id}/read`, {}); } catch { /* the panel state below still reflects the tap */ }
+      setNotifs((list) => list.map((x) => (x.id === n.id ? { ...x, read: true } : x)));
+      setUnread((u) => Math.max(0, u - 1));
+    }
+    setNotifOpen(false);
+    const t = String(n.type || '');
+    if (t.startsWith('leave') || t === 'attendance-dispute') goTo('leaves');
+    else if (t === 'lecture-generated') goTo('lectures');
+    else if ((t === 'attendance-corrected' || t === 'dispute-decided' || t === 'low-attendance') && session.type === 'student') goTo('attendance');
+  }
+
+  async function markAllRead() {
+    try { await api.post('/api/notifications/read-all', {}); } catch { /* local state still updates */ }
+    setNotifs((list) => list.map((x) => ({ ...x, read: true })));
+    setUnread(0);
+  }
 
   function onLogin(s) {
     /* loginAt lets api.js recognise the just-after-login window, where
@@ -156,7 +189,6 @@ export default function App() {
               onClick={() => goTo(item.tab, item.kind ? { kind: item.kind } : null)}>
               <span className="side-ic">{I[item.icon](20)}</span>
               <span>{item.label}</span>
-              {item.badge === 'pendingLeaves' && pendingLeaves > 0 && <span className="side-badge">{pendingLeaves}</span>}
             </button>
           ))}
         </nav>
@@ -184,9 +216,9 @@ export default function App() {
           )}
           <div className="top-actions">
             <button className="iconbtn" aria-label="Notifications"
-              onClick={() => goTo('leaves')}>
+              onClick={toggleNotifs}>
               {I.bell(19)}
-              {pendingLeaves > 0 && <span className="n-badge">{pendingLeaves}</span>}
+              {unread > 0 && <span className="n-badge">{unread}</span>}
             </button>
             <div className="userchip">
               <span className="avatar">{initials(who.name)}</span>
@@ -198,6 +230,26 @@ export default function App() {
             <button className="iconbtn" onClick={logout} aria-label="Logout" title="Logout">{I.logout(19)}</button>
           </div>
         </header>
+
+        {notifOpen && (
+          <div className="notif-panel no-print">
+            <div className="notif-head">
+              <b>Notifications</b>
+              <span className="notif-head-actions">
+                {unread > 0 && <button className="btn small ghost" onClick={markAllRead}>Mark all read</button>}
+                <button className="iconbtn" aria-label="Close notifications" onClick={() => setNotifOpen(false)}>{I.x(16)}</button>
+              </span>
+            </div>
+            {notifs.length === 0 && <p className="muted notif-empty">No notifications yet.</p>}
+            {notifs.map((n) => (
+              <button key={n.id} className={`notif-item ${n.read ? '' : 'unread'}`} onClick={() => markNotifRead(n)}>
+                <span className="notif-title">{n.title}</span>
+                <span className="notif-msg">{n.message}</span>
+                <span className="notif-time">{String(n.createdAt || '').slice(0, 16).replace('T', ' ')}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="page">
           {session.type === 'teacher' && (

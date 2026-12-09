@@ -111,6 +111,17 @@ const docBackend = {
     Object.assign(rec, patch); docSource.persist();
     return rec;
   },
+  /* Phase 5: removing a record exists for exactly one purpose — a
+     leave decision overridden back to Rejected removes the Leave
+     records that the approval itself SYNTHESIZED (they were never a
+     real marking event). Ordinary attendance is never deleted. */
+  async removeAttendanceById(id) {
+    const db = this.arrays();
+    const i = db.attendance.findIndex((a) => a.id === id);
+    if (i < 0) return false;
+    db.attendance.splice(i, 1); docSource.persist();
+    return true;
+  },
   /* Phase 4: lecture lifecycle writes (status transitions, generated-
      lecture refreshes). The composite key stays the lecture's identity;
      a patch that would collide on it throws { code: 11000 } exactly
@@ -208,6 +219,10 @@ const mongoBackend = {
     const d = await AttendanceModel.findOneAndUpdate({ id }, { $set: patch }, { new: true }).lean();
     return strip(d);
   },
+  async removeAttendanceById(id) {
+    const r = await AttendanceModel.deleteOne({ id });
+    return r.deletedCount > 0;
+  },
   async updateLectureById(id, patch) {
     const d = await LectureModel.findOneAndUpdate({ id }, { $set: patch }, { new: true }).lean();
     return strip(d);
@@ -292,6 +307,7 @@ async function findAttendance(lectureId, studentId) { return backend().getAttend
 async function attendanceForLecture(lectureId) { return backend().listAttendanceForLecture(lectureId); }
 async function attendanceForStudent(studentId) { return backend().listAttendanceForStudent(studentId); }
 async function updateAttendance(id, patch) { return backend().updateAttendanceById(id, patch); }
+async function removeAttendance(id) { return backend().removeAttendanceById(id); }
 async function updateLecture(id, patch) { return backend().updateLectureById(id, patch); }
 async function removeLecture(id) { return backend().removeLectureById(id); }
 
@@ -454,7 +470,7 @@ module.exports = {
   bindDocSource, bindMongo, setLegacyMode, mode, lectureKeyOf,
   listLectures, listAttendance, listAudit,
   findLectureByKey, getLectureById, createLecture,
-  findAttendance, attendanceForLecture, attendanceForStudent, insertAttendance, updateAttendance,
+  findAttendance, attendanceForLecture, attendanceForStudent, insertAttendance, updateAttendance, removeAttendance,
   updateLecture, removeLecture, lectureLifecycleDefaults, backfillLectureLifecycle,
   appendAudit, counts, replaceAll, migrateFrom, verifyAgainst,
   /* Test seam: inject a backend with mongo-identical unique-key

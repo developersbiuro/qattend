@@ -1073,7 +1073,67 @@ export function Scanner({ data, teacher }) {
 }
 
 /* -------------------------------- Leaves ------------------------------- */
-export function Leaves({ approverName = '' }) {
+/* Phase 5: the Super Admin's formal override — the ONLY way an
+   already-made leave decision can change. A reason is mandatory;
+   the server keeps the full decision history on the record and
+   applies/reverses the attendance effects of the final decision. */
+function LeaveOverrideForm({ leave, onDone }) {
+  const target = leave.status === 'Approved' ? 'Rejected' : 'Approved';
+  const [reason, setReason] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function submit() {
+    setErr('');
+    if (!reason.trim()) { setErr('A reason is required to override a decision.'); return; }
+    if (!window.confirm(`Change this leave from ${leave.status} to ${target}? The attendance effects will follow the new decision.`)) return;
+    setBusy(true);
+    try {
+      await api.post(`/api/leaves/${leave.id}/override`, { status: target, reason: reason.trim() });
+      setReason('');
+      onDone();
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+  return (
+    <div className="no-print" style={{ marginTop: 8, borderTop: '1px dashed var(--border)', paddingTop: 8 }}>
+      {err && <div className="error">{err}</div>}
+      <div className="row" style={{ alignItems: 'end' }}>
+        <div>
+          <label>Override reason (required)</label>
+          <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Why is this decision being changed?" />
+        </div>
+        <div style={{ flex: '0 0 auto' }}>
+          <button className="btn small amber" onClick={submit} disabled={busy}>
+            {busy ? 'Saving…' : `Override to ${target}`}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* The decision trail under a decided leave: the current decision
+   (who, when, why) and every earlier decision it replaced. */
+function LeaveDecisionTrail({ leave }) {
+  const history = Array.isArray(leave.decisionHistory) ? leave.decisionHistory : [];
+  if (leave.status === 'Pending' && history.length === 0) return null;
+  return (
+    <div className="muted" style={{ fontSize: 12.5, margin: '2px 0 14px' }}>
+      {leave.status !== 'Pending' && (
+        <div>
+          <b>{leave.status}</b> by {leave.decidedBy || '—'}
+          {leave.decidedAt ? ` • ${String(leave.decidedAt).slice(0, 16).replace('T', ' ')}` : ''}
+          {leave.decisionReason ? ` • Reason: ${leave.decisionReason}` : ''}
+        </div>
+      )}
+      {history.map((h, i) => (
+        <div key={i}>Earlier: {h.decision} by {h.decidedBy || '—'}{h.at ? ` • ${String(h.at).slice(0, 16).replace('T', ' ')}` : ''}{h.reason ? ` • Reason: ${h.reason}` : ''}</div>
+      ))}
+    </div>
+  );
+}
+
+export function Leaves({ approverName = '', isAdmin = false }) {
   const [leaves, setLeaves] = useState([]);
   const load = () => api.get('/api/leaves').then((r) => setLeaves(r.leaves)).catch(() => {});
   useEffect(() => { load(); }, []); // braces: never return the promise (React would treat it as the cleanup and crash on unmount)
@@ -1083,21 +1143,82 @@ export function Leaves({ approverName = '' }) {
     load();
   }
   return (
-    <div className="card">
-      <h3>Leave Applications</h3>
-      {leaves.map((l) => (
-        <LeaveLetter
-          key={l.id}
-          leave={l}
-          footerExtra={l.status === 'Pending' ? (
-            <span className="no-print">
-              <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>{' '}
-              <button className="btn small red" onClick={() => decide(l.id, 'Rejected')}>Reject</button>
-            </span>
-          ) : null}
-        />
+    <div>
+      <div className="card">
+        <h3>Leave Applications</h3>
+        {leaves.map((l) => (
+          <div key={l.id}>
+            <LeaveLetter
+              leave={l}
+              footerExtra={l.status === 'Pending' ? (
+                <span className="no-print">
+                  <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>{' '}
+                  <button className="btn small red" onClick={() => decide(l.id, 'Rejected')}>Reject</button>
+                </span>
+              ) : null}
+            />
+            <LeaveDecisionTrail leave={l} />
+            {isAdmin && l.status !== 'Pending' && <LeaveOverrideForm leave={l} onDone={load} />}
+          </div>
+        ))}
+        {leaves.length === 0 && <p className="muted">No leave applications.</p>}
+      </div>
+      <DisputesPanel />
+    </div>
+  );
+}
+
+/* Phase 5 (Spec 2 Part 6): student correction requests. The lecture's
+   teacher (or the Super Admin) accepts — the requested status is
+   applied through the normal correction mechanics — or rejects with
+   remarks. The server enforces who may decide what. */
+export function DisputesPanel() {
+  const [disputes, setDisputes] = useState([]);
+  const [remarks, setRemarks] = useState({});
+  const [err, setErr] = useState('');
+  const load = () => api.get('/api/disputes').then((r) => setDisputes(r.disputes || [])).catch(() => {});
+  useEffect(() => { load(); }, []); // braces: never return the promise (React would treat it as the cleanup and crash on unmount)
+  async function decide(d, decision) {
+    setErr('');
+    const rem = (remarks[d.id] || '').trim();
+    if (decision === 'Rejected' && !rem) { setErr('Remarks are required when rejecting a request — tell the student why.'); return; }
+    try {
+      await api.post(`/api/disputes/${d.id}/decision`, { decision, remarks: rem });
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
+  if (disputes.length === 0) return null;
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>Attendance Correction Requests</h3>
+      <p className="muted">Students who believe a record is wrong file these requests. Accepting applies the requested status (audit-logged, the student is notified); rejecting needs remarks.</p>
+      {err && <div className="error">{err}</div>}
+      {disputes.map((d) => (
+        <div key={d.id} style={{ borderTop: '1px solid var(--border)', padding: '10px 0' }}>
+          <div>
+            <b>{d.studentName}</b> <span className="muted">({d.collegeRoll})</span> — {d.subject}, {d.date}:{' '}
+            <b>{d.currentStatus}</b> → <b>{d.requestedStatus}</b>{' '}
+            <span className={`chip ${d.status === 'Pending' ? 'leave' : d.status === 'Accepted' ? 'present' : 'absent'}`}>{d.status}</span>
+          </div>
+          <div className="muted" style={{ fontSize: 13 }}>Reason: {d.reason}</div>
+          {d.status === 'Pending' ? (
+            <div className="row no-print" style={{ alignItems: 'end', marginTop: 6 }}>
+              <div>
+                <label>Remarks (required to reject)</label>
+                <input value={remarks[d.id] || ''} onChange={(e) => setRemarks((m) => ({ ...m, [d.id]: e.target.value }))} placeholder="Remarks for the student" />
+              </div>
+              <div style={{ flex: '0 0 auto' }}>
+                <button className="btn small green" onClick={() => decide(d, 'Accepted')}>Accept &amp; Apply</button>{' '}
+                <button className="btn small red" onClick={() => decide(d, 'Rejected')}>Reject</button>
+              </div>
+            </div>
+          ) : (
+            <div className="muted" style={{ fontSize: 12.5 }}>
+              Decided by {d.decidedBy}{d.decisionRemarks ? ` • Remarks: ${d.decisionRemarks}` : ''}
+            </div>
+          )}
+        </div>
       ))}
-      {leaves.length === 0 && <p className="muted">No leave applications.</p>}
     </div>
   );
 }

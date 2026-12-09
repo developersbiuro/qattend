@@ -19,6 +19,21 @@
 /* the denominator and is reported as "Not Marked".                   */
 /* ------------------------------------------------------------------ */
 
+/* Phase 5: the two Admin-configurable attendance policies. Both
+   default to the behaviour the system has always had (Late counts as
+   attended; approved leave removes its lectures from the eligible
+   denominator), so an untouched settings record changes nothing.
+   This helper is the ONLY place the settings are read — every
+   surface (overview, defaulters, student summary, reports, exports)
+   computes through the functions below and therefore follows. */
+function policyOf(db) {
+  const s = (db && db.settings) || {};
+  return {
+    lateCountsAsAttended: s.lateCountsAsAttended !== false,
+    excludeApprovedLeave: s.excludeApprovedLeave !== false,
+  };
+}
+
 function pct(attended, eligible) {
   return eligible ? Math.round((attended / eligible) * 1000) / 10 : 0;
 }
@@ -42,6 +57,7 @@ function eachDate(from, to) {
 
 /* Precomputed lookups over the whole database. */
 function buildIndex(db) {
+  const policy = policyOf(db);
   const recMap = new Map(); // `${lectureId}|${studentId}` -> attendance record
   const heldLectureIds = new Set(); // lectures that actually took place
   (db.attendance || []).forEach((a) => {
@@ -49,11 +65,17 @@ function buildIndex(db) {
     heldLectureIds.add(a.lectureId);
   });
   const leaveDates = new Map(); // studentId -> Set of approved-leave dates
-  (db.leaves || []).filter((l) => l.status === 'Approved').forEach((l) => {
-    if (!leaveDates.has(l.studentId)) leaveDates.set(l.studentId, new Set());
-    const set = leaveDates.get(l.studentId);
-    eachDate(l.fromDate, l.toDate).forEach((d) => set.add(d));
-  });
+  /* Phase 5 policy: when the Admin switches "exclude approved leave"
+     OFF, approved-leave dates no longer remove lectures from the
+     denominator — the set simply stays empty and the Leave records
+     count as (unattended) eligible rows like any other status. */
+  if (policy.excludeApprovedLeave) {
+    (db.leaves || []).filter((l) => l.status === 'Approved').forEach((l) => {
+      if (!leaveDates.has(l.studentId)) leaveDates.set(l.studentId, new Set());
+      const set = leaveDates.get(l.studentId);
+      eachDate(l.fromDate, l.toDate).forEach((d) => set.add(d));
+    });
+  }
   return { recMap, heldLectureIds, leaveDates };
 }
 
@@ -89,7 +111,8 @@ function studentRows(idx, student, lectures) {
   return rows;
 }
 
-function summarise(rows) {
+function summarise(rows, policy) {
+  const lateCounts = !policy || policy.lateCountsAsAttended !== false;
   const s = { present: 0, late: 0, absent: 0, leave: 0, notMarked: 0, eligible: rows.length, attended: 0, percentage: 0 };
   rows.forEach((r) => {
     if (r.status === 'Present') s.present++;
@@ -98,14 +121,16 @@ function summarise(rows) {
     else if (r.status === 'Leave') s.leave++;
     else s.notMarked++;
   });
-  s.attended = s.present + s.late;
+  /* Phase 5 policy: Late joins the numerator only when the Admin's
+     "Late counts as attended" setting is on (the default). */
+  s.attended = s.present + (lateCounts ? s.late : 0);
   s.percentage = pct(s.attended, s.eligible);
   return s;
 }
 
 /* Per-student stats over an already-filtered lecture list. */
 function studentStats(db, idx, student, lectures) {
-  return summarise(studentRows(idx, student, lectures));
+  return summarise(studentRows(idx, student, lectures), policyOf(db));
 }
 
 /* ------------------------- Reports query -------------------------- */
@@ -114,6 +139,7 @@ function studentStats(db, idx, student, lectures) {
 /* teacher scoping; an admin passes null.                             */
 function runReportQuery(db, filters = {}, actorTeacherId = null) {
   const idx = buildIndex(db);
+  const policy = policyOf(db);
   const f = {
     from: filters.from || '', to: filters.to || '',
     department: filters.department || '', session: filters.session || '',
@@ -148,12 +174,12 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
        were all excluded by approved leave still appears with 0. */
     if (!lectures.some((l) => sameScope(l, s))) return;
     const rows = studentRows(idx, s, lectures);
-    const agg = summarise(rows);
+    const agg = summarise(rows, policy);
     summary.push({
       studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll,
       department: s.department, session: s.session, semester: s.semester || '7th', shift: s.shift,
       present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
-      notMarked: agg.notMarked, eligible: agg.eligible, percentage: agg.percentage,
+      notMarked: agg.notMarked, eligible: agg.eligible, attended: agg.attended, percentage: agg.percentage,
     });
     rows.forEach((r) => detailedAll.push({
       lectureId: r.lecture.id, date: r.lecture.date, subject: r.lecture.subject,
@@ -186,7 +212,7 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
     });
   });
   const teacherWise = [...teacherWiseMap.values()].map((t) => {
-    const agg = summarise(t.rows);
+    const agg = summarise(t.rows, policy);
     return {
       teacherId: t.teacherId, teacherName: t.teacherName, lectures: t.lectures,
       present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
@@ -205,7 +231,7 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
     e.rows.push(r);
   });
   const monthly = [...monthMap.values()].map((e) => {
-    const agg = summarise(e.rows.map((r) => ({ status: r.status })));
+    const agg = summarise(e.rows.map((r) => ({ status: r.status })), policy);
     return {
       month: e.month, lectures: e.lectureIds.size,
       present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
@@ -213,7 +239,7 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
     };
   }).sort((a, b) => (a.month < b.month ? -1 : 1));
 
-  const totalsAgg = summarise(detailedAll.map((r) => ({ status: r.status })));
+  const totalsAgg = summarise(detailedAll.map((r) => ({ status: r.status })), policy);
   const threshold = Number.isFinite(Number(filters.threshold)) ? Number(filters.threshold) : 75;
 
   return {
@@ -232,7 +258,8 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
       defaulters: summary.filter((s) => s.eligible > 0 && s.percentage < threshold).length,
     },
     threshold,
+    policy,
   };
 }
 
-module.exports = { pct, scopeKey, sameScope, eachDate, buildIndex, isEligible, studentRows, summarise, studentStats, runReportQuery };
+module.exports = { pct, scopeKey, sameScope, eachDate, buildIndex, isEligible, studentRows, summarise, studentStats, runReportQuery, policyOf };

@@ -31,6 +31,19 @@ function migrate(data) {
   if (!Array.isArray(data.exports)) { data.exports = []; changed = true; }
   if (!data.settings || typeof data.settings !== 'object') { data.settings = { defaulterThreshold: 75 }; changed = true; }
   if (!Number.isFinite(Number(data.settings.defaulterThreshold))) { data.settings.defaulterThreshold = 75; changed = true; }
+  /* Phase 5: the two configurable attendance policies. Both default
+     to the behaviour the system has always had (Late counts as
+     attended; approved leave excluded from denominators), so adding
+     the keys changes no number anywhere. */
+  if (data.settings.lateCountsAsAttended === undefined) { data.settings.lateCountsAsAttended = true; changed = true; }
+  if (data.settings.excludeApprovedLeave === undefined) { data.settings.excludeApprovedLeave = true; changed = true; }
+  /* Phase 5: in-app notifications + student correction requests
+     (disputes) live in the main document alongside leaves. */
+  if (!Array.isArray(data.notifications)) { data.notifications = []; changed = true; }
+  if (!Array.isArray(data.disputes)) { data.disputes = []; changed = true; }
+  if (!data.counters) data.counters = {};
+  if (!Number.isFinite(Number(data.counters.notification))) { data.counters.notification = 0; changed = true; }
+  if (!Number.isFinite(Number(data.counters.dispute))) { data.counters.dispute = 0; changed = true; }
   if (!data.counters) data.counters = {};
   if (!Number.isFinite(Number(data.counters.export))) { data.counters.export = 0; changed = true; }
   /* Phase 4: the timetable (recurring weekly entries) lives in the

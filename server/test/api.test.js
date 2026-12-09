@@ -1670,3 +1670,416 @@ test('phase4 migration defaults: seed lectures are Closed with null times; total
   assert.equal(def.json.defaulters.length, 2);
   await resetAll();
 });
+
+/* ============================ Phase 5 =============================== */
+/* Leave completion (overlap validation, profile-loaded fields, the
+   formal Admin override), calculation-policy settings, the real
+   notifications system, student correction requests (disputes), and
+   the carried DP-5 idle-timeout test. */
+
+test('phase5 leave: overlapping applications refused (409); academic fields come from the profile', async () => {
+  await resetAll();
+  const me = await req('GET', `/api/student/${tokens.studentId}/summary`, { token: tokens.student });
+  const profile = me.json.student;
+  // The client sends WRONG academic fields on purpose — the server
+  // must ignore them and store the profile's values.
+  const applied = await req('POST', '/api/leaves', {
+    token: tokens.student,
+    body: {
+      fromDate: '2026-03-02', toDate: '2026-03-04', reason: 'Fever / Illness', leaveType: 'Sick Leave',
+      department: 'Computer Science', session: '2024-2028', semester: '1st Semester', shift: 'Morning',
+    },
+  });
+  assert.equal(applied.status, 200, JSON.stringify(applied.json));
+  const lv = applied.json.leave;
+  assert.equal(lv.department, profile.department, 'department must come from the profile');
+  assert.equal(lv.session, profile.session, 'session must come from the profile');
+  assert.equal(lv.shift, profile.shift, 'shift must come from the profile');
+  assert.equal(lv.programme, profile.program || '', 'programme must come from the profile');
+  assert.equal(lv.semester, `${profile.semester} Semester`, 'semester label must derive from the profile');
+  assert.deepEqual(lv.decisionHistory, []);
+  // Overlapping the PENDING application → 409 naming the conflict.
+  const overlap = await req('POST', '/api/leaves', {
+    token: tokens.student,
+    body: { fromDate: '2026-03-03', toDate: '2026-03-05', reason: 'Personal Work', leaveType: 'Casual Leave' },
+  });
+  assert.equal(overlap.status, 409, JSON.stringify(overlap.json));
+  assert.match(overlap.json.error, /2026-03-02/);
+  assert.match(overlap.json.error, /2026-03-04/);
+  assert.equal(overlap.json.conflict.id, lv.id);
+  // A non-overlapping application is fine.
+  const ok2 = await req('POST', '/api/leaves', {
+    token: tokens.student,
+    body: { fromDate: '2026-03-10', toDate: '2026-03-11', reason: 'Personal Work', leaveType: 'Casual Leave' },
+  });
+  assert.equal(ok2.status, 200, JSON.stringify(ok2.json));
+  // Reject the first application → its dates no longer block.
+  assert.equal((await req('POST', `/api/leaves/${lv.id}/decision`, { token: tokens.t101, body: { status: 'Rejected' } })).status, 200);
+  const afterReject = await req('POST', '/api/leaves', {
+    token: tokens.student,
+    body: { fromDate: '2026-03-03', toDate: '2026-03-05', reason: 'Personal Work', leaveType: 'Casual Leave' },
+  });
+  assert.equal(afterReject.status, 200, 'a Rejected application must not block a fresh one');
+  // Approve that one → its dates block again.
+  assert.equal((await req('POST', `/api/leaves/${afterReject.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Approved' } })).status, 200);
+  const blockedByApproved = await req('POST', '/api/leaves', {
+    token: tokens.student,
+    body: { fromDate: '2026-03-04', toDate: '2026-03-06', reason: 'Personal Work', leaveType: 'Casual Leave' },
+  });
+  assert.equal(blockedByApproved.status, 409, 'an Approved application must block overlapping dates');
+  await resetAll();
+});
+
+test('phase5 leave override: Admin-only, reason mandatory, history kept, effects reverse and re-apply', async () => {
+  await resetAll();
+  const reg = await req('POST', '/api/students', {
+    token: tokens.t101,
+    body: { name: 'Override Student', collegeRoll: '900011', gcRoll: '900111', phone: '0300-0000011', ...SCOPE, program: 'BS-IT', semester: '5th' },
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.json));
+  const sid = reg.json.student.id;
+  const mark = (date, studentId, status, extra = {}) => req('POST', '/api/attendance/mark', {
+    token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, studentId, status, ...extra },
+  });
+  // D1: the student is marked Absent (a record the approval will CONVERT).
+  assert.equal((await mark('2026-02-02', sid, 'Absent')).status, 200);
+  // D2: the lecture exists (Abdullah marked) but the student has NO
+  // record (a record the approval will CREATE).
+  assert.equal((await mark('2026-02-03', tokens.studentId, 'Present')).status, 200);
+  await activateStudent('900011', '900111', '900111');
+  const stLogin = await loginStudent('900011', '900111');
+  const applied = await req('POST', '/api/leaves', {
+    token: stLogin.token,
+    body: { fromDate: '2026-02-02', toDate: '2026-02-03', reason: 'Fever / Illness', leaveType: 'Sick Leave' },
+  });
+  assert.equal(applied.status, 200, JSON.stringify(applied.json));
+  const leaveId = applied.json.leave.id;
+  const febQuery = () => req('GET', '/api/reports/query?collegeRoll=900011&from=2026-02-01&to=2026-02-28', { token: tokens.t101 })
+    .then((q) => q.json.summary.find((s) => s.studentId === sid));
+  let row = await febQuery();
+  assert.equal(row.absent, 1); assert.equal(row.notMarked, 1); assert.equal(row.eligible, 2);
+  // Override guards BEFORE any decision: a Pending leave cannot be overridden.
+  const pendingOverride = await req('POST', `/api/leaves/${leaveId}/override`, { token: tokens.admin, body: { status: 'Approved', reason: 'too early' } });
+  assert.equal(pendingOverride.status, 400, 'override of a Pending leave must be refused');
+  // Teacher approves → conversion + synthesis.
+  assert.equal((await req('POST', `/api/leaves/${leaveId}/decision`, { token: tokens.t101, body: { status: 'Approved' } })).status, 200);
+  row = await febQuery();
+  assert.equal(row.eligible, 0, 'both February lectures are on approved leave — excluded from the denominator');
+  // The double-decision guard still applies to the normal endpoint…
+  assert.equal((await req('POST', `/api/leaves/${leaveId}/decision`, { token: tokens.t101, body: { status: 'Rejected' } })).status, 409);
+  // …and override is Admin-only, reason mandatory, must change the decision.
+  assert.equal((await req('POST', `/api/leaves/${leaveId}/override`, { token: tokens.t101, body: { status: 'Rejected', reason: 'teacher attempt' } })).status, 403);
+  assert.equal((await req('POST', `/api/leaves/${leaveId}/override`, { token: tokens.admin, body: { status: 'Rejected' } })).status, 400, 'override without a reason must be refused');
+  assert.equal((await req('POST', `/api/leaves/${leaveId}/override`, { token: tokens.admin, body: { status: 'Approved', reason: 'same decision' } })).status, 409);
+  // THE OVERRIDE: Approved → Rejected reverses both effects.
+  const ov = await req('POST', `/api/leaves/${leaveId}/override`, { token: tokens.admin, body: { status: 'Rejected', reason: 'Leave letter was not genuine' } });
+  assert.equal(ov.status, 200, JSON.stringify(ov.json));
+  assert.equal(ov.json.leave.status, 'Rejected');
+  assert.equal(ov.json.leave.decidedBy, 'Super Admin');
+  assert.equal(ov.json.leave.decisionReason, 'Leave letter was not genuine');
+  assert.equal(ov.json.leave.decisionHistory.length, 1);
+  assert.equal(ov.json.leave.decisionHistory[0].decision, 'Approved');
+  assert.equal(ov.json.leave.decisionHistory[0].decidedBy, 'Prof. Ayesha Khan');
+  row = await febQuery();
+  assert.equal(row.absent, 1, 'the converted record must be restored to Absent');
+  assert.equal(row.notMarked, 1, 'the synthesized Leave record must be removed (Not Marked again)');
+  assert.equal(row.eligible, 2);
+  // Every adjustment is in the audit log.
+  const audit = await req('GET', '/api/audit', { token: tokens.admin });
+  assert.ok(audit.json.audit.some((a) => a.type === 'leave-override' && a.leaveId === leaveId), 'override must be audit-logged');
+  assert.equal(audit.json.audit.filter((a) => a.type === 'leave-reversal' && a.studentId === sid).length, 2, 'both reversals must be audit-logged');
+  // The student was notified of the changed decision.
+  const sNotifs = await req('GET', '/api/notifications', { token: stLogin.token });
+  assert.ok(sNotifs.json.notifications.some((n) => n.type === 'leave-decided' && n.relatedId === leaveId));
+  // Override back to Approved re-applies the effects; history grows.
+  const ov2 = await req('POST', `/api/leaves/${leaveId}/override`, { token: tokens.admin, body: { status: 'Approved', reason: 'Verified with the college office' } });
+  assert.equal(ov2.status, 200, JSON.stringify(ov2.json));
+  assert.equal(ov2.json.leave.decisionHistory.length, 2);
+  assert.equal(ov2.json.leave.decisionHistory[1].decision, 'Rejected');
+  row = await febQuery();
+  assert.equal(row.eligible, 0, 're-approval must exclude both lectures again');
+  const regDay = await req('GET', '/api/reports/register?date=2026-02-03', { token: tokens.t101 });
+  const lec = regDay.json.lectures.find((l) => l.subject === SUBJ);
+  assert.equal(lec.roster.find((s) => s.id === sid).status, 'Leave', 're-approval re-creates the synthesized Leave record');
+  await resetAll();
+});
+
+test('phase5 policy toggles: Late and approved-leave policies move summary AND reports together, then restore', async () => {
+  await resetAll();
+  const reg = await req('POST', '/api/students', {
+    token: tokens.t101,
+    body: { name: 'Policy Student', collegeRoll: '900021', gcRoll: '900121', phone: '0300-0000021', ...SCOPE, program: 'BS-IT', semester: '5th' },
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.json));
+  const sid = reg.json.student.id;
+  const mark = (date, studentId, status) => req('POST', '/api/attendance/mark', {
+    token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, studentId, status },
+  });
+  assert.equal((await mark('2026-04-06', sid, 'Late')).status, 200);
+  assert.equal((await mark('2026-04-07', sid, 'Late')).status, 200);
+  assert.equal((await mark('2026-04-08', sid, 'Present')).status, 200);
+  assert.equal((await mark('2026-04-09', sid, 'Absent')).status, 200);
+  // A lecture on 2026-04-10 covered by approved leave (record synthesized).
+  assert.equal((await mark('2026-04-10', tokens.studentId, 'Present')).status, 200);
+  await activateStudent('900021', '900121', '900121');
+  const stLogin = await loginStudent('900021', '900121');
+  const applied = await req('POST', '/api/leaves', {
+    token: stLogin.token,
+    body: { fromDate: '2026-04-10', toDate: '2026-04-10', reason: 'Personal Work', leaveType: 'Casual Leave' },
+  });
+  assert.equal((await req('POST', `/api/leaves/${applied.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Approved' } })).status, 200);
+  const aprRow = () => req('GET', '/api/reports/query?collegeRoll=900021&from=2026-04-01&to=2026-04-30', { token: tokens.t101 })
+    .then((q) => q.json.summary.find((s) => s.studentId === sid));
+  const consistency = async () => {
+    // The student summary (unranged) and the unranged reports query
+    // must agree under EVERY policy — one shared service.
+    const qAll = await req('GET', '/api/reports/query?collegeRoll=900021', { token: tokens.admin });
+    const rowAll = qAll.json.summary.find((s) => s.studentId === sid);
+    const own = await req('GET', `/api/student/${sid}/summary`, { token: tokens.t101 });
+    assert.equal(own.json.overall.percentage, rowAll.percentage, 'summary and reports must agree');
+    assert.equal(own.json.overall.total, rowAll.eligible, 'summary and reports must agree');
+    return rowAll;
+  };
+  // Baseline (both policies ON = the system's historic behaviour).
+  let row = await aprRow();
+  assert.equal(row.eligible, 4); assert.equal(row.percentage, 75, 'baseline: (1 Present + 2 Late) / 4');
+  await consistency();
+  // Settings guards.
+  assert.equal((await req('POST', '/api/settings', { token: tokens.t101, body: { lateCountsAsAttended: false } })).status, 403);
+  assert.equal((await req('POST', '/api/settings', { token: tokens.admin, body: { lateCountsAsAttended: 'yes' } })).status, 400);
+  assert.equal((await req('POST', '/api/settings', { token: tokens.admin, body: {} })).status, 400);
+  // Flip Late OFF → the percentage drops by exactly the Late share (2 of 4 = 50 points).
+  const flip = await req('POST', '/api/settings', { token: tokens.admin, body: { lateCountsAsAttended: false } });
+  assert.equal(flip.status, 200, JSON.stringify(flip.json));
+  assert.equal(flip.json.lateCountsAsAttended, false);
+  assert.equal(flip.json.excludeApprovedLeave, true, 'an untouched toggle keeps its value');
+  row = await aprRow();
+  assert.equal(row.eligible, 4);
+  assert.equal(row.attended, 1, 'only the Present counts now');
+  assert.equal(row.percentage, 25, 'drop = exactly the Late share');
+  await consistency();
+  // Flip Late back ON, approved-leave exclusion OFF → the leave day
+  // enters the denominator as Leave (not attended).
+  assert.equal((await req('POST', '/api/settings', { token: tokens.admin, body: { lateCountsAsAttended: true, excludeApprovedLeave: false } })).status, 200);
+  row = await aprRow();
+  assert.equal(row.leave, 1);
+  assert.equal(row.eligible, 5, 'the approved-leave lecture now counts in the denominator');
+  assert.equal(row.percentage, 60, '3 attended / 5 eligible');
+  await consistency();
+  // Restore both defaults → the baseline returns exactly, and a
+  // student at exactly 75% is NOT a defaulter (strictly-below rule).
+  assert.equal((await req('POST', '/api/settings', { token: tokens.admin, body: { excludeApprovedLeave: true } })).status, 200);
+  row = await aprRow();
+  assert.equal(row.eligible, 4); assert.equal(row.percentage, 75);
+  const def = await req('GET', '/api/reports/defaulters', { token: tokens.admin });
+  assert.ok(!def.json.defaulters.some((d) => d.studentId === sid), 'exactly 75% is not a defaulter');
+  await resetAll();
+});
+
+test('phase5 notifications: real events reach the right people; scoping is airtight; announcements fan out', async () => {
+  await resetAll();
+  const notifsOf = (token) => req('GET', '/api/notifications', { token }).then((r) => r.json.notifications);
+  // The demo student applies for leave → Admin + assigned teacher
+  // (T-101) are notified; the unassigned teacher (T-102) is NOT.
+  const applied = await req('POST', '/api/leaves', {
+    token: tokens.student,
+    body: { fromDate: '2026-05-06', toDate: '2026-05-07', reason: 'Family Function', leaveType: 'Casual Leave' },
+  });
+  assert.equal(applied.status, 200, JSON.stringify(applied.json));
+  const leaveId = applied.json.leave.id;
+  const adminNotifs = await notifsOf(tokens.admin);
+  const submitted = adminNotifs.find((n) => n.type === 'leave-submitted' && n.relatedId === leaveId);
+  assert.ok(submitted, 'admin must be notified of the submission');
+  assert.ok((await notifsOf(tokens.t101)).some((n) => n.type === 'leave-submitted' && n.relatedId === leaveId), 'assigned teacher must be notified');
+  assert.ok(!(await notifsOf(tokens.t102)).some((n) => n.relatedId === leaveId), 'unassigned teacher must NOT be notified');
+  // Decision → the student is notified.
+  assert.equal((await req('POST', `/api/leaves/${leaveId}/decision`, { token: tokens.t101, body: { status: 'Approved' } })).status, 200);
+  assert.ok((await notifsOf(tokens.student)).some((n) => n.type === 'leave-decided' && n.relatedId === leaveId));
+  // A correction → the student is notified.
+  const lec = await req('POST', '/api/attendance/mark', {
+    token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-11', studentId: tokens.studentId, status: 'Absent' },
+  });
+  assert.equal(lec.status, 200);
+  const corr = await req('POST', '/api/attendance/mark', {
+    token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-11', studentId: tokens.studentId, status: 'Present', reason: 'He arrived after the register was taken' },
+  });
+  assert.equal(corr.status, 200); assert.equal(corr.json.corrected, true);
+  assert.ok((await notifsOf(tokens.student)).some((n) => n.type === 'attendance-corrected'));
+  // Cross-user access is impossible: the student cannot mark the
+  // ADMIN's notification read (404 — its existence is not revealed),
+  // and lists never mix.
+  assert.equal((await req('POST', `/api/notifications/${submitted.id}/read`, { token: tokens.student, body: {} })).status, 404);
+  const adminStill = await notifsOf(tokens.admin);
+  assert.equal(adminStill.find((n) => n.id === submitted.id).read, false, 'the admin notification must stay unread');
+  assert.ok((await notifsOf(tokens.student)).every((n) => n.userRole === 'student'));
+  // Unread count + mark-all.
+  const before = await req('GET', '/api/notifications/unread-count', { token: tokens.student });
+  assert.ok(before.json.unread >= 2, `student should have unread notifications, got ${before.json.unread}`);
+  const all = await req('POST', '/api/notifications/read-all', { token: tokens.student, body: {} });
+  assert.equal(all.status, 200); assert.ok(all.json.updated >= 2);
+  assert.equal((await req('GET', '/api/notifications/unread-count', { token: tokens.student })).json.unread, 0);
+  // Announcements: fan-out counts and audience scoping.
+  assert.equal((await req('POST', '/api/notifications/announce', { token: tokens.t101, body: { audience: 'students', message: 'x' } })).status, 403);
+  assert.equal((await req('POST', '/api/notifications/announce', { token: tokens.admin, body: { audience: 'students', message: '  ' } })).status, 400);
+  assert.equal((await req('POST', '/api/notifications/announce', { token: tokens.admin, body: { audience: 'everybody', message: 'x' } })).status, 400);
+  const boot = await req('GET', '/api/bootstrap', { token: tokens.admin });
+  const activeStudents = boot.json.students.filter((s) => s.active !== false).length;
+  const ann = await req('POST', '/api/notifications/announce', { token: tokens.admin, body: { audience: 'students', message: 'College closed tomorrow' } });
+  assert.equal(ann.status, 200, JSON.stringify(ann.json));
+  assert.equal(ann.json.sent, activeStudents, 'one notification per active student');
+  assert.ok((await notifsOf(tokens.student)).some((n) => n.type === 'admin-announcement' && /College closed tomorrow/.test(n.message)));
+  assert.ok(!(await notifsOf(tokens.t102)).some((n) => n.type === 'admin-announcement'), 'a students-only announcement must not reach teachers');
+  const annT = await req('POST', '/api/notifications/announce', { token: tokens.admin, body: { audience: 'teachers', message: 'Staff meeting at noon' } });
+  assert.equal(annT.json.sent, boot.json.teachers.filter((t) => t.active !== false).length);
+  assert.ok((await notifsOf(tokens.t102)).some((n) => n.type === 'admin-announcement'));
+  await resetAll();
+});
+
+test('phase5 low-attendance warning: fires once, never stacks within 7 days', async () => {
+  await resetAll();
+  const reg = await req('POST', '/api/students', {
+    token: tokens.t101,
+    body: { name: 'Warning Student', collegeRoll: '900031', gcRoll: '900131', phone: '0300-0000031', ...SCOPE, program: 'BS-IT', semester: '5th' },
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.json));
+  const sid = reg.json.student.id;
+  await activateStudent('900031', '900131', '900131');
+  const stLogin = await loginStudent('900031', '900131');
+  const warnings = () => req('GET', '/api/notifications', { token: stLogin.token })
+    .then((r) => r.json.notifications.filter((n) => n.type === 'low-attendance'));
+  const markAbsent = (date) => req('POST', '/api/attendance/mark', {
+    token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, studentId: sid, status: 'Absent' },
+  });
+  assert.equal((await markAbsent('2026-05-12')).status, 200);
+  assert.equal((await warnings()).length, 1, 'falling below the threshold must warn the student once');
+  assert.equal((await markAbsent('2026-05-13')).status, 200);
+  assert.equal((await warnings()).length, 1, 'an unread warning suppresses duplicates');
+  // Even after the student reads it, no second warning within 7 days.
+  const w = (await warnings())[0];
+  assert.equal((await req('POST', `/api/notifications/${w.id}/read`, { token: stLogin.token, body: {} })).status, 200);
+  assert.equal((await markAbsent('2026-05-14')).status, 200);
+  assert.equal((await warnings()).length, 1, 'the 7-day window suppresses a fresh warning');
+  await resetAll();
+});
+
+test('phase5 disputes: student files against his own record only; accept applies the correction; reject needs remarks', async () => {
+  await resetAll();
+  const mark = (date, studentId, status) => req('POST', '/api/attendance/mark', {
+    token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, studentId, status },
+  });
+  const lecRes = await mark('2026-06-08', tokens.studentId, 'Absent');
+  assert.equal(lecRes.status, 200);
+  const lectureId = lecRes.json.lecture.id;
+  // Guards: no reason → 400; same status → 400; unknown lecture → 404.
+  assert.equal((await req('POST', '/api/disputes', { token: tokens.student, body: { lectureId, requestedStatus: 'Present' } })).status, 400);
+  assert.equal((await req('POST', '/api/disputes', { token: tokens.student, body: { lectureId, requestedStatus: 'Absent', reason: 'x' } })).status, 400);
+  assert.equal((await req('POST', '/api/disputes', { token: tokens.student, body: { lectureId: 'LEC-99999', requestedStatus: 'Present', reason: 'x' } })).status, 404);
+  // File it properly.
+  const filed = await req('POST', '/api/disputes', {
+    token: tokens.student,
+    body: { lectureId, requestedStatus: 'Present', reason: 'I was present — my card was scanned late' },
+  });
+  assert.equal(filed.status, 200, JSON.stringify(filed.json));
+  const dispute = filed.json.dispute;
+  assert.equal(dispute.status, 'Pending');
+  assert.equal(dispute.currentStatus, 'Absent');
+  assert.equal(dispute.teacherId, 'T-101');
+  // A second OPEN dispute on the same record → 409.
+  assert.equal((await req('POST', '/api/disputes', { token: tokens.student, body: { lectureId, requestedStatus: 'Late', reason: 'again' } })).status, 409);
+  // Another student has no record in this lecture → he cannot dispute it.
+  const reg2 = await req('POST', '/api/students', {
+    token: tokens.t101,
+    body: { name: 'Other Student', collegeRoll: '900041', gcRoll: '900141', phone: '0300-0000041', ...SCOPE, program: 'BS-IT', semester: '5th' },
+  });
+  assert.equal(reg2.status, 200);
+  await activateStudent('900041', '900141', '900141');
+  const other = await loginStudent('900041', '900141');
+  const foreign = await req('POST', '/api/disputes', { token: other.token, body: { lectureId, requestedStatus: 'Present', reason: 'not mine' } });
+  assert.equal(foreign.status, 400, 'a student can only dispute a record of his own');
+  // The lecture's teacher and the Admin were notified; the decider
+  // guards hold: another teacher cannot decide it.
+  assert.ok((await req('GET', '/api/notifications', { token: tokens.t101 })).json.notifications
+    .some((n) => n.type === 'attendance-dispute' && n.relatedId === dispute.id));
+  assert.equal((await req('POST', `/api/disputes/${dispute.id}/decision`, { token: tokens.t102, body: { decision: 'Accepted' } })).status, 403);
+  // Reject without remarks → 400; with remarks → decided + student told.
+  assert.equal((await req('POST', `/api/disputes/${dispute.id}/decision`, { token: tokens.t101, body: { decision: 'Rejected' } })).status, 400);
+  const rej = await req('POST', `/api/disputes/${dispute.id}/decision`, { token: tokens.t101, body: { decision: 'Rejected', remarks: 'You were not in the class list that day' } });
+  assert.equal(rej.status, 200, JSON.stringify(rej.json));
+  assert.equal(rej.json.dispute.status, 'Rejected');
+  assert.ok((await req('GET', '/api/notifications', { token: tokens.student })).json.notifications
+    .some((n) => n.type === 'dispute-decided'));
+  // Double decision → 409.
+  assert.equal((await req('POST', `/api/disputes/${dispute.id}/decision`, { token: tokens.t101, body: { decision: 'Accepted' } })).status, 409);
+  // A fresh record, disputed and ACCEPTED: the correction is applied
+  // through the audit-logged correction flow and the student notified.
+  const lec2 = await mark('2026-06-10', tokens.studentId, 'Late');
+  assert.equal(lec2.status, 200);
+  const filed2 = await req('POST', '/api/disputes', {
+    token: tokens.student,
+    body: { lectureId: lec2.json.lecture.id, requestedStatus: 'Present', reason: 'I was on time — the scanner was down' },
+  });
+  assert.equal(filed2.status, 200, JSON.stringify(filed2.json));
+  const acc = await req('POST', `/api/disputes/${filed2.json.dispute.id}/decision`, { token: tokens.t101, body: { decision: 'Accepted' } });
+  assert.equal(acc.status, 200, JSON.stringify(acc.json));
+  const regDay = await req('GET', '/api/reports/register?date=2026-06-10', { token: tokens.t101 });
+  const lecRow = regDay.json.lectures.find((l) => l.subject === SUBJ);
+  assert.equal(lecRow.roster.find((s) => s.id === tokens.studentId).status, 'Present', 'accepting must apply the requested status');
+  const audit = await req('GET', '/api/audit', { token: tokens.admin });
+  assert.ok(audit.json.audit.some((a) => a.type === 'attendance-correction' && /Correction request/.test(a.reason || '')), 'the applied correction must be audit-logged with the dispute as its reason');
+  const sum = await req('GET', `/api/student/${tokens.studentId}/summary`, { token: tokens.student });
+  assert.equal(sum.json.disputes.length, 2, 'the student sees both of his requests in My Attendance');
+  assert.ok((await req('GET', '/api/notifications', { token: tokens.student })).json.notifications
+    .some((n) => n.type === 'attendance-corrected'));
+  await resetAll();
+});
+
+test('phase5 generation notification: tomorrow\u2019s generated lectures notify the assigned teacher once per run', async () => {
+  await resetAll();
+  const tomorrow = p4plus(1);
+  const tomorrowDay = new Date(`${tomorrow}T12:00:00`).toLocaleDateString('en-US', { weekday: 'long' });
+  const entry = {
+    department: 'Information Technology', programme: 'BS-IT', session: '2023-2027',
+    semester: '7th', shift: 'Evening', subject: 'Programming Fundamentals', teacherId: 'T-101',
+    day: tomorrowDay, startTime: '15:00', endTime: '16:00', room: 'Lab 9',
+    effectiveFrom: tomorrow, effectiveTo: p4plus(40),
+  };
+  const created = await req('POST', '/api/timetable', { token: tokens.admin, body: entry });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  assert.ok(created.json.generation.createdTomorrow >= 1, 'the run must report lectures created for tomorrow');
+  const genNotifs = () => req('GET', '/api/notifications', { token: tokens.t101 })
+    .then((r) => r.json.notifications.filter((n) => n.type === 'lecture-generated'));
+  const first = await genNotifs();
+  assert.equal(first.length, 1, 'exactly one summary notification for the run');
+  assert.match(first[0].message, /tomorrow/);
+  // Regenerating creates nothing new → no second notification.
+  const regen = await req('POST', `/api/timetable/${created.json.entry.id}/generate`, { token: tokens.admin, body: {} });
+  assert.equal(regen.status, 200);
+  assert.equal(regen.json.generation.created, 0);
+  assert.equal((await genNotifs()).length, 1);
+  await resetAll();
+});
+
+test('phase5 DP-5 idle timeout: a student session idle 8 days is refused; a fresh login works', async () => {
+  const sessions = require('../src/sessions');
+  const fakeSessions = makeFakeSessionBackend();
+  sessions._setBackendForTest(fakeSessions);
+  try {
+    const login = await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', password: '113536' } });
+    assert.equal(login.status, 200, 'student login');
+    const token = login.json.token;
+    assert.ok(fakeSessions.cell.docs.has(token), 'the session must live in the sessions store');
+    assert.equal((await req('GET', '/api/bootstrap', { token })).status, 200, 'a fresh session works');
+    // Simulate 8 idle days by ageing the stored session document —
+    // exactly what the passage of time does to lastSeenAt.
+    const doc = fakeSessions.cell.docs.get(token);
+    doc.lastSeenAt = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    assert.equal((await req('GET', '/api/bootstrap', { token })).status, 401, 'idle beyond 7 days must be refused (DP-5)');
+    // A fresh login is unaffected.
+    const fresh = await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', password: '113536' } });
+    assert.equal(fresh.status, 200);
+    assert.equal((await req('GET', '/api/bootstrap', { token: fresh.json.token })).status, 200);
+  } finally {
+    sessions._setBackendForTest(null);
+    await resetAll();
+  }
+});

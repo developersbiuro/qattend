@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { api, DEPARTMENTS, SESSIONS, LEAVE_REASONS, SEMESTERS, academicLists } from '../api.js';
+import { api, LEAVE_REASONS } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
 import { I, HeroRow, StatCard, AttendanceChart, QuickActions, RecentActivity } from './Dashboard.jsx';
@@ -65,23 +65,18 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
   const [sum, setSum] = useState(null);
   const blankLeave = () => ({
     fromDate: '', toDate: '', leaveType: 'Casual Leave',
-    department: student.department || '', session: student.session || '',
-    semester: '', reason: LEAVE_REASONS[0], reasonDetail: '',
+    reason: LEAVE_REASONS[0], reasonDetail: '',
     contact: student.phone || '',
   });
   const [leave, setLeave] = useState(blankLeave);
   const [printLeaveId, setPrintLeaveId] = useState(null);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-
-  /* Phase 3 (GAP-016): the leave form's department/session options
-     read the database-managed academic structure (active records);
-     the constants are only the offline fallback inside the helper. */
-  const [acad, setAcad] = useState(null);
-  useEffect(() => { api.get('/api/academic').then((r) => setAcad(r)).catch(() => {}); }, []);
-  const acadLists = academicLists(acad ? { academic: acad } : null);
-  const deptOptions = [...new Set([student.department, ...acadLists.departments].filter(Boolean))];
-  const sessionOptions = [...new Set([student.session, ...acadLists.sessions].filter(Boolean))];
+  /* Phase 5 (Spec 2 Part 6): correction-request (dispute) form state. */
+  const [disputeFor, setDisputeFor] = useState('');
+  const [disputeForm, setDisputeForm] = useState({ requestedStatus: 'Present', reason: '' });
+  const [dMsg, setDMsg] = useState('');
+  const [dErr, setDErr] = useState('');
 
   function printCard() {
     setPrintLeaveId(null);
@@ -106,12 +101,15 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
   });
   const dates = Object.keys(byDate).sort().reverse();
 
-  /* Own daily present-% for the last 5 class days with marked lectures. */
+  /* Own daily present-% for the last 5 class days with marked lectures.
+     Phase 5: whether Late counts as attended follows the Admin's
+     calculation policy, exactly like the server. */
+  const lateCounts = !sum.policy || sum.policy.lateCountsAsAttended !== false;
   const mySeries = Object.keys(byDate).sort()
     .map((date) => {
       const day = byDate[date].filter((l) => l.status !== 'Not Marked');
       if (!day.length) return null;
-      const present = day.filter((l) => l.status === 'Present' || l.status === 'Late').length;
+      const present = day.filter((l) => l.status === 'Present' || (lateCounts && l.status === 'Late')).length;
       const d = new Date(`${date}T12:00:00`);
       return {
         date,
@@ -166,6 +164,22 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
     } catch (ex) { setErr(ex.message); }
   }
 
+  /* Phase 5 (Spec 2 Part 6): file a correction request against one of
+     MY OWN records. The teacher/Admin decides; I never edit attendance
+     myself. */
+  const openDisputeLectures = new Set((sum.disputes || []).filter((d) => d.status === 'Pending').map((d) => d.lectureId));
+  async function submitDispute(lectureId) {
+    setDMsg(''); setDErr('');
+    if (!disputeForm.reason.trim()) { setDErr('Please write the reason — what is wrong with this record?'); return; }
+    try {
+      await api.post('/api/disputes', { lectureId, requestedStatus: disputeForm.requestedStatus, reason: disputeForm.reason.trim() });
+      setDMsg('Correction request sent — your teacher will review it.');
+      setDisputeFor('');
+      setDisputeForm({ requestedStatus: 'Present', reason: '' });
+      load();
+    } catch (ex) { setDErr(ex.message); }
+  }
+
   const quick = [
     { label: 'My QR Card', icon: I.idCard(26), onClick: () => goTo && goTo('card') },
     { label: 'Apply Leave', icon: I.file(26), onClick: () => goTo && goTo('apply') },
@@ -215,7 +229,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
             <h3>Subject-wise Attendance</h3>
             <div className="tbl-wrap"><table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
               <tbody>{sum.subjects.map((s) => (
-                <tr key={s.name}><td>{s.name}</td><td>{s.present + (s.late || 0)}/{s.total}</td>
+                <tr key={s.name}><td>{s.name}</td><td>{s.attended != null ? s.attended : s.present + (s.late || 0)}/{s.total}</td>
                   <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
               </tbody></table></div>
           </div>
@@ -239,23 +253,69 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
             <h3>Subject-wise Attendance</h3>
             <div className="tbl-wrap"><table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
               <tbody>{sum.subjects.map((s) => (
-                <tr key={s.name}><td>{s.name}</td><td>{s.present + (s.late || 0)}/{s.total}</td>
+                <tr key={s.name}><td>{s.name}</td><td>{s.attended != null ? s.attended : s.present + (s.late || 0)}/{s.total}</td>
                   <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
               </tbody></table></div>
           </div>
           <Calendar history={sum.history} />
           <div className="card">
             <h3>History (lecture-by-lecture)</h3>
+            <p className="muted">If a record looks wrong, use <b>Request Correction</b> next to it — your teacher reviews the request; attendance itself is never edited by students.</p>
+            {dMsg && <div className="success">{dMsg}</div>}
+            {dErr && <div className="error">{dErr}</div>}
             {dates.map((d) => (
               <div key={d} style={{ marginBottom: 10 }}>
                 <b>{d}</b>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4, alignItems: 'center' }}>
                   {byDate[d].map((l) => (
-                    <span key={l.id} className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.subject}: {l.status}</span>
+                    <span key={l.id} style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                      <span className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.subject}: {l.status}</span>
+                      {l.status !== 'Not Marked' && !openDisputeLectures.has(l.id) && disputeFor !== l.id && (
+                        <button type="button" className="btn small ghost no-print" onClick={() => { setDisputeFor(l.id); setDisputeForm({ requestedStatus: ['Present', 'Late', 'Absent'].find((s) => s !== l.status), reason: '' }); setDMsg(''); setDErr(''); }}>Request Correction</button>
+                      )}
+                      {l.status !== 'Not Marked' && openDisputeLectures.has(l.id) && (
+                        <span className="muted" style={{ fontSize: 12 }}>Correction requested — pending</span>
+                      )}
+                    </span>
                   ))}
                 </div>
+                {byDate[d].some((l) => l.id === disputeFor) && (() => {
+                  const lec = byDate[d].find((l) => l.id === disputeFor);
+                  return (
+                    <div className="no-print" style={{ marginTop: 8, border: '1px dashed var(--border)', borderRadius: 10, padding: 10 }}>
+                      <b>{lec.subject} ({lec.date})</b> — current status: <b>{lec.status}</b>
+                      <div className="row" style={{ alignItems: 'end', marginTop: 6 }}>
+                        <div style={{ maxWidth: 200 }}>
+                          <label>Correct status should be</label>
+                          <select value={disputeForm.requestedStatus} onChange={(e) => setDisputeForm({ ...disputeForm, requestedStatus: e.target.value })}>
+                            {['Present', 'Late', 'Absent'].filter((s) => s !== lec.status).map((s) => <option key={s} value={s}>{s}</option>)}
+                          </select>
+                        </div>
+                        <div>
+                          <label>Reason (required)</label>
+                          <input value={disputeForm.reason} onChange={(e) => setDisputeForm({ ...disputeForm, reason: e.target.value })} placeholder="e.g. I was present but my card was not scanned" />
+                        </div>
+                        <div style={{ flex: '0 0 auto' }}>
+                          <button type="button" className="btn small amber" onClick={() => submitDispute(lec.id)}>Send Request</button>{' '}
+                          <button type="button" className="btn small ghost" onClick={() => setDisputeFor('')}>Cancel</button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             ))}
+          </div>
+          <div className="card">
+            <h3>My Correction Requests</h3>
+            {(sum.disputes || []).map((d) => (
+              <div className="roster-item" key={d.id}>
+                <div><b>{d.subject}</b> — {d.date}: {d.currentStatus} → {d.requestedStatus}<br />
+                  <span className="muted">{d.reason}{d.status !== 'Pending' ? ` • Decided by ${d.decidedBy}` : ''}{d.decisionRemarks ? ` • Remarks: ${d.decisionRemarks}` : ''}</span></div>
+                <span className={`chip ${d.status === 'Pending' ? 'leave' : d.status === 'Accepted' ? 'present' : 'absent'}`}>{d.status}</span>
+              </div>
+            ))}
+            {(sum.disputes || []).length === 0 && <p className="muted">No correction requests yet.</p>}
           </div>
         </div>
       )}
@@ -270,24 +330,19 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
           {msg && <div className="success">{msg}</div>}
           {err && <div className="error">{err}</div>}
           <form onSubmit={applyLeave}>
+            {/* Phase 5 (Spec 2 Part 12): the academic details are loaded
+                from the student's profile and shown read-only — the
+                server takes them from the profile whatever is sent. */}
             <div className="row">
-              <div><label>Department</label>
-                <select value={leave.department} onChange={(e) => setLeave({ ...leave, department: e.target.value })} required>
-                  {deptOptions.map((d) => <option key={d} value={d}>{d}</option>)}
-                </select>
-              </div>
-              <div><label>Session</label>
-                <select value={leave.session} onChange={(e) => setLeave({ ...leave, session: e.target.value })} required>
-                  {sessionOptions.map((s) => <option key={s} value={s}>{s}</option>)}
-                </select>
-              </div>
-              <div><label>Semester</label>
-                <select value={leave.semester} onChange={(e) => setLeave({ ...leave, semester: e.target.value })} required>
-                  <option value="" disabled>Select Semester</option>
-                  {SEMESTERS.map((s) => <option key={s} value={s}>{s}</option>)}
-                </select>
-              </div>
+              <div><label>Department</label><input value={sum.student.department || ''} readOnly /></div>
+              <div><label>Programme</label><input value={sum.student.program || ''} readOnly /></div>
+              <div><label>Session</label><input value={sum.student.session || ''} readOnly /></div>
             </div>
+            <div className="row">
+              <div><label>Semester</label><input value={sum.student.semester ? `${sum.student.semester} Semester` : ''} readOnly /></div>
+              <div><label>Shift</label><input value={sum.student.shift || ''} readOnly /></div>
+            </div>
+            <p className="muted" style={{ marginBottom: 8 }}>These details come from your student profile — if any of them is wrong, please contact the college office.</p>
             <label>Leave Type</label>
             <select value={leave.leaveType} onChange={(e) => setLeave({ ...leave, leaveType: e.target.value })} required>
               {['Sick Leave', 'Casual Leave', 'Emergency Leave', 'Other'].map((t) => <option key={t} value={t}>{t}</option>)}

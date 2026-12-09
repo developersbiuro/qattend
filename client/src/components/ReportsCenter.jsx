@@ -171,6 +171,11 @@ export default function ReportsCenter({ data }) {
   const threshold = result ? result.threshold : 75;
   const summary = result ? result.summary : [];
   const detailed = result ? result.lectures : [];
+  /* Phase 5: the server result carries the active calculation policy;
+     the client-side groupings below must follow it exactly like the
+     shared server service does (default = Late counts as attended). */
+  const lateCounts = !result || !result.policy || result.policy.lateCountsAsAttended !== false;
+  const leaveExcluded = !result || !result.policy || result.policy.excludeApprovedLeave !== false;
 
   /* Client-side groupings for the Subject / Department / Semester views,
      derived from the same server result the other views use. */
@@ -183,18 +188,19 @@ export default function ReportsCenter({ data }) {
       if (r.status === 'Present') g.present++; else if (r.status === 'Late') g.late++;
       else if (r.status === 'Absent') g.absent++; else if (r.status === 'Leave') g.leave++; else g.notMarked++;
     });
-    return [...map.values()].map((g) => ({ ...g, lectures: g.lectures.size, percentage: pct(g.present + g.late, g.eligible) }));
-  }, [detailed]);
+    return [...map.values()].map((g) => ({ ...g, lectures: g.lectures.size, percentage: pct(g.present + (lateCounts ? g.late : 0), g.eligible) }));
+  }, [detailed, lateCounts]);
 
   const groupSummaryBy = (key) => {
     const map = new Map();
     summary.forEach((s) => {
       const k = s[key] || '—';
-      if (!map.has(k)) map.set(k, { name: k, students: 0, present: 0, late: 0, absent: 0, leave: 0, eligible: 0 });
+      if (!map.has(k)) map.set(k, { name: k, students: 0, present: 0, late: 0, absent: 0, leave: 0, eligible: 0, attended: 0 });
       const g = map.get(k);
       g.students++; g.present += s.present; g.late += s.late; g.absent += s.absent; g.leave += s.leave; g.eligible += s.eligible;
+      g.attended += (s.attended != null ? s.attended : s.present + (lateCounts ? s.late : 0));
     });
-    return [...map.values()].map((g) => ({ ...g, percentage: pct(g.present + g.late, g.eligible) }));
+    return [...map.values()].map((g) => ({ ...g, percentage: pct(g.attended, g.eligible) }));
   };
   const departmentRows = useMemo(() => groupSummaryBy('department'), [summary]); // eslint-disable-line react-hooks/exhaustive-deps
   const semesterRows = useMemo(() => groupSummaryBy('semester'), [summary]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -233,7 +239,7 @@ export default function ReportsCenter({ data }) {
       <div className="rc-head">
         <div>
           <h2>Reports Center</h2>
-          <p>Attendance % = (Present + Late) ÷ Eligible Lectures. Approved leave is excluded from eligible lectures; pending / rejected leave has no effect.</p>
+          <p>Attendance % = ({lateCounts ? 'Present + Late' : 'Present only — Late does not count as attended'}) ÷ Eligible Lectures. {leaveExcluded ? 'Approved leave is excluded from eligible lectures' : 'Approved-leave lectures count in eligible lectures (policy setting)'}; pending / rejected leave has no effect.</p>
         </div>
       </div>
 

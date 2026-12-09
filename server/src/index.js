@@ -351,6 +351,79 @@ function defaulterThreshold() {
   return Number.isFinite(t) && t > 0 ? t : 75;
 }
 
+/* ==================== Phase 5: notifications ======================= */
+/* Real in-app notifications (GAP-015). Stored per recipient in the
+   main document (`notifications` array): { id, userId, userRole,
+   type, title, message, relatedId, read, createdAt }. userId is the
+   same identity the session token carries (admin id, teacherId, or
+   the student's ST- id), so a user can only ever see his own — the
+   API below filters by the token, never by a request parameter.
+   Every notification is generated server-side from a real event;
+   the text carries no sensitive details (no GC Rolls, no reasons
+   beyond what the recipient is entitled to see in the linked
+   screen). */
+function notificationsList() {
+  if (!Array.isArray(db().notifications)) db().notifications = [];
+  return db().notifications;
+}
+function notify({ userId, userRole, type, title, message, relatedId = null }) {
+  if (!db().counters) db().counters = {};
+  db().counters.notification = (db().counters.notification || 0) + 1;
+  const n = {
+    id: `NTF-${db().counters.notification}`,
+    userId, userRole, type, title, message,
+    relatedId, read: false, createdAt: new Date().toISOString(),
+  };
+  notificationsList().push(n);
+  store.persist();
+  return n;
+}
+function notifyAdmins(payload) {
+  (db().admins || []).forEach((a) => notify({ ...payload, userId: a.id, userRole: 'admin' }));
+}
+function notifyStudent(student, payload) {
+  if (student) notify({ ...payload, userId: student.id, userRole: 'student' });
+}
+/* The teachers Admin has assigned to this student's class scope —
+   the same assignment rule that scopes their leave lists. */
+function notifyAssignedTeachers(student, payload) {
+  if (!student) return;
+  (db().teachers || []).filter((t) => t.active !== false && studentScopeAssigned(t, student))
+    .forEach((t) => notify({ ...payload, userId: t.teacherId, userRole: 'teacher' }));
+}
+
+/* Low-attendance warning: after a marking / closure / correction /
+   leave event, a student whose OVERALL percentage (shared stats
+   service) sits below the configured threshold gets ONE warning —
+   never stacked: an unread warning, or any warning created in the
+   last 7 days, suppresses a new one. Best-effort by design: a
+   failure here must never fail the attendance request that caused
+   it, so everything is caught and logged. */
+const LOW_WARN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+async function maybeWarnLowAttendance(studentId) {
+  try {
+    const st = studentById(studentId);
+    if (!st || !isActive(st)) return;
+    const data = await dataView();
+    const idx = stats.buildIndex(data);
+    const agg = stats.studentStats(data, idx, st, data.lectures);
+    const threshold = defaulterThreshold();
+    if (!agg.eligible || agg.percentage >= threshold) return;
+    const now = Date.now();
+    const prior = notificationsList().filter((n) => n.userId === st.id && n.userRole === 'student' && n.type === 'low-attendance');
+    if (prior.some((n) => !n.read)) return;
+    if (prior.some((n) => now - new Date(n.createdAt).getTime() < LOW_WARN_WINDOW_MS)) return;
+    notify({
+      userId: st.id, userRole: 'student', type: 'low-attendance',
+      title: 'Low attendance warning',
+      message: `Your overall attendance is ${agg.percentage}% — below the ${threshold}% minimum. Please attend your upcoming lectures regularly.`,
+      relatedId: st.id,
+    });
+  } catch (err) {
+    console.warn(`[RollSync] low-attendance warning check failed (${err.message}).`);
+  }
+}
+
 /* --------------------------- Public routes -------------------------- */
 
 /* Reset Demo Data is a development convenience only: it exists when
@@ -1014,20 +1087,55 @@ app.post('/api/subjects', ah(async (req, res) => {
 
 /* ----------------------------- Settings ----------------------------- */
 
+/* Phase 5: Settings carries the defaulter threshold AND the two
+   attendance-policy toggles. The toggles are read by exactly one
+   place — stats.policyOf — so dashboards, the student portal,
+   Reports Center and exports all follow the same policy. Both
+   default TRUE, which is the behaviour the system has always had. */
+function settingsView() {
+  const policy = stats.policyOf(db());
+  return {
+    defaulterThreshold: defaulterThreshold(),
+    lateCountsAsAttended: policy.lateCountsAsAttended,
+    excludeApprovedLeave: policy.excludeApprovedLeave,
+  };
+}
+
 app.get('/api/settings', (req, res) => {
   if (!requireStaff(req, res)) return;
-  res.json({ ok: true, defaulterThreshold: defaulterThreshold() });
+  res.json({ ok: true, ...settingsView() });
 });
 
-app.post('/api/settings', (req, res) => {
+app.post('/api/settings', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
-  const t = Number(req.body && req.body.defaulterThreshold);
-  if (!Number.isFinite(t) || t < 1 || t > 100) return res.status(400).json({ ok: false, error: 'Defaulter threshold must be a number between 1 and 100.' });
+  const b = req.body || {};
+  const hasThreshold = b.defaulterThreshold !== undefined;
+  const hasLate = b.lateCountsAsAttended !== undefined;
+  const hasLeave = b.excludeApprovedLeave !== undefined;
+  if (!hasThreshold && !hasLate && !hasLeave) {
+    return res.status(400).json({ ok: false, error: 'Nothing to update — send defaulterThreshold, lateCountsAsAttended and/or excludeApprovedLeave.' });
+  }
   if (!db().settings) db().settings = {};
-  db().settings.defaulterThreshold = t;
+  const changes = [];
+  if (hasThreshold) {
+    const t = Number(b.defaulterThreshold);
+    if (!Number.isFinite(t) || t < 1 || t > 100) return res.status(400).json({ ok: false, error: 'Defaulter threshold must be a number between 1 and 100.' });
+    if (t !== defaulterThreshold()) changes.push(`defaulterThreshold: ${defaulterThreshold()} → ${t}`);
+    db().settings.defaulterThreshold = t;
+  }
+  for (const key of ['lateCountsAsAttended', 'excludeApprovedLeave']) {
+    if (b[key] === undefined) continue;
+    if (typeof b[key] !== 'boolean') return res.status(400).json({ ok: false, error: `${key} must be true or false.` });
+    const before = stats.policyOf(db())[key];
+    if (b[key] !== before) changes.push(`${key}: ${before} → ${b[key]}`);
+    db().settings[key] = b[key];
+  }
+  if (changes.length) {
+    await addAudit({ type: 'settings-change', ...auditActor(req), reason: `Attendance settings changed — ${changes.join('; ')}` });
+  }
   store.persist();
-  res.json({ ok: true, defaulterThreshold: t });
-});
+  res.json({ ok: true, ...settingsView() });
+}));
 
 /* ================= Phase 4: timetable & lecture lifecycle ================= */
 /* GAP-009 + GAP-010. A TIMETABLE entry is the recurring weekly rule
@@ -1126,7 +1234,7 @@ function validateTimetable(b, selfId) {
    when it no longer matches the entry (day moved, range shrunk, entry
    deactivated) — it was never held, so nothing of record is lost. */
 async function generateLecturesForEntry(entry) {
-  const result = { created: 0, updated: 0, removed: 0, skipped: 0, existing: 0 };
+  const result = { created: 0, updated: 0, removed: 0, skipped: 0, existing: 0, createdTomorrow: 0 };
   const today = todayStr();
   const all = await records.listLectures();
   const attendance = await records.listAttendance();
@@ -1178,6 +1286,7 @@ async function generateLecturesForEntry(entry) {
       const { lecture, created } = await records.createLecture(doc);
       if (created) {
         result.created++;
+        if (date === addDays(today, 1)) result.createdTomorrow++;
         byKey.set(records.lectureKeyOf(lecture), lecture);
         await backfillLeaveForLecture(lecture);
       } else {
@@ -1206,6 +1315,18 @@ async function generateLecturesForEntry(entry) {
    lecture) whenever they changed anything. */
 async function runGeneration(req, entry) {
   const g = await generateLecturesForEntry(entry);
+  /* Phase 5: when this run scheduled lectures for TOMORROW, the
+     assigned teacher gets one summary notification (a count, never
+     one per lecture). */
+  if (g.createdTomorrow > 0) {
+    const tomorrow = addDays(todayStr(), 1);
+    notify({
+      userId: entry.teacherId, userRole: 'teacher', type: 'lecture-generated',
+      title: 'Lectures scheduled for tomorrow',
+      message: `${g.createdTomorrow} ${entry.subject} lecture(s) for ${entry.department} (${entry.shift}) were scheduled for tomorrow, ${tomorrow}. See My Lectures.`,
+      relatedId: entry.id,
+    });
+  }
   if (g.created || g.updated || g.removed) {
     await addAudit({
       type: 'lecture-generate', ...auditActor(req),
@@ -1408,6 +1529,9 @@ app.post('/api/lectures/:id/close', ah(async (req, res) => {
     reason: `Lecture closed: ${lecture.subject} (${lecture.date}) — Present ${counts.present}, Late ${counts.late}, Absent ${counts.absent}, Leave ${counts.leave}, Not Marked ${counts.notMarked}`,
   });
   store.persist();
+  /* Phase 5: closure finalises the register — anyone this lecture
+     pushed below the threshold gets his (single, unstacked) warning. */
+  for (const s of roster) { if (isActive(s)) await maybeWarnLowAttendance(s.id); }
   res.json({ ok: true, lecture: updated, counts, markedAbsent });
 }));
 
@@ -1456,8 +1580,11 @@ app.post('/api/lectures/:id/reopen', ah(async (req, res) => {
 
 /* ----------------------------- Lectures ----------------------------- */
 
+function approvedLeaveFor(studentId, date) {
+  return db().leaves.find((l) => l.studentId === studentId && l.status === 'Approved' && l.fromDate <= date && date <= l.toDate) || null;
+}
 function approvedLeaveCovers(studentId, date) {
-  return db().leaves.some((l) => l.studentId === studentId && l.status === 'Approved' && l.fromDate <= date && date <= l.toDate);
+  return !!approvedLeaveFor(studentId, date);
 }
 
 /* When a lecture comes into existence, students of that class who are on
@@ -1469,11 +1596,15 @@ async function backfillLeaveForLecture(lecture) {
     (x) => x.department === lecture.department && x.session === lecture.session && x.shift === lecture.shift && isActive(x)
   );
   for (const st of eligible) {
-    if (!approvedLeaveCovers(st.id, lecture.date)) continue;
+    const leave = approvedLeaveFor(st.id, lecture.date);
+    if (!leave) continue;
     /* insertAttendance resolves a (lecture, student) conflict to the
        existing record — the same "already exists" outcome the old
-       array scan produced, now backed by the unique index. */
-    await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: st.id, status: 'Leave' });
+       array scan produced, now backed by the unique index. The
+       record is stamped with the leave that created it (Phase 5):
+       if that leave's approval is later overridden to Rejected, the
+       reversal removes exactly these synthesized records. */
+    await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: st.id, status: 'Leave', leaveId: leave.id, leaveOrigin: 'created' });
   }
 }
 
@@ -1660,6 +1791,15 @@ app.post('/api/attendance/mark', ah(async (req, res) => {
       lectureId: lecture.id, ...lectureSnapshot(lecture), oldStatus, newStatus, reason,
       ...(status === 'Closed' ? { closedLectureCorrection: true } : {}),
     });
+    /* Phase 5: the student hears about corrections to his record,
+       and the change may have pushed him below the threshold. */
+    notifyStudent(student, {
+      type: 'attendance-corrected',
+      title: 'Attendance corrected',
+      message: `Your attendance for ${lecture.subject} (${lecture.date}) was changed from ${oldStatus} to ${newStatus}.`,
+      relatedId: lecture.id,
+    });
+    await maybeWarnLowAttendance(student.id);
     store.persist();
     return res.json({ ok: true, lecture, record, studentName: student.name, corrected: true });
   }
@@ -1675,6 +1815,7 @@ app.post('/api/attendance/mark', ah(async (req, res) => {
   if (!inserted) {
     return res.json({ ok: true, lecture, record, studentName: student.name, alreadyMarked: true });
   }
+  await maybeWarnLowAttendance(student.id);
   res.json({ ok: true, lecture, record, studentName: student.name });
 }));
 
@@ -1724,6 +1865,13 @@ app.post('/api/attendance/scan', ah(async (req, res) => {
       studentId: student.id, studentName: student.name, collegeRoll: student.collegeRoll,
       lectureId: lecture.id, ...lectureSnapshot(lecture), oldStatus, newStatus: 'Present', reason: 'Student presented QR card in the lecture (scan)',
     });
+    notifyStudent(student, {
+      type: 'attendance-corrected',
+      title: 'Attendance corrected',
+      message: `Your attendance for ${lecture.subject} (${lecture.date}) was changed from ${oldStatus} to Present.`,
+      relatedId: lecture.id,
+    });
+    await maybeWarnLowAttendance(student.id);
     store.persist();
     return res.json({ ok: true, corrected: true, lecture, record: rec, studentName: student.name });
   }
@@ -1734,6 +1882,7 @@ app.post('/api/attendance/scan', ah(async (req, res) => {
   if (!inserted) {
     return res.json({ ok: true, alreadyMarked: true, lecture, record, studentName: student.name, message: `${student.name} is already marked present for this lecture.` });
   }
+  await maybeWarnLowAttendance(student.id);
   res.json({ ok: true, lecture, record, studentName: student.name });
 }));
 
@@ -1754,11 +1903,12 @@ app.post('/api/attendance/mark-all-absent', ah(async (req, res) => {
      is Open, exactly like every other marking operation. */
   if (!requireLectureOpen(res, lecture)) return;
   let marked = 0;
+  const newlyAbsent = [];
   const roster = await rosterFor(lecture);
   for (const st of roster) {
     if (!st.status && isActive(st)) {
       const { inserted } = await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: st.id, status: 'Absent', markedBy: teacherId });
-      if (inserted) marked++;
+      if (inserted) { marked++; newlyAbsent.push(st.id); }
     }
   }
   if (marked > 0) {
@@ -1769,6 +1919,7 @@ app.post('/api/attendance/mark-all-absent', ah(async (req, res) => {
     });
   }
   store.persist();
+  for (const sid of newlyAbsent) await maybeWarnLowAttendance(sid);
   res.json({ ok: true, lecture, marked });
 }));
 
@@ -2025,14 +2176,14 @@ app.get('/api/student/:id/summary', ah(async (req, res) => {
   const agg = stats.studentStats(data, idx, s, lectures);
   const overall = {
     present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
-    notMarked: agg.notMarked, total: agg.eligible, percentage: agg.percentage,
+    notMarked: agg.notMarked, attended: agg.attended, total: agg.eligible, percentage: agg.percentage,
   };
 
   const subjects = [...new Set(lectures.map((l) => l.subject))].map((name) => {
     const sub = stats.studentStats(data, idx, s, lectures.filter((l) => l.subject === name));
     return {
       name, present: sub.present, late: sub.late, absent: sub.absent, leave: sub.leave,
-      total: sub.eligible, percentage: sub.percentage,
+      attended: sub.attended, total: sub.eligible, percentage: sub.percentage,
     };
   });
 
@@ -2046,6 +2197,11 @@ app.get('/api/student/:id/summary', ah(async (req, res) => {
     history: withStatus,
     leaves: data.leaves.filter((l) => l.studentId === s.id)
       .map((l) => (forTeacher ? (({ gcRoll, ...rest }) => rest)(l) : l)),
+    /* Phase 5: the active calculation policy (so the portal can label
+       Late correctly) and the student's own correction requests. */
+    policy: stats.policyOf(data),
+    disputes: disputesList().filter((d) => d.studentId === s.id)
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)),
   });
 }));
 
@@ -2067,7 +2223,14 @@ app.get('/api/leaves', (req, res) => {
 
 const LEAVE_TYPES = ['Sick Leave', 'Casual Leave', 'Emergency Leave', 'Other'];
 const LEAVE_REASONS = ['Fever / Illness', 'Medical Appointment', 'Family Function', 'Family Emergency', 'Personal Work', 'Other'];
-const SEMESTERS = ['1st Semester', '2nd Semester', '3rd Semester', '4th Semester', '5th Semester', '6th Semester', '7th Semester', '8th Semester'];
+
+/* The leave letter's semester line ("7th Semester") derived from the
+   student record's own semester value ("7th"). */
+const semesterLabelOf = (s) => {
+  const sem = String((s && s.semester) || '').trim();
+  if (!sem) return '';
+  return /semester/i.test(sem) ? sem : `${sem} Semester`;
+};
 
 app.post('/api/leaves', (req, res) => {
   // Only a student can apply, and only for himself — the record comes
@@ -2077,23 +2240,42 @@ app.post('/api/leaves', (req, res) => {
   const s = req.actor.record;
   if (!b.fromDate || !b.toDate || !b.reason) return res.status(400).json({ ok: false, error: 'Fill all leave fields' });
   if (b.toDate < b.fromDate) return res.status(400).json({ ok: false, error: 'To Date cannot be before From Date' });
+  /* Phase 5 (Spec 2 Part 12): overlapping applications are refused —
+     a new application may not overlap one of the student's own
+     Pending or Approved applications. Rejected (or otherwise closed)
+     applications never block a fresh one. */
+  const conflict = db().leaves.find((l) => l.studentId === s.id &&
+    (l.status === 'Pending' || l.status === 'Approved') &&
+    l.fromDate <= b.toDate && b.fromDate <= l.toDate);
+  if (conflict) {
+    return res.status(409).json({
+      ok: false,
+      error: `These dates overlap your ${conflict.status.toLowerCase()} leave application from ${conflict.fromDate} to ${conflict.toDate}. Please choose different dates, or speak to the college office about the earlier application.`,
+      conflict: { id: conflict.id, status: conflict.status, fromDate: conflict.fromDate, toDate: conflict.toDate },
+    });
+  }
   // Total days, inclusive of both the first and the last day.
   const totalDays = Math.round((new Date(b.toDate) - new Date(b.fromDate)) / 86400000) + 1;
   const leave = {
     id: `LV-${++db().counters.leave}`,
     studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll, gcRoll: s.gcRoll,
-    // Department / Session come prefilled from the student's record but are
-    // selectable on the form, so honour what was submitted.
-    department: b.department ? String(b.department).trim() : s.department,
-    session: b.session ? String(b.session).trim() : s.session,
+    /* Phase 5 (Spec 2 Part 12): the academic fields are LOADED FROM
+       THE STUDENT'S PROFILE on the server — whatever the client sends
+       for them is ignored, so an application can never claim another
+       class's department/session/semester. (Leaves stored before
+       this change keep the values they were submitted with.) */
+    department: s.department,
+    programme: s.program || '',
+    session: s.session,
     shift: s.shift,
-    semester: SEMESTERS.includes(b.semester) ? b.semester : '',
+    semester: semesterLabelOf(s),
     leaveType: LEAVE_TYPES.includes(b.leaveType) ? b.leaveType : 'Other',
     fromDate: b.fromDate, toDate: b.toDate, totalDays,
     reason: LEAVE_REASONS.includes(b.reason) ? b.reason : String(b.reason).trim(),
     reasonDetail: b.reasonDetail ? String(b.reasonDetail).trim() : '',
     contact: b.contact ? String(b.contact).trim() : s.phone,
-    status: 'Pending', decidedBy: '', appliedOn: todayStr(),
+    status: 'Pending', decidedBy: '', decidedAt: '', decisionReason: '', decisionHistory: [],
+    appliedOn: todayStr(),
     // Online submission: the application date above is set by the server at
     // submission time (never typed by the student), and the student's full
     // name is applied as his electronic signature with this timestamp.
@@ -2101,8 +2283,88 @@ app.post('/api/leaves', (req, res) => {
   };
   db().leaves.push(leave);
   store.persist();
+  /* Phase 5: the Super Admin and the student's assigned teachers are
+     notified of the new application. */
+  const submittedMsg = {
+    type: 'leave-submitted',
+    title: 'New leave application',
+    message: `${s.name} (College Roll ${s.collegeRoll}) applied for ${leave.leaveType} from ${leave.fromDate} to ${leave.toDate}.`,
+    relatedId: leave.id,
+  };
+  notifyAdmins(submittedMsg);
+  notifyAssignedTeachers(s, submittedMsg);
   res.json({ ok: true, leave });
 });
+
+/* Lectures a leave decision can touch: the student's own class scope,
+   inside the leave's date range, never Cancelled (a cancelled lecture
+   is not an attendance session). */
+async function leaveLecturesFor(st, leave) {
+  return (await records.listLectures()).filter((l) => l.department === st.department && l.session === st.session && l.shift === st.shift &&
+    l.date >= leave.fromDate && l.date <= leave.toDate && lectureStatus(l) !== 'Cancelled');
+}
+
+/* Approval effects — shared by the decision endpoint and the Admin
+   override, so both paths behave identically: an Absent recorded
+   before the approval becomes Leave (audit-logged), a missing record
+   is synthesized as Leave. Every record the approval touches is
+   STAMPED with the leave's id and how it came to be ('created' /
+   'converted') — the stamp is what lets a later override back to
+   Rejected reverse exactly these effects and nothing else. Present
+   records are never touched. */
+async function applyLeaveApprovalEffects(req, leave) {
+  const st = studentById(leave.studentId);
+  if (!st) return;
+  for (const l of await leaveLecturesFor(st, leave)) {
+    const rec = await records.findAttendance(l.id, st.id);
+    if (!rec) {
+      await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: l.id, studentId: st.id, status: 'Leave', leaveId: leave.id, leaveOrigin: 'created' });
+    } else if (rec.status === 'Absent') {
+      // An Absent recorded before the approval becomes Leave, and
+      // the conversion is written to the audit log.
+      await records.updateAttendance(rec.id, { status: 'Leave', leaveId: leave.id, leaveOrigin: 'converted' });
+      await addAudit({
+        type: 'leave-conversion', ...auditActor(req),
+        studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+        lectureId: l.id, ...lectureSnapshot(l), oldStatus: 'Absent', newStatus: 'Leave', reason: 'Approved leave',
+      });
+    }
+  }
+}
+
+/* Reversal — an Admin override of an approval back to Rejected. Only
+   records STAMPED with this leave's id and still showing Leave are
+   touched: synthesized records are removed, converted records return
+   to Absent, and every adjustment is audit-logged. A record changed
+   since (e.g. corrected to Present) is never touched, and neither is
+   a Cancelled lecture (excluded by leaveLecturesFor). Records from
+   before stamping existed carry no leaveId and are left alone —
+   their provenance cannot be proven. */
+async function reverseLeaveApprovalEffects(req, leave) {
+  const st = studentById(leave.studentId);
+  if (!st) return;
+  for (const l of await leaveLecturesFor(st, leave)) {
+    const rec = await records.findAttendance(l.id, st.id);
+    if (!rec || rec.leaveId !== leave.id || rec.status !== 'Leave') continue;
+    if (rec.leaveOrigin === 'created') {
+      await records.removeAttendance(rec.id);
+      await addAudit({
+        type: 'leave-reversal', ...auditActor(req),
+        studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+        lectureId: l.id, ...lectureSnapshot(l), oldStatus: 'Leave', newStatus: 'Not Marked',
+        reason: `Leave ${leave.id} approval overridden to Rejected — the Leave record the approval created was removed`,
+      });
+    } else {
+      await records.updateAttendance(rec.id, { status: 'Absent', leaveId: null, leaveOrigin: null });
+      await addAudit({
+        type: 'leave-reversal', ...auditActor(req),
+        studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+        lectureId: l.id, ...lectureSnapshot(l), oldStatus: 'Leave', newStatus: 'Absent',
+        reason: `Leave ${leave.id} approval overridden to Rejected — the record the approval converted was restored to Absent`,
+      });
+    }
+  }
+}
 
 app.post('/api/leaves/:id/decision', ah(async (req, res) => {
   if (!requireStaff(req, res)) return;
@@ -2120,47 +2382,301 @@ app.post('/api/leaves/:id/decision', ah(async (req, res) => {
     }
   }
   /* Double-decision guard: an already-decided application cannot be
-     decided again (previously it silently flipped + re-converted). */
+     decided again — the ONLY way to change a decision is the Super
+     Admin's override below, with its mandatory reason and history. */
   if (leave.status !== 'Pending') {
     return res.status(409).json({ ok: false, error: `This leave has already been ${leave.status.toLowerCase()} — it cannot be decided again.` });
   }
   const decision = req.body && req.body.status;
   if (!['Approved', 'Rejected'].includes(decision)) return res.status(400).json({ ok: false, error: 'Invalid decision' });
+  if (!Array.isArray(leave.decisionHistory)) leave.decisionHistory = [];
   leave.status = decision;
   leave.decidedBy = req.actor.name; // from the token — never the request body
+  leave.decidedAt = new Date().toISOString();
+  leave.decisionReason = String((req.body && req.body.reason) || '').trim();
   await addAudit({
     type: 'leave-decision', ...auditActor(req),
     leaveId: leave.id, decision,
     studentId: leave.studentId, studentName: leave.studentName, collegeRoll: leave.collegeRoll,
     reason: `Leave ${decision.toLowerCase()} (${leave.fromDate} to ${leave.toDate})`,
   });
-  if (decision === 'Approved') {
-    const st = studentById(leave.studentId);
-    if (st) {
-      /* Phase 4: Cancelled lectures are skipped entirely — a cancelled
-         lecture is not an attendance session and must never gain or
-         convert attendance records. */
-      const lectures = (await records.listLectures()).filter((l) => l.department === st.department && l.session === st.session && l.shift === st.shift &&
-        l.date >= leave.fromDate && l.date <= leave.toDate && lectureStatus(l) !== 'Cancelled');
-      for (const l of lectures) {
-        const rec = await records.findAttendance(l.id, st.id);
-        if (!rec) {
-          await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: l.id, studentId: st.id, status: 'Leave' });
-        } else if (rec.status === 'Absent') {
-          // An Absent recorded before the approval becomes Leave, and
-          // the conversion is written to the audit log.
-          await records.updateAttendance(rec.id, { status: 'Leave' });
-          await addAudit({
-            type: 'leave-conversion', ...auditActor(req),
-            studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
-            lectureId: l.id, ...lectureSnapshot(l), oldStatus: 'Absent', newStatus: 'Leave', reason: 'Approved leave',
-          });
-        }
-      }
-    }
-  }
+  if (decision === 'Approved') await applyLeaveApprovalEffects(req, leave);
+  /* Phase 5: the student is notified of the decision, and a rejection
+     may have pushed him below the attendance threshold. */
+  notifyStudent(studentById(leave.studentId), {
+    type: 'leave-decided',
+    title: `Leave ${decision.toLowerCase()}`,
+    message: `Your ${leave.leaveType || 'leave'} application (${leave.fromDate} to ${leave.toDate}) was ${decision.toLowerCase()} by ${req.actor.name}.`,
+    relatedId: leave.id,
+  });
+  await maybeWarnLowAttendance(leave.studentId);
   store.persist();
   res.json({ ok: true, leave });
+}));
+
+/* Phase 5: the formal Admin override. The Super Admin — and only the
+   Super Admin — may change an already-made decision, and only with
+   a mandatory reason. The previous decision is preserved on the
+   record's decisionHistory (original first, then every override);
+   status/decidedBy/decisionReason always reflect the LATEST
+   decision, and the attendance effects follow it: overriding to
+   Approved applies the conversion, overriding to Rejected reverses
+   it. Teachers keep the double-decision 409 above — this endpoint
+   is the single exception path. */
+app.post('/api/leaves/:id/override', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const leave = db().leaves.find((l) => l.id === req.params.id);
+  if (!leave) return res.status(404).json({ ok: false, error: 'Leave not found' });
+  const decision = req.body && req.body.status;
+  if (!['Approved', 'Rejected'].includes(decision)) return res.status(400).json({ ok: false, error: 'Invalid decision' });
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (!reason) return res.status(400).json({ ok: false, error: 'A reason is required to override a leave decision.' });
+  if (leave.status === 'Pending') {
+    return res.status(400).json({ ok: false, error: 'This leave is still pending — decide it with the normal Approve / Reject action. Override is only for changing a decision already made.' });
+  }
+  if (!['Approved', 'Rejected'].includes(leave.status)) {
+    return res.status(400).json({ ok: false, error: `A leave in status "${leave.status}" cannot be overridden.` });
+  }
+  if (decision === leave.status) {
+    return res.status(409).json({ ok: false, error: `This leave is already ${leave.status.toLowerCase()} — an override must change the decision.` });
+  }
+  if (!Array.isArray(leave.decisionHistory)) leave.decisionHistory = [];
+  const previous = leave.status;
+  leave.decisionHistory.push({
+    decidedBy: leave.decidedBy || '', decision: previous,
+    reason: leave.decisionReason || '', at: leave.decidedAt || '',
+  });
+  leave.status = decision;
+  leave.decidedBy = req.actor.name;
+  leave.decidedAt = new Date().toISOString();
+  leave.decisionReason = reason;
+  await addAudit({
+    type: 'leave-override', ...auditActor(req),
+    leaveId: leave.id, decision,
+    studentId: leave.studentId, studentName: leave.studentName, collegeRoll: leave.collegeRoll,
+    oldDecision: previous, newDecision: decision,
+    reason: `Leave decision overridden (${previous} → ${decision}): ${reason}`,
+  });
+  if (decision === 'Approved') await applyLeaveApprovalEffects(req, leave);
+  else await reverseLeaveApprovalEffects(req, leave);
+  notifyStudent(studentById(leave.studentId), {
+    type: 'leave-decided',
+    title: `Leave decision changed — now ${decision.toLowerCase()}`,
+    message: `The decision on your ${leave.leaveType || 'leave'} application (${leave.fromDate} to ${leave.toDate}) was changed to ${decision.toLowerCase()} by the Super Admin. Reason: ${reason}`,
+    relatedId: leave.id,
+  });
+  await maybeWarnLowAttendance(leave.studentId);
+  store.persist();
+  res.json({ ok: true, leave });
+}));
+
+/* ---------------- Phase 5: notifications API ---------------------- */
+/* Every route is scoped to the CALLER's own identity from the
+   session token — there is no parameter that could name another
+   user. Marking a notification that is not yours answers 404, so
+   the existence of other users' notifications is never revealed. */
+function ownNotifications(req) {
+  return notificationsList()
+    .filter((n) => n.userId === req.actor.id && n.userRole === req.actor.role)
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1
+      : (parseInt(String(b.id).split('-')[1], 10) || 0) - (parseInt(String(a.id).split('-')[1], 10) || 0)));
+}
+
+app.get('/api/notifications', (req, res) => {
+  const all = ownNotifications(req);
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+  const offset = Math.max(0, Number(req.query.offset) || 0);
+  res.json({
+    ok: true,
+    notifications: all.slice(offset, offset + limit),
+    total: all.length,
+    unread: all.filter((n) => !n.read).length,
+  });
+});
+
+app.get('/api/notifications/unread-count', (req, res) => {
+  const unread = notificationsList().filter((n) => n.userId === req.actor.id && n.userRole === req.actor.role && !n.read).length;
+  res.json({ ok: true, unread });
+});
+
+app.post('/api/notifications/:id/read', (req, res) => {
+  const n = notificationsList().find((x) => x.id === req.params.id && x.userId === req.actor.id && x.userRole === req.actor.role);
+  if (!n) return res.status(404).json({ ok: false, error: 'Notification not found' });
+  n.read = true;
+  store.persist();
+  res.json({ ok: true, notification: n });
+});
+
+app.post('/api/notifications/read-all', (req, res) => {
+  let updated = 0;
+  notificationsList().forEach((n) => {
+    if (n.userId === req.actor.id && n.userRole === req.actor.role && !n.read) { n.read = true; updated++; }
+  });
+  if (updated) store.persist();
+  res.json({ ok: true, updated });
+});
+
+/* Admin announcement: a real fan-out — one notification per
+   recipient in the chosen audience, generated here on the server.
+   (Announcements go to teachers and/or students; the Super Admin
+   posts them, he does not receive his own.) */
+app.post('/api/notifications/announce', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const b = req.body || {};
+  const audience = ['all', 'teachers', 'students'].includes(b.audience) ? b.audience : null;
+  if (!audience) return res.status(400).json({ ok: false, error: 'Audience must be one of: all, teachers, students.' });
+  const message = String(b.message || '').trim();
+  if (!message) return res.status(400).json({ ok: false, error: 'Announcement message is required.' });
+  const title = String(b.title || '').trim() || 'Announcement';
+  let sent = 0;
+  if (audience === 'all' || audience === 'teachers') {
+    (db().teachers || []).filter((t) => t.active !== false)
+      .forEach((t) => { notify({ userId: t.teacherId, userRole: 'teacher', type: 'admin-announcement', title, message, relatedId: null }); sent++; });
+  }
+  if (audience === 'all' || audience === 'students') {
+    (db().students || []).filter((s) => isActive(s))
+      .forEach((s) => { notify({ userId: s.id, userRole: 'student', type: 'admin-announcement', title, message, relatedId: null }); sent++; });
+  }
+  res.json({ ok: true, sent });
+});
+
+/* ------------- Phase 5: student attendance disputes ---------------- */
+/* Spec 2 Part 6: a student who believes a record is wrong files a
+   correction REQUEST — he can never edit attendance himself. The
+   request goes to the lecture's teacher and the Super Admin; the
+   decider applies the change through the ordinary correction
+   mechanics (audit-logged, student notified) or rejects it with
+   remarks. One OPEN dispute per attendance record. */
+function disputesList() {
+  if (!Array.isArray(db().disputes)) db().disputes = [];
+  return db().disputes;
+}
+
+app.post('/api/disputes', ah(async (req, res) => {
+  if (req.actor.role !== 'student') return res.status(403).json({ ok: false, error: 'Only students can file a correction request.' });
+  const b = req.body || {};
+  const lectureId = String(b.lectureId || '').trim();
+  if (!lectureId) return res.status(400).json({ ok: false, error: 'Select the lecture whose record you want corrected.' });
+  const lecture = await records.getLectureById(lectureId);
+  if (!lecture) return res.status(404).json({ ok: false, error: 'Lecture not found' });
+  const record = await records.findAttendance(lecture.id, req.actor.id);
+  if (!record) return res.status(400).json({ ok: false, error: 'You have no attendance record in this lecture — there is nothing to dispute.' });
+  const requestedStatus = String(b.requestedStatus || '').trim();
+  if (!MARK_STATUSES.includes(requestedStatus)) {
+    return res.status(400).json({ ok: false, error: `Requested status must be one of ${MARK_STATUSES.join(', ')}.` });
+  }
+  if (requestedStatus === record.status) {
+    return res.status(400).json({ ok: false, error: `Your record for this lecture is already ${record.status}.` });
+  }
+  const reason = String(b.reason || '').trim();
+  if (!reason) return res.status(400).json({ ok: false, error: 'A reason is required — explain what is wrong with the record.' });
+  if (disputesList().some((d) => d.attendanceId === record.id && d.status === 'Pending')) {
+    return res.status(409).json({ ok: false, error: 'You already have an open correction request for this record — please wait for its decision.' });
+  }
+  if (!db().counters) db().counters = {};
+  db().counters.dispute = (db().counters.dispute || 0) + 1;
+  const s = req.actor.record;
+  const dispute = {
+    id: `DSP-${db().counters.dispute}`,
+    studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll,
+    lectureId: lecture.id, attendanceId: record.id,
+    subject: lecture.subject, date: lecture.date,
+    teacherId: lecture.teacherId, teacherName: lecture.teacherName || '',
+    department: lecture.department, session: lecture.session, shift: lecture.shift,
+    currentStatus: record.status, requestedStatus, reason,
+    status: 'Pending', decidedBy: '', decisionRemarks: '',
+    createdAt: new Date().toISOString(), decidedAt: null,
+  };
+  disputesList().push(dispute);
+  store.persist();
+  const payload = {
+    type: 'attendance-dispute',
+    title: 'Attendance correction request',
+    message: `${s.name} (College Roll ${s.collegeRoll}) requested a correction for ${lecture.subject} (${lecture.date}): ${record.status} → ${requestedStatus}.`,
+    relatedId: dispute.id,
+  };
+  notifyAdmins(payload);
+  const teacher = (db().teachers || []).find((t) => t.teacherId === lecture.teacherId);
+  if (teacher && teacher.active !== false) notify({ ...payload, userId: teacher.teacherId, userRole: 'teacher' });
+  res.json({ ok: true, dispute });
+}));
+
+app.get('/api/disputes', (req, res) => {
+  let list = disputesList();
+  if (req.actor.role === 'student') list = list.filter((d) => d.studentId === req.actor.id);
+  else if (req.actor.role === 'teacher') list = list.filter((d) => d.teacherId === req.actor.id);
+  else if (req.actor.role !== 'admin') return res.status(403).json({ ok: false, error: 'Forbidden.' });
+  res.json({ ok: true, disputes: [...list].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)) });
+});
+
+app.post('/api/disputes/:id/decision', ah(async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const dispute = disputesList().find((d) => d.id === req.params.id);
+  if (!dispute) return res.status(404).json({ ok: false, error: 'Correction request not found' });
+  /* The lecture's own teacher (inside his assigned scopes) or the
+     Super Admin decides — nobody else. */
+  if (req.actor.role === 'teacher') {
+    if (dispute.teacherId !== req.actor.id) {
+      return res.status(403).json({ ok: false, error: 'This request belongs to another teacher\u2019s lecture.' });
+    }
+    if (!scopeAssigned(req.actor.record, { department: dispute.department, session: dispute.session, shift: dispute.shift, subject: dispute.subject })) {
+      return res.status(403).json({ ok: false, error: 'This class is not in your assigned classes.' });
+    }
+  }
+  if (dispute.status !== 'Pending') {
+    return res.status(409).json({ ok: false, error: `This request has already been ${dispute.status.toLowerCase()}.` });
+  }
+  const decision = req.body && req.body.decision;
+  if (!['Accepted', 'Rejected'].includes(decision)) return res.status(400).json({ ok: false, error: 'Invalid decision' });
+  const remarks = String((req.body && req.body.remarks) || '').trim();
+  if (decision === 'Rejected' && !remarks) {
+    return res.status(400).json({ ok: false, error: 'Remarks are required when rejecting a correction request — tell the student why.' });
+  }
+  dispute.status = decision;
+  dispute.decidedBy = req.actor.name;
+  dispute.decisionRemarks = remarks;
+  dispute.decidedAt = new Date().toISOString();
+  const student = studentById(dispute.studentId);
+  if (decision === 'Accepted') {
+    const lecture = await records.getLectureById(dispute.lectureId);
+    const record = await records.findAttendance(dispute.lectureId, dispute.studentId);
+    if (!record) return res.status(409).json({ ok: false, error: 'The attendance record no longer exists — the request cannot be applied.' });
+    if (record.status !== dispute.requestedStatus) {
+      const oldStatus = record.status;
+      await records.updateAttendance(record.id, { status: dispute.requestedStatus });
+      await addAudit({
+        type: 'attendance-correction', ...auditActor(req),
+        studentId: dispute.studentId, studentName: dispute.studentName, collegeRoll: dispute.collegeRoll,
+        lectureId: dispute.lectureId, ...(lecture ? lectureSnapshot(lecture) : {}),
+        oldStatus, newStatus: dispute.requestedStatus,
+        reason: `Correction request ${dispute.id} accepted: ${dispute.reason}`,
+        ...(lecture && lectureStatus(lecture) === 'Closed' ? { closedLectureCorrection: true } : {}),
+      });
+      notifyStudent(student, {
+        type: 'attendance-corrected',
+        title: 'Attendance corrected',
+        message: `Your correction request was accepted — your attendance for ${dispute.subject} (${dispute.date}) was changed from ${oldStatus} to ${dispute.requestedStatus}.`,
+        relatedId: dispute.lectureId,
+      });
+    } else {
+      notifyStudent(student, {
+        type: 'attendance-corrected',
+        title: 'Correction request accepted',
+        message: `Your correction request for ${dispute.subject} (${dispute.date}) was accepted — the record already shows ${dispute.requestedStatus}.`,
+        relatedId: dispute.lectureId,
+      });
+    }
+    await maybeWarnLowAttendance(dispute.studentId);
+  } else {
+    notifyStudent(student, {
+      type: 'dispute-decided',
+      title: 'Correction request rejected',
+      message: `Your correction request for ${dispute.subject} (${dispute.date}) was rejected by ${req.actor.name}. Remarks: ${remarks}`,
+      relatedId: dispute.lectureId,
+    });
+  }
+  store.persist();
+  res.json({ ok: true, dispute });
 }));
 
 /* --------------------- Phase 3: student edit ----------------------- */
