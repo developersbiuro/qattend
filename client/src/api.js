@@ -170,6 +170,39 @@ export function academicLists(data) {
   };
 }
 
+/* Phase 6 (owner item): cascading academic selectors. A programme
+   record may belong to a department (record.department; null/absent =
+   belongs to every department). Choosing a department filters the
+   programme list; choosing a programme limits the semester list
+   (BS-* and others → 1st–8th, ADP-* → 1st–4th). The server enforces
+   the same rules (server/src/index.js cascadeError) — these helpers
+   only keep the UI honest. When the bootstrap carries no programme
+   records, everything stays selectable (fallback constants). */
+export function programmesForDepartment(data, department) {
+  const a = (data && data.academic) || null;
+  const recs = Array.isArray(a && a.programmes) ? a.programmes.filter((r) => r && r.active !== false) : [];
+  if (!recs.length) return academicLists(data).programmes;
+  const d = String(department || '').trim().toLowerCase();
+  return recs.filter((r) => !r.department || !d || String(r.department).toLowerCase() === d).map((r) => r.name).filter(Boolean);
+}
+export function semesterMaxForProgramme(programme) {
+  return /^ADP/i.test(String(programme || '').trim()) ? 4 : 8;
+}
+export function semestersForProgramme(semesterList, programme) {
+  const max = semesterMaxForProgramme(programme);
+  return (semesterList || []).filter((s) => {
+    const i = SEMESTER_VALUES.indexOf(s);
+    return i < 0 || i + 1 <= max;
+  });
+}
+/* After a programme change, a semester beyond the programme's range
+   resets to that programme's last semester. */
+export function fixSemesterFor(programme, semester) {
+  const max = semesterMaxForProgramme(programme);
+  const i = SEMESTER_VALUES.indexOf(semester);
+  return i >= 0 && i + 1 > max ? SEMESTER_VALUES[max - 1] : semester;
+}
+
 /* QR RULE: the QR code contains the student's College Roll No. ONLY —
    a plain string like "232838". No name, no GC roll, no phone, no other
    personal data. The server resolves the roll number when it is scanned. */

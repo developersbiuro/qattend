@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const { hashPassword, verifyPassword } = require('./passwords');
 const stats = require('./stats');
 const exportLib = require('./exports');
+const { inferProgrammeDepartment } = require('./seed');
 
 const app = express();
 
@@ -109,6 +110,40 @@ const studentByRoll = (roll) => db().students.find((s) => s.collegeRoll === roll
 const isActive = (s) => s && s.active !== false;
 const SEMESTER_VALUES = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
 const MARK_STATUSES = ['Present', 'Late', 'Absent'];
+
+/* ---------------- Phase 6: cascading academic rules ---------------- */
+/* Owner item: Department / Programme / Semester selectors must not
+   allow impossible combinations (e.g. a Computer Science student in
+   BS-IT). Programme records carry a `department` (null = belongs to
+   every department until the Admin assigns one). The client cascades
+   its dropdowns with the same rules; this server copy is the one that
+   cannot be bypassed. Unknown programmes and non-standard semester
+   strings are not second-guessed. */
+function programmeDepartmentOf(programme) {
+  const name = String(programme || '').trim().toLowerCase();
+  if (!name) return undefined;
+  const rec = academicList('programmes').find((p) => String(p.name || '').toLowerCase() === name);
+  if (!rec) return undefined;
+  return rec.department || null;
+}
+function semesterMaxForProgramme(programme) {
+  return /^ADP/i.test(String(programme || '').trim()) ? 4 : 8;
+}
+function cascadeError({ department, program, semester }) {
+  const prog = String(program || '').trim();
+  if (!prog) return null;
+  const pd = programmeDepartmentOf(prog);
+  if (pd && department && pd.toLowerCase() !== String(department).trim().toLowerCase()) {
+    return `Programme ${prog} belongs to the ${pd} department, not ${department}. Choose a ${department} programme, or change the department.`;
+  }
+  const max = semesterMaxForProgramme(prog);
+  const idx = SEMESTER_VALUES.indexOf(String(semester || '').trim());
+  if (idx >= 0 && idx + 1 > max) {
+    return `Semester ${semester} does not exist in ${prog} — this programme runs ${max} semesters (1st to ${SEMESTER_VALUES[max - 1]}).`;
+  }
+  return null;
+}
+
 
 /* --------------------- Phase 2: login throttling -------------------- */
 /* GAP-002: every credential endpoint (the three logins, student
@@ -746,6 +781,10 @@ app.post('/api/students', async (req, res) => {
     authStatus: 'unactivated',
     passwordHash: null,
   };
+  /* Phase 6 cascade: the effective department/programme/semester
+     (after defaults) must be a possible combination. */
+  const createCascadeErr = cascadeError(st);
+  if (createCascadeErr) return res.status(400).json({ ok: false, error: createCascadeErr });
   db().students.push(st);
   /* Phase 6 (§12): student creation is audited, including the first
      issue of the student's QR ID card (version 1 — the card is created
@@ -811,6 +850,13 @@ app.post('/api/students/bulk', async (req, res) => {
       authStatus: 'unactivated',
       passwordHash: null,
     };
+    /* Phase 6 cascade: an impossible department/programme/semester
+       combination is a per-row rejection, like a duplicate. */
+    const rowCascadeErr = cascadeError(st);
+    if (rowCascadeErr) {
+      results.push({ row, collegeRoll: roll, ok: false, error: rowCascadeErr });
+      return;
+    }
     db().students.push(st);
     imported++;
     results.push({ row, collegeRoll: roll, ok: true, student: safeStudent(st) });
@@ -1287,6 +1333,16 @@ function validateTimetable(b, selfId) {
   }
   if (!SEMESTER_VALUES.includes(entry.semester)) {
     return { status: 400, error: `Invalid semester "${entry.semester}" — use one of ${SEMESTER_VALUES.join(', ')}.` };
+  }
+  /* Phase 6 cascade: programme must belong to the department and the
+     semester must exist in the programme — except when an EDIT leaves
+     a pre-existing entry's combination exactly as it was. */
+  const selfEntry = selfId ? timetableList().find((e) => e.id === selfId) : null;
+  const comboUnchanged = selfEntry && selfEntry.department === entry.department &&
+    selfEntry.programme === entry.programme && selfEntry.semester === entry.semester;
+  if (!comboUnchanged) {
+    const ttCascadeErr = cascadeError({ department: entry.department, program: entry.programme, semester: entry.semester });
+    if (ttCascadeErr) return { status: 400, error: ttCascadeErr };
   }
   if (!isTimeStr(entry.startTime) || !isTimeStr(entry.endTime)) {
     return { status: 400, error: 'Start and end times must be in 24-hour HH:MM format.' };
@@ -2786,6 +2842,20 @@ app.put('/api/students/:id', ah(async (req, res) => {
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
   const b = req.body || {};
+  /* Phase 6 cascade: an edit that CHANGES the department/programme/
+     semester combination must land on a possible one. An edit that
+     leaves a pre-existing (legacy) combination untouched is allowed —
+     old records are never made uneditable by the new rule. */
+  const nextProgramRaw = b.program !== undefined ? b.program : b.programme;
+  const nextCombo = {
+    department: b.department !== undefined ? String(b.department).trim() : st.department,
+    program: nextProgramRaw !== undefined ? String(nextProgramRaw).trim() : st.program,
+    semester: b.semester !== undefined ? String(b.semester).trim() : st.semester,
+  };
+  if (nextCombo.department !== st.department || nextCombo.program !== st.program || nextCombo.semester !== st.semester) {
+    const editCascadeErr = cascadeError(nextCombo);
+    if (editCascadeErr) return res.status(400).json({ ok: false, error: editCascadeErr });
+  }
   const changes = [];
   const fields = [
     ['name', b.name], ['collegeRoll', b.collegeRoll], ['gcRoll', b.gcRoll], ['phone', b.phone],
@@ -2910,7 +2980,14 @@ app.post('/api/academic/:kind', ah(async (req, res) => {
   if (!db().counters) db().counters = {};
   db().counters.academic = (db().counters.academic || 0) + 1;
   const rec = { id: `${meta.prefix}-${db().counters.academic}`, name, active: true };
-  if (kind === 'programmes' && b.department) rec.department = String(b.department).trim();
+  if (kind === 'programmes') {
+    /* Phase 6 cascade: an explicit department wins; an explicit blank
+       means "belongs to every department" (null); when the caller
+       does not mention a department at all, infer it from the name. */
+    rec.department = b.department !== undefined
+      ? (String(b.department).trim() || null)
+      : inferProgrammeDepartment(name, academicList('departments').map((d) => d.name));
+  }
   list.push(rec);
   await addAudit({ type: 'academic-create', ...auditActor(req), reason: `${meta.label} created: ${name}` });
   store.persist();
@@ -2933,7 +3010,7 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
   const next = { ...rec };
   for (const f of editable) {
     if (b[f] === undefined) continue;
-    const v = String(b[f]).trim();
+    const v = String(b[f] ?? '').trim();
     if ((f === 'name' || (kind === 'subjects' && f === 'department')) && !v) {
       return res.status(400).json({ ok: false, error: `Field "${f}" cannot be empty.` });
     }

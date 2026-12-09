@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import jsQR from 'jsqr';
-import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES, academicLists } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES, academicLists, programmesForDepartment, semestersForProgramme, semesterMaxForProgramme, fixSemesterFor } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
@@ -586,10 +586,23 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
   const [busy, setBusy] = useState(false);
   const lists = academicLists(data);
   const deptOptions = [...new Set([...lists.departments, student.department].filter(Boolean))];
-  const programOptions = [...new Set([...lists.programmes, student.program].filter(Boolean))];
+  /* Phase 6 cascade: programmes follow the selected department and
+     semesters follow the programme. The student's OWN current values
+     are always in the lists, so a record with a legacy combination
+     still loads untouched — a reset happens only when the user
+     actually changes the department or programme. */
+  const programOptions = [...new Set([...programmesForDepartment(data, form.department), student.program].filter(Boolean))];
   const sessionOptions = [...new Set([...lists.sessions, student.session].filter(Boolean))];
-  const semesterOptions = [...new Set([...lists.semesters, student.semester].filter(Boolean))];
+  const semesterOptions = [...new Set([...semestersForProgramme(lists.semesters, form.program), student.semester].filter(Boolean))];
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+  const onDeptChange = (v) => {
+    const progs = programmesForDepartment(data, v);
+    setForm((f) => {
+      const program = progs.includes(f.program) ? f.program : (progs[0] || f.program);
+      return { ...f, department: v, program, semester: fixSemesterFor(program, f.semester) };
+    });
+  };
+  const onProgramChange = (v) => setForm((f) => ({ ...f, program: v, semester: fixSemesterFor(v, f.semester) }));
 
   async function save(e) {
     e.preventDefault();
@@ -613,8 +626,8 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
           <div><label>Phone Number</label><input value={form.phone} onChange={(e) => set('phone', e.target.value)} required /></div>
         </div>
         <div className="row">
-          <ListDropdown label="Department" value={form.department} onChange={(v) => set('department', v)} options={deptOptions} />
-          <ListDropdown label="Program" value={form.program} onChange={(v) => set('program', v)} options={programOptions} />
+          <ListDropdown label="Department" value={form.department} onChange={onDeptChange} options={deptOptions} />
+          <ListDropdown label="Program" value={form.program} onChange={onProgramChange} options={programOptions} />
           <div>
             <label>Semester</label>
             <select value={form.semester} onChange={(e) => set('semester', e.target.value)} required>
@@ -674,9 +687,22 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
   });
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   const deptOptions = useMemo(() => [...new Set([...academicLists(data).departments, ...data.students.map((s) => s.department), ...data.teachers.map((t) => t.department), ...data.subjects.map((s) => s.department)])], [data]);
-  const programOptions = useMemo(() => [...new Set([...academicLists(data).programmes, ...data.students.map((s) => s.program).filter(Boolean)])], [data]);
+  /* Phase 6 cascade: the programme list follows the department being
+     picked, and the semester list follows the programme (ADP → 1st–4th).
+     Changing a parent resets a child that is no longer valid. */
+  const programOptions = useMemo(() => [...new Set([...programmesForDepartment(data, form.department), form.program].filter(Boolean))], [data, form.department, form.program]);
   const sessionOptions = useMemo(() => [...new Set([...academicLists(data).sessions, ...data.students.map((s) => s.session)])], [data]);
-  const semesterOptions = useMemo(() => [...new Set([...academicLists(data).semesters, ...data.students.map((s) => s.semester).filter(Boolean)])], [data]);
+  const allSemesters = useMemo(() => [...new Set([...academicLists(data).semesters, ...data.students.map((s) => s.semester).filter(Boolean)])], [data]);
+  const semesterOptions = useMemo(() => semestersForProgramme(allSemesters, form.program), [allSemesters, form.program]);
+  const subjectSemesterOptions = useMemo(() => semestersForProgramme(allSemesters, subExtra.programme), [allSemesters, subExtra.programme]);
+  const onDeptChange = (v) => {
+    const progs = programmesForDepartment(data, v);
+    setForm((f) => {
+      const program = progs.includes(f.program) ? f.program : (progs[0] || DEFAULT_PROGRAM);
+      return { ...f, department: v, program, semester: fixSemesterFor(program, f.semester) };
+    });
+  };
+  const onProgramChange = (v) => setForm((f) => ({ ...f, program: v, semester: fixSemesterFor(v, f.semester) }));
   const isAdmin = role === 'admin';
   /* Phase 2 permission toggles (set by the Super Admin): a teacher
      without the register/import permission does not get the forms —
@@ -743,8 +769,8 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
           </div>
         )}
         <div className="row">
-          <ListDropdown label="Department" value={form.department} onChange={(v) => set('department', v)} options={deptOptions} />
-          {kind === 'student' && <ListDropdown label="Program" value={form.program} onChange={(v) => set('program', v)} options={programOptions} />}
+          <ListDropdown label="Department" value={form.department} onChange={onDeptChange} options={deptOptions} />
+          {kind === 'student' && <ListDropdown label="Program" value={form.program} onChange={onProgramChange} options={programOptions} />}
           {kind === 'student' && (
             <div>
               <label>Semester</label>
@@ -757,12 +783,12 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
           {kind === 'subject' && (
             <>
               <div><label>Subject Code (optional)</label><input value={subExtra.code} onChange={(e) => setSubExtra((x) => ({ ...x, code: e.target.value }))} placeholder="e.g. IT-301" /></div>
-              <ListDropdown label="Programme (optional)" value={subExtra.programme} onChange={(v) => setSubExtra((x) => ({ ...x, programme: v }))} options={programOptions} />
+              <ListDropdown label="Programme (optional)" value={subExtra.programme} onChange={(v) => setSubExtra((x) => ({ ...x, programme: v, semester: fixSemesterFor(v, x.semester) }))} options={programOptions} />
               <div>
                 <label>Semester (optional)</label>
                 <select value={subExtra.semester} onChange={(e) => setSubExtra((x) => ({ ...x, semester: e.target.value }))}>
                   <option value="">—</option>
-                  {semesterOptions.map((x) => <option key={x} value={x}>{x} Semester</option>)}
+                  {subjectSemesterOptions.map((x) => <option key={x} value={x}>{x} Semester</option>)}
                 </select>
               </div>
               <ListDropdown label="Session (optional)" value={subExtra.session} onChange={(v) => setSubExtra((x) => ({ ...x, session: v }))} options={sessionOptions} />

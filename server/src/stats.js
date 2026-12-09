@@ -185,7 +185,14 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
       lectureId: r.lecture.id, date: r.lecture.date, subject: r.lecture.subject,
       teacherId: r.lecture.teacherId, teacherName: r.lecture.teacherName || '',
       department: r.lecture.department, session: r.lecture.session, shift: r.lecture.shift,
-      studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll, semester: s.semester || '7th',
+      studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll,
+      /* Phase 6 (promotion safety): a detailed row reports the
+         LECTURE's semester when the lecture carries one (Phase 4
+         timetable-generated lectures do), so promoting a class to
+         the next semester never rewrites its past-semester report
+         rows. Lectures created before semesters were recorded fall
+         back to the student's semester, as before. */
+      semester: r.lecture.semester || s.semester || '7th',
       status: r.status,
     }));
   });

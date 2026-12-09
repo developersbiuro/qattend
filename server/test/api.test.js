@@ -2242,3 +2242,63 @@ test('phase6 storage verify: post-migration growth still verifies (subset semant
   }
   await resetAll();
 });
+
+/* ------------- Phase 6 owner add-on (priority push): cascading
+   academic dropdown rules ------------- */
+test('phase6 cascade: programme departments seeded, impossible combinations rejected, legacy records stay editable', async () => {
+  await resetAll();
+  let ADM = { token: tokens.admin };
+  const stu = (over) => ({
+    name: 'Cascade Probe', collegeRoll: '239901', gcRoll: '119901', phone: '0300-0000001',
+    department: SCOPE.department, program: 'BS-IT', semester: '7th', session: SCOPE.session, shift: SCOPE.shift, ...over,
+  });
+
+  /* --- Cascade: programme→department seeding covers every programme --- */
+  const acad = await req('GET', '/api/academic', ADM);
+  assert.equal(acad.status, 200);
+  const progs = Object.fromEntries(acad.json.programmes.map((p) => [p.name, p.department]));
+  for (const p of acad.json.programmes) assert.ok('department' in p, `programme ${p.name} carries a department field`);
+  assert.equal(progs['BS-IT'], 'Information Technology');
+  assert.equal(progs['ADP-IT'], 'Information Technology');
+  assert.equal(progs['BS-CS'], 'Computer Science');
+  assert.equal(progs['BS-SE'], 'Computer Science');
+  assert.equal(progs['BS English'], 'English');
+  assert.equal(progs['BS Mathematics'], 'Mathematics');
+  assert.equal(progs['ADP Commerce'], null, 'no Commerce department exists — unassigned (appears under all)');
+  assert.equal(progs['BBA'], null);
+
+  /* --- Cascade: server validation on student create --- */
+  const mismatch = await req('POST', '/api/students', { ...ADM, body: stu({ department: 'Computer Science', program: 'BS-IT' }) });
+  assert.equal(mismatch.status, 400, JSON.stringify(mismatch.json));
+  assert.match(mismatch.json.error, /belongs to the Information Technology department/);
+  const badSem = await req('POST', '/api/students', { ...ADM, body: stu({ program: 'ADP-IT', semester: '7th' }) });
+  assert.equal(badSem.status, 400);
+  assert.match(badSem.json.error, /does not exist in ADP-IT/);
+  const okAdp = await req('POST', '/api/students', { ...ADM, body: stu({ program: 'ADP-IT', semester: '3rd' }) });
+  assert.equal(okAdp.status, 200, JSON.stringify(okAdp.json));
+  const okCs = await req('POST', '/api/students', { ...ADM, body: stu({ collegeRoll: '239902', gcRoll: '119902', department: 'Computer Science', program: 'BS-CS', semester: '7th' }) });
+  assert.equal(okCs.status, 200, JSON.stringify(okCs.json));
+  // Bulk import: a mismatched row is rejected per-row with the cascade reason
+  const bulk = await req('POST', '/api/students/bulk', { ...ADM, body: { students: [{ name: 'Bulk Mismatch', collegeRoll: '239903', gcRoll: '119903', phone: '0300-0000003', department: 'Computer Science', program: 'BS-IT', semester: '2nd', session: SCOPE.session, shift: SCOPE.shift }] } });
+  assert.equal(bulk.status, 200);
+  assert.equal(bulk.json.imported, 0);
+  assert.match(bulk.json.results[0].error, /belongs to the Information Technology department/);
+  // Timetable: the same rules (mismatch + ADP range)
+  const ttBad = await req('POST', '/api/timetable', { ...ADM, body: { ...TT_BASE(), department: 'Computer Science' } });
+  assert.equal(ttBad.status, 400, JSON.stringify(ttBad.json));
+  assert.match(ttBad.json.error, /belongs to the Information Technology department/);
+  const ttBadSem = await req('POST', '/api/timetable', { ...ADM, body: { ...TT_BASE(), programme: 'ADP-IT', semester: '6th' } });
+  assert.equal(ttBadSem.status, 400);
+  assert.match(ttBadSem.json.error, /does not exist in ADP-IT/);
+
+  /* --- Cascade: a legacy record stays editable, a changed combo is gated --- */
+  const store = require('../src/store');
+  const legacy = { id: 'ST-LEGACY-P6', name: 'Legacy Combo', collegeRoll: '239950', gcRoll: '119950', phone: '0300-0000050', department: 'Computer Science', program: 'BS-IT', semester: '7th', session: SCOPE.session, shift: SCOPE.shift, active: true, cardVersion: 1, authStatus: 'unactivated', passwordHash: null };
+  store.getDB().students.push(legacy);
+  const legacyTouch = await req('PUT', '/api/students/ST-LEGACY-P6', { ...ADM, body: { phone: '0300-0000051' } });
+  assert.equal(legacyTouch.status, 200, `legacy record must stay editable: ${JSON.stringify(legacyTouch.json)}`);
+  const legacyChange = await req('PUT', '/api/students/ST-LEGACY-P6', { ...ADM, body: { department: 'English' } });
+  assert.equal(legacyChange.status, 400, 'changing INTO an impossible combination is refused');
+
+  await resetAll();
+});

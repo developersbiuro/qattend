@@ -32,6 +32,28 @@ const PROGRAMS = [
 const SESSIONS_LIST = ['2020-2024', '2021-2025', '2022-2026', '2023-2027', '2024-2028', '2025-2029', '2026-2030', '2027-2031', '2028-2032'];
 const SEMESTER_VALUES_LIST = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
 
+/* Phase 6 (owner item): which department a programme belongs to,
+   inferred from its name and matched against the departments that
+   actually exist in the data. BS-IT/ADP-IT → Information Technology;
+   BS-CS/BS-SE/ADP-CS → Computer Science; BS English → English;
+   BS Mathematics → Mathematics; commerce/business programmes → a
+   Commerce/Business department IF one exists. Anything that cannot
+   be placed returns null: an unassigned programme appears under
+   every department until the Super Admin assigns it in Academic
+   Structure. The Admin's own setting always wins — this inference
+   only fills records that carry no department yet. */
+function inferProgrammeDepartment(name, departmentNames) {
+  const n = String(name || '').trim();
+  const depts = (departmentNames || []).map((d) => String(d));
+  const pick = (...cands) => depts.find((d) => cands.some((c) => d.toLowerCase() === c.toLowerCase())) || null;
+  if (/[- ]IT$/i.test(n) || /^IT$/i.test(n)) return pick('Information Technology');
+  if (/[- ](CS|SE)$/i.test(n)) return pick('Computer Science');
+  if (/english/i.test(n)) return pick('English');
+  if (/math/i.test(n)) return pick('Mathematics');
+  if (/commerce|business|bba/i.test(n)) return pick('Commerce', 'Business', 'Business Administration', 'Commerce/Business');
+  return null;
+}
+
 /* Build (or complete) the database-managed academic structure for a
    dataset: one { id, name, active } record per value, seeded from the
    constants UNION every value actually present in the data, so
@@ -55,6 +77,7 @@ function seedAcademic(data) {
     ['semesters', 'SEM', [...SEMESTER_VALUES_LIST,
       ...(data.students || []).map((x) => x.semester)]],
   ];
+  const departmentNames = [...new Set(kinds[0][2].map((v) => String(v == null ? '' : v).trim()).filter(Boolean))];
   for (const [kind, prefix, values] of kinds) {
     if (!Array.isArray(academic[kind])) { academic[kind] = []; changed = true; }
     const have = new Set(academic[kind].map((r) => String(r.name || '').toLowerCase()));
@@ -62,7 +85,19 @@ function seedAcademic(data) {
       const name = String(v == null ? '' : v).trim();
       if (!name || have.has(name.toLowerCase())) continue;
       have.add(name.toLowerCase());
-      academic[kind].push({ id: `${prefix}-${++counter}`, name, active: true });
+      const rec = { id: `${prefix}-${++counter}`, name, active: true };
+      /* Phase 6: programme records carry their department from birth. */
+      if (kind === 'programmes') rec.department = inferProgrammeDepartment(name, departmentNames);
+      academic[kind].push(rec);
+      changed = true;
+    }
+  }
+  /* Phase 6 backfill: programme records created before the department
+     field existed gain it here (inference only — a department the
+     Admin set, including an explicit null, is never overwritten). */
+  for (const rec of academic.programmes || []) {
+    if (rec && rec.department === undefined) {
+      rec.department = inferProgrammeDepartment(rec.name, departmentNames);
       changed = true;
     }
   }
@@ -295,4 +330,4 @@ function buildSeed() {
   };
 }
 
-module.exports = { buildSeed, DEPARTMENTS, PROGRAMS, SESSIONS_LIST, SEMESTER_VALUES_LIST, seedAcademic };
+module.exports = { buildSeed, DEPARTMENTS, PROGRAMS, SESSIONS_LIST, SEMESTER_VALUES_LIST, seedAcademic, inferProgrammeDepartment };

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists, programmesForDepartment, semestersForProgramme, fixSemesterFor } from '../api.js';
 import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView, ChangePassword } from './TeacherPortal.jsx';
 import { todayLocal } from './Dashboard.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
@@ -488,7 +488,7 @@ function AcademicStructure({ data, refresh }) {
             </>
           )}
           {kind === 'programmes' && (
-            <div><label>Department (optional)</label>
+            <div><label>Department (blank = all departments)</label>
               <select value={form.department} onChange={(e) => set('department', e.target.value)}>
                 <option value="">—</option>
                 {lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}
@@ -505,7 +505,8 @@ function AcademicStructure({ data, refresh }) {
         <tbody>{rows.map((r) => (
           <tr key={r.id} style={r.active === false ? { opacity: 0.65 } : {}}>
             <td><b>{r.name}</b></td>
-            {kind === 'subjects' && <><td>{r.department}</td><td>{r.code || '—'}</td><td>{r.programme || '—'}</td><td>{r.semester || '—'}</td><td>{r.session || '—'}</td></>}
+            {kind === 'subjects' && <><td>{r.department}</td><td>{r.code || '—'}</td><td>{r.programme || '—'}</td><td>{r.semester || '—'}</td><td>{r.session || '—'}</td>
+</>}
             {kind === 'programmes' && <td>{r.department || '—'}</td>}
             <td>{r.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -575,7 +576,7 @@ function TimetableManager({ data }) {
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(null); // null | 'new' | entry id
   const blank = () => ({
-    department: lists.departments[0] || '', programme: lists.programmes[0] || 'BS-IT',
+    department: lists.departments[0] || '', programme: programmesForDepartment(data, lists.departments[0])[0] || 'BS-IT',
     session: lists.sessions[0] || '', semester: SEMESTER_VALUES[0], shift: SHIFTS[0],
     subject: subjectNames[0] || '', teacherId: teachers[0] ? teachers[0].teacherId : '',
     day: 'Monday', startTime: '09:00', endTime: '10:00', room: '',
@@ -583,6 +584,14 @@ function TimetableManager({ data }) {
   });
   const [form, setForm] = useState(null);
   const set = (patch) => setForm((f) => ({ ...f, ...patch }));
+  /* Phase 6 cascade: programme follows department, semester follows
+     programme — an invalid child resets instead of staying stale. */
+  const onDept = (dept) => {
+    const progs = programmesForDepartment(data, dept);
+    const programme = progs.includes(form.programme) ? form.programme : (progs[0] || form.programme);
+    set({ department: dept, programme, semester: fixSemesterFor(programme, form.semester) });
+  };
+  const onProg = (p) => set({ programme: p, semester: fixSemesterFor(p, form.semester) });
 
   async function load() {
     try { const r = await api.get('/api/timetable'); setEntries(r.timetable); }
@@ -639,13 +648,13 @@ function TimetableManager({ data }) {
           <b>{editing === 'new' ? 'New Timetable Entry' : `Edit Timetable Entry ${editing}`}</b>
           <div className="row" style={{ alignItems: 'end', marginTop: 8 }}>
             <div><label>Department</label>
-              <select value={form.department} onChange={(e) => set({ department: e.target.value })}>{lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+              <select value={form.department} onChange={(e) => onDept(e.target.value)}>{lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
             <div><label>Programme</label>
-              <select value={form.programme} onChange={(e) => set({ programme: e.target.value })}>{lists.programmes.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+              <select value={form.programme} onChange={(e) => onProg(e.target.value)}>{programmesForDepartment(data, form.department).map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
             <div><label>Session</label>
               <select value={form.session} onChange={(e) => set({ session: e.target.value })}>{lists.sessions.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
             <div><label>Semester</label>
-              <select value={form.semester} onChange={(e) => set({ semester: e.target.value })}>{SEMESTER_VALUES.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+              <select value={form.semester} onChange={(e) => set({ semester: e.target.value })}>{semestersForProgramme(SEMESTER_VALUES, form.programme).map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
             <div><label>Shift</label>
               <select value={form.shift} onChange={(e) => set({ shift: e.target.value })}>{SHIFTS.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
           </div>
