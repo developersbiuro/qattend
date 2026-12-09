@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import jsQR from 'jsqr';
-import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES, academicLists } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
@@ -38,8 +38,8 @@ function ListDropdown({ label, value, onChange, options }) {
 }
 
 function ScopeFilters({ data, scope, setScope, includeSubject, allowAll }) {
-  const deptOptions = useMemo(() => [...new Set([...DEPARTMENTS, ...data.students.map((s) => s.department), ...data.teachers.map((t) => t.department)])], [data]);
-  const sessionOptions = useMemo(() => [...new Set([...SESSIONS, ...data.students.map((s) => s.session)])], [data]);
+  const deptOptions = useMemo(() => [...new Set([...academicLists(data).departments, ...data.students.map((s) => s.department), ...data.teachers.map((t) => t.department)])], [data]);
+  const sessionOptions = useMemo(() => [...new Set([...academicLists(data).sessions, ...data.students.map((s) => s.session)])], [data]);
   const subjectOptions = useMemo(() => data.subjects.filter((s) => !scope.department || s.department === scope.department), [data, scope.department]);
   return (
     <div className="row">
@@ -427,6 +427,82 @@ export function CsvImport({ data, refresh, onDone }) {
   );
 }
 
+/* --------------------------- Student edit ---------------------------- */
+/* Phase 3 (GAP-011): Super Admin edits a student's record. Every field
+   is validated by the server (College Roll conflicts answer 409) and
+   academic-field changes are audit-logged old → new. The form makes
+   the same promise the server keeps: past attendance never changes. */
+function StudentEditForm({ student, data, onClose, onSaved }) {
+  const [form, setForm] = useState({
+    name: student.name || '', collegeRoll: student.collegeRoll || '', gcRoll: student.gcRoll || '',
+    phone: student.phone || '', department: student.department || '', program: student.program || DEFAULT_PROGRAM,
+    semester: student.semester || '7th', session: student.session || '', shift: student.shift || '',
+    active: student.active !== false,
+  });
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const lists = academicLists(data);
+  const deptOptions = [...new Set([...lists.departments, student.department].filter(Boolean))];
+  const programOptions = [...new Set([...lists.programmes, student.program].filter(Boolean))];
+  const sessionOptions = [...new Set([...lists.sessions, student.session].filter(Boolean))];
+  const semesterOptions = [...new Set([...lists.semesters, student.semester].filter(Boolean))];
+  const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+
+  async function save(e) {
+    e.preventDefault();
+    setErr(''); setBusy(true);
+    try {
+      const r = await api.put(`/api/students/${student.id}`, form);
+      onSaved(r.student, r.changed);
+    } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <div style={{ background: 'var(--panel2, #f6f8fb)', border: '1px solid var(--line, #dde3ec)', borderRadius: 10, padding: 12, margin: '12px 0' }}>
+      <b>Edit Student — {student.name} ({student.collegeRoll})</b>
+      <p className="muted" style={{ margin: '2px 0 8px' }}>Saved to the student's record and written to the audit log (old → new). Attendance history is never changed by an edit — if the student's class changes, his past lectures stay as they were recorded.</p>
+      {err && <div className="error">{err}</div>}
+      <form onSubmit={save}>
+        <div className="row">
+          <div><label>Full Name</label><input value={form.name} onChange={(e) => set('name', e.target.value)} required /></div>
+          <div><label>College Roll No</label><input value={form.collegeRoll} onChange={(e) => set('collegeRoll', e.target.value)} required /></div>
+          <div><label>GC Roll No</label><input value={form.gcRoll} onChange={(e) => set('gcRoll', e.target.value)} required /></div>
+          <div><label>Phone Number</label><input value={form.phone} onChange={(e) => set('phone', e.target.value)} required /></div>
+        </div>
+        <div className="row">
+          <ListDropdown label="Department" value={form.department} onChange={(v) => set('department', v)} options={deptOptions} />
+          <ListDropdown label="Program" value={form.program} onChange={(v) => set('program', v)} options={programOptions} />
+          <div>
+            <label>Semester</label>
+            <select value={form.semester} onChange={(e) => set('semester', e.target.value)} required>
+              {semesterOptions.map((x) => <option key={x} value={x}>{x} Semester</option>)}
+            </select>
+          </div>
+          <ListDropdown label="Session" value={form.session} onChange={(v) => set('session', v)} options={sessionOptions} />
+          <div>
+            <label>Shift</label>
+            <select value={form.shift} onChange={(e) => set('shift', e.target.value)} required>
+              <option value="">Select…</option>
+              {SHIFTS.map((x) => <option key={x} value={x}>{x}</option>)}
+            </select>
+          </div>
+          <div>
+            <label>Status</label>
+            <select value={form.active ? 'active' : 'inactive'} onChange={(e) => set('active', e.target.value === 'active')}>
+              <option value="active">Active</option>
+              <option value="inactive">Inactive (deactivated)</option>
+            </select>
+          </div>
+        </div>
+        <div className="row" style={{ marginTop: 10 }}>
+          <button className="btn amber" disabled={busy}>{busy ? 'Saving…' : 'Save Changes'}</button>
+          <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 /* ------------------------------ Register ------------------------------- */
 export function Register({ data, refresh, role = 'teacher', preset = null, teacher = null }) {
   const [kind, setKind] = useState('student');
@@ -434,6 +510,10 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
   const [err, setErr] = useState('');
   const [filter, setFilter] = useState('');
   const [form, setForm] = useState({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', teacherId: '', password: '' });
+  /* Phase 3: the student being edited (Super Admin) and the extra
+     managed-record fields of the subject form (GAP-016). */
+  const [editing, setEditing] = useState(null);
+  const [subExtra, setSubExtra] = useState({ code: '', programme: '', semester: '', session: '' });
 
   /* Shell navigation presets: the sidebar's Students/Subjects items and the
      topbar search land here with a form kind and/or a student-list filter. */
@@ -450,9 +530,10 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
       .some((v) => String(v || '').toLowerCase().includes(q));
   });
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
-  const deptOptions = useMemo(() => [...new Set([...DEPARTMENTS, ...data.students.map((s) => s.department), ...data.teachers.map((t) => t.department), ...data.subjects.map((s) => s.department)])], [data]);
-  const programOptions = useMemo(() => [...new Set([...PROGRAMS, ...data.students.map((s) => s.program).filter(Boolean)])], [data]);
-  const sessionOptions = useMemo(() => [...new Set([...SESSIONS, ...data.students.map((s) => s.session)])], [data]);
+  const deptOptions = useMemo(() => [...new Set([...academicLists(data).departments, ...data.students.map((s) => s.department), ...data.teachers.map((t) => t.department), ...data.subjects.map((s) => s.department)])], [data]);
+  const programOptions = useMemo(() => [...new Set([...academicLists(data).programmes, ...data.students.map((s) => s.program).filter(Boolean)])], [data]);
+  const sessionOptions = useMemo(() => [...new Set([...academicLists(data).sessions, ...data.students.map((s) => s.session)])], [data]);
+  const semesterOptions = useMemo(() => [...new Set([...academicLists(data).semesters, ...data.students.map((s) => s.semester).filter(Boolean)])], [data]);
   const isAdmin = role === 'admin';
   /* Phase 2 permission toggles (set by the Super Admin): a teacher
      without the register/import permission does not get the forms —
@@ -482,7 +563,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
     try {
       if (kind === 'student') { await api.post('/api/students', form); setMsg(`Student "${form.name}" registered — QR ID card is ready in the QR Cards tab. The student activates his account on the login page (College Roll + GC Roll) and sets his own password.`); }
       if (kind === 'teacher') { await api.post('/api/teachers', form); setMsg(`Teacher "${form.name}" registered with ID ${form.teacherId}.`); }
-      if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department }); setMsg(`Subject "${form.name}" added.`); }
+      if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department, code: subExtra.code, programme: subExtra.programme, semester: subExtra.semester, session: subExtra.session }); setMsg(`Subject "${form.name}" added.`); setSubExtra({ code: '', programme: '', semester: '', session: '' }); }
       setForm({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', teacherId: '', password: '' });
       refresh();
     } catch (ex) { setErr(ex.message); }
@@ -525,11 +606,25 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
             <div>
               <label>Semester</label>
               <select value={form.semester} onChange={(e) => set('semester', e.target.value)} required>
-                {SEMESTER_VALUES.map((s) => <option key={s} value={s}>{s} Semester</option>)}
+                {semesterOptions.map((s) => <option key={s} value={s}>{s} Semester</option>)}
               </select>
             </div>
           )}
           {kind === 'student' && <ListDropdown label="Session" value={form.session} onChange={(v) => set('session', v)} options={sessionOptions} />}
+          {kind === 'subject' && (
+            <>
+              <div><label>Subject Code (optional)</label><input value={subExtra.code} onChange={(e) => setSubExtra((x) => ({ ...x, code: e.target.value }))} placeholder="e.g. IT-301" /></div>
+              <ListDropdown label="Programme (optional)" value={subExtra.programme} onChange={(v) => setSubExtra((x) => ({ ...x, programme: v }))} options={programOptions} />
+              <div>
+                <label>Semester (optional)</label>
+                <select value={subExtra.semester} onChange={(e) => setSubExtra((x) => ({ ...x, semester: e.target.value }))}>
+                  <option value="">—</option>
+                  {semesterOptions.map((x) => <option key={x} value={x}>{x} Semester</option>)}
+                </select>
+              </div>
+              <ListDropdown label="Session (optional)" value={subExtra.session} onChange={(v) => setSubExtra((x) => ({ ...x, session: v }))} options={sessionOptions} />
+            </>
+          )}
           {kind !== 'subject' && (
             <div>
               <label>Shift</label>
@@ -548,6 +643,15 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
         ? <CsvImport data={data} refresh={refresh} onDone={(m) => { setMsg(m); setErr(''); }} />
         : <p className="muted" style={{ marginTop: 12 }}>CSV import is switched off for your account by the Super Admin.</p>)}
 
+      {isAdmin && editing && (
+        <StudentEditForm
+          key={editing.id}
+          student={editing}
+          data={data}
+          onClose={() => setEditing(null)}
+          onSaved={(st, changed) => { setEditing(null); setMsg(changed ? `Student "${st.name}" updated — the change is recorded in the audit log.` : 'No changes were made.'); refresh(); }}
+        />
+      )}
       <h3 style={{ marginTop: 22 }}>Registered Students — {shownStudents.length}</h3>
       {filter.trim() && (
         <div className="filter-note">
@@ -566,10 +670,12 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
             <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.semester || '7th'}</td><td>{s.session}</td><td>{s.shift}</td>
             <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             {isAdmin && (
-              <td>{s.active === false
-                ? <button type="button" className="btn small green" onClick={() => setStudentActive(s, true)}>Reactivate</button>
-                : <button type="button" className="btn small red" onClick={() => setStudentActive(s, false)}>Deactivate</button>}
-              </td>
+              <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button type="button" className="btn small" onClick={() => setEditing(editing && editing.id === s.id ? null : s)}>Edit</button>
+                {s.active === false
+                  ? <button type="button" className="btn small green" onClick={() => setStudentActive(s, true)}>Reactivate</button>
+                  : <button type="button" className="btn small red" onClick={() => setStudentActive(s, false)}>Deactivate</button>}
+              </span></td>
             )}
           </tr>))}
         </tbody></table>
@@ -585,6 +691,7 @@ export function QrCards({ data, refresh, teacher = null }) {
   /* Phase 2 toggle: card reissue can be switched off per teacher. */
   const canReissue = !teacher || !teacher.permissions || teacher.permissions.canReissueCards !== false;
   const [f, setF] = useState({ department: '', shift: '' });
+  const deptOptions = [...new Set([...academicLists(data).departments, ...data.students.map((x) => x.department)])];
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const list = data.students.filter((s) => (!f.department || s.department === f.department) && (!f.shift || s.shift === f.shift));
@@ -607,7 +714,7 @@ export function QrCards({ data, refresh, teacher = null }) {
       <div className="row no-print">
         <div><label>Department</label>
           <select value={f.department} onChange={(e) => setF({ ...f, department: e.target.value })}>
-            <option value="">All</option>{DEPARTMENTS.map((d) => <option key={d} value={d}>{d}</option>)}
+            <option value="">All</option>{deptOptions.map((d) => <option key={d} value={d}>{d}</option>)}
           </select></div>
         <div><label>Shift</label>
           <select value={f.shift} onChange={(e) => setF({ ...f, shift: e.target.value })}>

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists } from '../api.js';
 
 /* ------------------------------------------------------------------ */
 /* Reports Center — nine report views over ONE server computation     */
@@ -109,8 +109,9 @@ export default function ReportsCenter({ data }) {
   const [expBusy, setExpBusy] = useState(false);
   const [history, setHistory] = useState([]);
 
-  const deptOptions = useMemo(() => [...new Set([...DEPARTMENTS, ...(data.students || []).map((s) => s.department), ...(data.teachers || []).map((t) => t.department)])], [data]);
-  const sessionOptions = useMemo(() => [...new Set([...SESSIONS, ...(data.students || []).map((s) => s.session)])], [data]);
+  const deptOptions = useMemo(() => [...new Set([...academicLists(data).departments, ...(data.students || []).map((s) => s.department), ...(data.teachers || []).map((t) => t.department)])], [data]);
+  const sessionOptions = useMemo(() => [...new Set([...academicLists(data).sessions, ...(data.students || []).map((s) => s.session)])], [data]);
+  const semesterOptions = useMemo(() => academicLists(data).semesters, [data]);
   const subjectOptions = useMemo(() => (data.subjects || []).filter((s) => !filters.department || s.department === filters.department), [data, filters.department]);
 
   const effective = view === 'daily' ? { ...filters, from: dailyDate, to: dailyDate } : filters;
@@ -256,7 +257,7 @@ export default function ReportsCenter({ data }) {
             </select></div>
           <div><label>Semester</label>
             <select value={filters.semester} onChange={(e) => set('semester', e.target.value)}>
-              <option value="">All Semesters</option>{SEMESTER_VALUES.map((s) => <option key={s} value={s}>{s} Semester</option>)}
+              <option value="">All Semesters</option>{semesterOptions.map((s) => <option key={s} value={s}>{s} Semester</option>)}
             </select></div>
           <div><label>Shift</label>
             <select value={filters.shift} onChange={(e) => set('shift', e.target.value)}>

@@ -9,10 +9,11 @@
  * restarts. Any Mongo failure falls back to in-memory mode automatically.
  */
 
-const { buildSeed } = require('./seed');
+const { buildSeed, seedAcademic } = require('./seed');
 const { isHashed, hashPassword } = require('./passwords');
 const sessions = require('./sessions');
 const throttle = require('./throttle');
+const records = require('./records');
 
 /* Bring older stored data up to the current shape. Returns true when
    anything changed (so the caller can persist the migrated data).
@@ -76,6 +77,23 @@ function migrate(data) {
   [...(data.admins || []), ...(data.teachers || [])].forEach((u) => {
     if (u.password && !isHashed(u.password)) { u.password = hashPassword(u.password); changed = true; }
   });
+  /* Phase 3 (GAP-016): the database-managed academic structure is
+     seeded/completed from the constants + the values present in the
+     data, and subjects gain their managed-record fields. */
+  const seeded = seedAcademic(data);
+  if (seeded.changed) {
+    data.academic = seeded.academic;
+    if (!data.counters) data.counters = {};
+    data.counters.academic = seeded.counter;
+    changed = true;
+  }
+  (data.subjects || []).forEach((x) => {
+    if (typeof x.code !== 'string') { x.code = ''; changed = true; }
+    if (typeof x.programme !== 'string') { x.programme = ''; changed = true; }
+    if (typeof x.semester !== 'string') { x.semester = ''; changed = true; }
+    if (typeof x.session !== 'string') { x.session = ''; changed = true; }
+    if (typeof x.active !== 'boolean') { x.active = true; changed = true; }
+  });
   return changed;
 }
 
@@ -87,6 +105,42 @@ let saveInFlight = null; // promise of the currently running Mongo write, if any
 let readyPromise = Promise.resolve();
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* Phase 3 (DP-1): bind the records layer to this connection and run
+   the one-time, idempotent migration of lectures / attendance /
+   audit out of the main document into their own collections. The
+   embedded arrays are KEPT in the document (stamped via
+   `storageMigration`) so the rollback — ROLLSYNC_LEGACY_STORAGE=1,
+   see rollsync-audit/BACKUP-RECOVERY.md — can read them again; later
+   cold starts skip straight to a count check against the stamp. A
+   migration failure never blocks boot: the app keeps serving and a
+   later start retries. */
+async function initRecords(mongoose) {
+  if (process.env.ROLLSYNC_LEGACY_STORAGE === '1') {
+    console.log('[RollSync] ROLLSYNC_LEGACY_STORAGE=1 — lectures/attendance/audit stay in the main document.');
+    return;
+  }
+  try {
+    records.bindMongo(mongoose);
+    const stamp = db.storageMigration;
+    const have = await records.counts();
+    if (stamp && stamp.lectures === have.lectures && stamp.attendance === have.attendance && stamp.audit === have.audit) return;
+    const report = await records.migrateFrom(db);
+    const verify = await records.verifyAgainst(db);
+    db.storageMigration = {
+      at: new Date().toISOString(),
+      lectures: verify.actual.lectures,
+      attendance: verify.actual.attendance,
+      audit: verify.actual.audit,
+      report,
+      verified: verify.match,
+    };
+    console.log(`[RollSync] storage migration: ${JSON.stringify(db.storageMigration)}`);
+    persist();
+  } catch (err) {
+    console.error('[RollSync] storage migration failed (continuing; will retry on a later start):', err.message);
+  }
+}
 
 /* One connect + load attempt. Throws on any failure; init() owns the
    retry policy. */
@@ -105,6 +159,7 @@ async function connectAndLoad(uri) {
     useMongo = true;
     sessions.bindMongo(mongoose); // sessions live in their own collection on this connection
     throttle.bindMongo(mongoose); // login-attempt counters likewise (GAP-002)
+    await initRecords(mongoose); // Phase 3 record collections + migration
     if (migrated) { persist(); console.log('[RollSync] Stored data migrated to the current shape (passwords hashed, defaults added).'); }
     return;
   }
@@ -113,6 +168,7 @@ async function connectAndLoad(uri) {
   useMongo = true;
   sessions.bindMongo(mongoose);
   throttle.bindMongo(mongoose);
+  await initRecords(mongoose);
 }
 
 /* Initialise the store. NEVER rejects: every failure is caught here,
@@ -233,6 +289,11 @@ function reset() {
   db = buildSeed();
   persist();
 }
+
+/* The records layer reads/writes the document arrays through this
+   binding whenever it runs in document mode (demo mode, the legacy
+   rollback mode, or before Mongo binds). */
+records.bindDocSource({ getDB, persist });
 
 /* `migrate` is exported for the test suite: the migration test loads a
    legacy (pre-auth, plaintext-password) document through the exact same

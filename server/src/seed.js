@@ -21,6 +21,54 @@ const DEPARTMENTS = [
   'Mathematics',
 ];
 
+/* Phase 3 (GAP-016): the academic-structure defaults. These mirror the
+   client dropdown constants (client/src/api.js) and are used to SEED
+   the database-managed records — from the moment the records exist,
+   the records (not these constants) are what the forms read. */
+const PROGRAMS = [
+  'BS-IT', 'BS-CS', 'BS-SE', 'ADP-IT', 'ADP-CS', 'ADP Commerce',
+  'BS English', 'BS Mathematics', 'BBA',
+];
+const SESSIONS_LIST = ['2020-2024', '2021-2025', '2022-2026', '2023-2027', '2024-2028', '2025-2029', '2026-2030', '2027-2031', '2028-2032'];
+const SEMESTER_VALUES_LIST = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
+
+/* Build (or complete) the database-managed academic structure for a
+   dataset: one { id, name, active } record per value, seeded from the
+   constants UNION every value actually present in the data, so
+   nothing that is selectable today ever disappears. Used by
+   buildSeed() for fresh data and by store.migrate() for stored data.
+   Returns { academic, counter, changed }. */
+function seedAcademic(data) {
+  const academic = (data.academic && typeof data.academic === 'object') ? data.academic : {};
+  let counter = Number.isFinite(Number(data.counters && data.counters.academic)) ? Number(data.counters.academic) : 0;
+  let changed = false;
+  const kinds = [
+    ['departments', 'DEP', [...DEPARTMENTS,
+      ...(data.students || []).map((x) => x.department),
+      ...(data.teachers || []).map((x) => x.department),
+      ...(data.subjects || []).map((x) => x.department)]],
+    ['programmes', 'PRG', [...PROGRAMS,
+      ...(data.students || []).map((x) => x.program)]],
+    ['sessions', 'SES', [...SESSIONS_LIST,
+      ...(data.students || []).map((x) => x.session),
+      ...(data.teachers || []).flatMap((t) => (t.assignments || []).map((a) => a.session))]],
+    ['semesters', 'SEM', [...SEMESTER_VALUES_LIST,
+      ...(data.students || []).map((x) => x.semester)]],
+  ];
+  for (const [kind, prefix, values] of kinds) {
+    if (!Array.isArray(academic[kind])) { academic[kind] = []; changed = true; }
+    const have = new Set(academic[kind].map((r) => String(r.name || '').toLowerCase()));
+    for (const v of values) {
+      const name = String(v == null ? '' : v).trim();
+      if (!name || have.has(name.toLowerCase())) continue;
+      have.add(name.toLowerCase());
+      academic[kind].push({ id: `${prefix}-${++counter}`, name, active: true });
+      changed = true;
+    }
+  }
+  return { academic, counter, changed };
+}
+
 function rnd(n) {
   const x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
   return x - Math.floor(x);
@@ -205,6 +253,15 @@ function buildSeed() {
     },
   ];
 
+  /* Phase 3 (GAP-016): subjects are managed records — code (unique
+     within department+programme+semester), programme, semester,
+     session and an active flag ride along from the start. */
+  subjects.forEach((x) => { x.code = ''; x.programme = ''; x.semester = ''; x.session = ''; x.active = true; });
+
+  /* Phase 3 (GAP-016): the database-managed academic structure,
+     seeded from the constants + this dataset's own values. */
+  const seededAcademic = seedAcademic({ students, teachers, subjects, counters: { academic: 0 } });
+
   return {
     admins,
     teachers,
@@ -214,12 +271,13 @@ function buildSeed() {
     attendance,
     leaves,
     audit: [],
+    academic: seededAcademic.academic,
     // NOTE: no `sessions` here — login tokens live in their own store
     // (see sessions.js), never inside this document.
     exports: [], // export history
     settings: { defaulterThreshold: 75 },
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0 },
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter },
   };
 }
 
-module.exports = { buildSeed, DEPARTMENTS };
+module.exports = { buildSeed, DEPARTMENTS, PROGRAMS, SESSIONS_LIST, SEMESTER_VALUES_LIST, seedAcademic };

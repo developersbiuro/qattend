@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { api, DEPARTMENTS, SESSIONS, SHIFTS } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS, academicLists } from '../api.js';
 import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView, ChangePassword } from './TeacherPortal.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
 
@@ -29,6 +29,11 @@ function AuditLog() {
     'teacher-deactivate': 'Teacher deactivated',
     'teacher-reactivate': 'Teacher reactivated',
     'teacher-password-reset': 'Teacher password reset by Admin',
+    'student-edit': 'Student record edited',
+    'academic-create': 'Academic record created',
+    'academic-update': 'Academic record updated',
+    'academic-deactivate': 'Academic record deactivated',
+    'academic-reactivate': 'Academic record reactivated',
   };
   if (err) return <div className="card"><h3>Audit Log</h3><div className="error">{err}</div></div>;
   if (!rows) return <div className="card">Loading…</div>;
@@ -68,6 +73,10 @@ const PERMISSION_LABELS = {
    to the listed subjects — empty subjects = all subjects of the
    class). Saved through PUT /api/teachers/:id (Super Admin only). */
 function TeacherAccessEditor({ teacher, data, onSaved }) {
+  /* Phase 3 (GAP-016): assignment dropdowns read the database-managed
+     academic structure delivered in the bootstrap. */
+  const deptList = academicLists(data).departments;
+  const sessList = academicLists(data).sessions;
   const [assignments, setAssignments] = useState(() => (teacher.assignments || []).map((a) => ({ ...a, subjects: [...(a.subjects || [])] })));
   const [permissions, setPermissions] = useState(() => ({ ...(teacher.permissions || {}) }));
   const [msg, setMsg] = useState('');
@@ -100,11 +109,11 @@ function TeacherAccessEditor({ teacher, data, onSaved }) {
           <div className="row" style={{ alignItems: 'end' }}>
             <div><label>Department</label>
               <select value={a.department} onChange={(e) => setRow(i, { department: e.target.value, subjects: [] })}>
-                {DEPARTMENTS.map((d) => <option key={d} value={d}>{d}</option>)}
+                {deptList.map((d) => <option key={d} value={d}>{d}</option>)}
               </select></div>
             <div><label>Session</label>
               <select value={a.session} onChange={(e) => setRow(i, { session: e.target.value })}>
-                {SESSIONS.map((s) => <option key={s} value={s}>{s}</option>)}
+                {sessList.map((s) => <option key={s} value={s}>{s}</option>)}
               </select></div>
             <div><label>Shift</label>
               <select value={a.shift} onChange={(e) => setRow(i, { shift: e.target.value })}>
@@ -125,7 +134,7 @@ function TeacherAccessEditor({ teacher, data, onSaved }) {
           </div>
         </div>
       ))}
-      <button type="button" className="btn small" onClick={() => setAssignments((rows) => [...rows, { department: teacher.department || DEPARTMENTS[0], session: SESSIONS[3], shift: teacher.shift || 'Morning', subjects: [] }])}>+ Add a class</button>
+      <button type="button" className="btn small" onClick={() => setAssignments((rows) => [...rows, { department: teacher.department || deptList[0], session: sessList[3] || sessList[0], shift: teacher.shift || 'Morning', subjects: [] }])}>+ Add a class</button>
 
       <div style={{ marginTop: 12 }}>
         <b>Permissions</b>
@@ -289,11 +298,132 @@ function ThresholdSetting() {
   );
 }
 
+/* Phase 3 (GAP-016): Academic Structure — the Super Admin manages
+   Departments, Programmes, Sessions, Semesters and Subjects as
+   database records. Values are created, edited and DEACTIVATED —
+   never deleted: a deactivated value stays on every historical
+   record and report, it simply stops being selectable in forms.
+   Duplicate names (and subject codes within their context) are
+   rejected by the server with a clear message. */
+const ACADEMIC_KIND_META = [
+  { kind: 'departments', label: 'Departments' },
+  { kind: 'programmes', label: 'Programmes' },
+  { kind: 'sessions', label: 'Sessions' },
+  { kind: 'semesters', label: 'Semesters' },
+  { kind: 'subjects', label: 'Subjects' },
+];
+function AcademicStructure({ data, refresh }) {
+  const [kind, setKind] = useState('departments');
+  const [form, setForm] = useState({ name: '', department: '', code: '', programme: '', semester: '', session: '' });
+  const [editingId, setEditingId] = useState('');
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const acad = data.academic || {};
+  const lists = academicLists(data);
+  const rows = kind === 'subjects' ? (data.subjects || []) : (acad[kind] || []);
+  const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+  const blank = { name: '', department: '', code: '', programme: '', semester: '', session: '' };
+
+  function switchKind(k) { setKind(k); setEditingId(''); setForm(blank); setMsg(''); setErr(''); }
+  function startEdit(r) {
+    setEditingId(r.id);
+    setForm({ name: r.name || '', department: r.department || '', code: r.code || '', programme: r.programme || '', semester: r.semester || '', session: r.session || '' });
+    setMsg(''); setErr('');
+  }
+  async function submit(e) {
+    e.preventDefault();
+    setMsg(''); setErr(''); setBusy(true);
+    try {
+      if (editingId) { await api.put(`/api/academic/${kind}/${editingId}`, form); setMsg(`"${form.name}" updated.`); }
+      else { await api.post(`/api/academic/${kind}`, form); setMsg(`"${form.name}" added.`); }
+      setEditingId(''); setForm(blank);
+      refresh();
+    } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
+  }
+  async function setActive(r, active) {
+    setMsg(''); setErr('');
+    try {
+      const res = await api.post(`/api/academic/${kind}/${r.id}/${active ? 'reactivate' : 'deactivate'}`, {});
+      const deps = res.dependencies && Object.keys(res.dependencies).length
+        ? ` (${Object.entries(res.dependencies).map(([k, v]) => `${v} ${k}`).join(', ')} on record — history is kept)`
+        : '';
+      setMsg(`"${r.name}" ${active ? 'reactivated' : 'deactivated'}${active ? '' : deps}.`);
+      refresh();
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>Academic Structure</h3>
+      <p className="muted">Departments, programmes, sessions, semesters and subjects are managed here — registration forms, filters and reports read these records. Deactivate a value that is no longer offered; it stays on historical records and is never deleted.</p>
+      <div className="tabs">
+        {ACADEMIC_KIND_META.map((m) => (
+          <button key={m.kind} className={kind === m.kind ? 'active' : ''} onClick={() => switchKind(m.kind)}>{m.label}</button>
+        ))}
+      </div>
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
+      <form onSubmit={submit}>
+        <div className="row">
+          <div><label>Name</label><input value={form.name} onChange={(e) => set('name', e.target.value)} required /></div>
+          {kind === 'subjects' && (
+            <>
+              <div><label>Department</label>
+                <select value={form.department} onChange={(e) => set('department', e.target.value)} required>
+                  <option value="">Select…</option>
+                  {lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}
+                </select></div>
+              <div><label>Code</label><input value={form.code} onChange={(e) => set('code', e.target.value)} placeholder="e.g. IT-301" /></div>
+              <div><label>Programme</label><input value={form.programme} onChange={(e) => set('programme', e.target.value)} placeholder="e.g. BS-IT" /></div>
+              <div><label>Semester</label>
+                <select value={form.semester} onChange={(e) => set('semester', e.target.value)}>
+                  <option value="">—</option>
+                  {lists.semesters.map((x) => <option key={x} value={x}>{x}</option>)}
+                </select></div>
+              <div><label>Session</label><input value={form.session} onChange={(e) => set('session', e.target.value)} placeholder="e.g. 2023-2027" /></div>
+            </>
+          )}
+          {kind === 'programmes' && (
+            <div><label>Department (optional)</label>
+              <select value={form.department} onChange={(e) => set('department', e.target.value)}>
+                <option value="">—</option>
+                {lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select></div>
+          )}
+        </div>
+        <div className="row" style={{ marginTop: 10 }}>
+          <button className="btn amber" disabled={busy}>{busy ? 'Saving…' : editingId ? 'Save Changes' : 'Add'}</button>
+          {editingId && <button type="button" className="btn ghost" onClick={() => { setEditingId(''); setForm(blank); }}>Cancel edit</button>}
+        </div>
+      </form>
+      <div className="tbl-wrap" style={{ marginTop: 12 }}>
+      <table><thead><tr><th>Name</th>{kind === 'subjects' && <><th>Department</th><th>Code</th><th>Programme</th><th>Semester</th><th>Session</th></>}{kind === 'programmes' && <th>Department</th>}<th>Status</th><th>Actions</th></tr></thead>
+        <tbody>{rows.map((r) => (
+          <tr key={r.id} style={r.active === false ? { opacity: 0.65 } : {}}>
+            <td><b>{r.name}</b></td>
+            {kind === 'subjects' && <><td>{r.department}</td><td>{r.code || '—'}</td><td>{r.programme || '—'}</td><td>{r.semester || '—'}</td><td>{r.session || '—'}</td></>}
+            {kind === 'programmes' && <td>{r.department || '—'}</td>}
+            <td>{r.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
+            <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button type="button" className="btn small" onClick={() => startEdit(r)}>Edit</button>
+              {r.active === false
+                ? <button type="button" className="btn small green" onClick={() => setActive(r, true)}>Reactivate</button>
+                : <button type="button" className="btn small red" onClick={() => setActive(r, false)}>Deactivate</button>}
+            </span></td>
+          </tr>))}
+        </tbody></table>
+      </div>
+      {rows.length === 0 && <p className="muted">No records yet.</p>}
+    </div>
+  );
+}
+
 /* Settings: own password + defaulter threshold + demo-data reset + audit log.
    GAP-013: the Reset Demo Data card only exists when the server says
    the demo reset is enabled (non-production). In production the
    endpoint 404s and this card never renders. */
-function Settings({ onReset, msg }) {
+function Settings({ onReset, msg, data, refresh }) {
   const [demoReset, setDemoReset] = useState(false);
   useEffect(() => {
     fetch('/api/health').then((r) => r.json()).then((h) => setDemoReset(!!h.demoReset)).catch(() => setDemoReset(false));
@@ -311,6 +441,7 @@ function Settings({ onReset, msg }) {
       )}
       {msg && <div className="success">{msg}</div>}
       <ThresholdSetting />
+      <AcademicStructure data={data} refresh={refresh} />
       <ChangePassword />
       <AuditLog />
     </div>
@@ -352,7 +483,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName="Super Admin" />}
-      {tab === 'settings' && <Settings onReset={resetDemo} msg={msg} />}
+      {tab === 'settings' && <Settings onReset={resetDemo} msg={msg} data={data} refresh={refresh} />}
     </div>
   );
 }

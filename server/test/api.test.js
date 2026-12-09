@@ -1087,3 +1087,303 @@ test('phase2 destructive routes + teacher lifecycle: no student delete, reset-de
   assert.ok(audit.json.audit.some((a) => a.type === 'teacher-deactivate'));
   assert.ok(audit.json.audit.some((a) => a.type === 'teacher-reactivate'));
 });
+
+/* ============================ Phase 3 ============================ */
+/* Database reliability & academic management (DP-1 / DP-2,
+   GAP-004/005/011/016). The records layer's mongo code path is
+   exercised through an injected in-memory backend with the SAME
+   unique-key semantics as the Mongo collections (duplicate inserts
+   throw { code: 11000 }), so the unique-index behaviour — including
+   simultaneous duplicate requests — is tested without a live Atlas
+   connection. The real-Mongo backup→restore run is evidenced in
+   rollsync-audit/restore-test-evidence.txt. */
+
+const store = require('../src/store');
+const recordsLayer = require('../src/records');
+const backupLib = require('../scripts/backup-lib');
+const os = require('os');
+const fs = require('fs');
+
+function makeFakeRecordsBackend() {
+  const lectures = new Map();
+  const lectureKeys = new Map();
+  const attendance = new Map();
+  const pairs = new Map();
+  const audit = new Map();
+  const dup = () => { const e = new Error('duplicate key (fake backend)'); e.code = 11000; return e; };
+  const storeFor = (kind) => (kind === 'lectures' ? lectures : kind === 'attendance' ? attendance : audit);
+  return {
+    name: 'mongo',
+    async list(kind) { return [...storeFor(kind).values()]; },
+    async getLectureByKey(key) { const id = lectureKeys.get(key); return id ? lectures.get(id) : null; },
+    async getLectureById(id) { return lectures.get(id) || null; },
+    async insertLecture(doc) {
+      if (lectures.has(doc.id) || lectureKeys.has(recordsLayer.lectureKeyOf(doc))) throw dup();
+      lectures.set(doc.id, doc); lectureKeys.set(recordsLayer.lectureKeyOf(doc), doc.id);
+      return doc;
+    },
+    async getAttendance(l, st) { const id = pairs.get(`${l}|${st}`); return id ? attendance.get(id) : null; },
+    async listAttendanceForLecture(l) { return [...attendance.values()].filter((a) => a.lectureId === l); },
+    async listAttendanceForStudent(st) { return [...attendance.values()].filter((a) => a.studentId === st); },
+    async insertAttendance(doc) {
+      if (attendance.has(doc.id) || pairs.has(`${doc.lectureId}|${doc.studentId}`)) throw dup();
+      attendance.set(doc.id, doc); pairs.set(`${doc.lectureId}|${doc.studentId}`, doc.id);
+      return doc;
+    },
+    async updateAttendanceById(id, patch) { const r = attendance.get(id); if (!r) return null; Object.assign(r, patch); return r; },
+    async insertAudit(doc) { if (audit.has(doc.id)) throw dup(); audit.set(doc.id, doc); return doc; },
+    async count(kind) { return storeFor(kind).size; },
+    async clear(kind) {
+      if (kind === 'lectures') { lectures.clear(); lectureKeys.clear(); }
+      else if (kind === 'attendance') { attendance.clear(); pairs.clear(); }
+      else audit.clear();
+    },
+  };
+}
+
+test('phase3 backup: snapshot → file → restore into scratch store → counts match exactly', async () => {
+  await resetAll();
+  const data = store.getDB();
+  const snap = backupLib.buildSnapshot({ method: 'test', source: 'store-layer', data });
+  assert.equal(snap.counts.students, data.students.length);
+  assert.equal(snap.counts.lectures, data.lectures.length);
+  assert.equal(snap.counts.attendance, data.attendance.length);
+  assert.ok(snap.counts.lectures > 100 && snap.counts.attendance > 100, 'seed carries real volume');
+
+  // Round-trip through the on-disk snapshot format.
+  const file = backupLib.writeSnapshotFile(os.tmpdir(), snap);
+  const loaded = backupLib.readSnapshotFile(file);
+  fs.unlinkSync(file);
+  assert.deepEqual(loaded.counts, snap.counts);
+
+  // Restore into a SCRATCH store (fake collection backend) and recount.
+  recordsLayer._setBackendForTest(makeFakeRecordsBackend());
+  try {
+    await recordsLayer.replaceAll({
+      lectures: loaded.data.lectures, attendance: loaded.data.attendance, audit: loaded.data.audit,
+    });
+    const restoredRecords = {
+      lectures: await recordsLayer.listLectures(),
+      attendance: await recordsLayer.listAttendance(),
+      audit: await recordsLayer.listAudit(),
+    };
+    const recount = backupLib.countData(loaded.data, restoredRecords);
+    for (const k of ['teachers', 'students', 'subjects', 'lectures', 'attendance', 'leaves', 'audit', 'exports']) {
+      assert.equal(recount[k], snap.counts[k], `count mismatch on ${k}`);
+    }
+    // Spot record equality: a restored attendance record is identical.
+    const a1 = loaded.data.attendance[0];
+    const back = restoredRecords.attendance.find((a) => a.id === a1.id);
+    assert.deepEqual(back, a1);
+    const l1 = loaded.data.lectures[0];
+    assert.deepEqual(restoredRecords.lectures.find((l) => l.id === l1.id), l1);
+  } finally {
+    recordsLayer._setBackendForTest(null);
+  }
+  await resetAll();
+});
+
+test('phase3 migration: doc arrays → collections, duplicates resolved deterministically, idempotent', async () => {
+  await resetAll();
+  const data = store.getDB();
+  const source = {
+    lectures: data.lectures.map((l) => ({ ...l })),
+    attendance: data.attendance.map((a) => ({ ...a })),
+    audit: data.audit.map((a) => ({ ...a })),
+  };
+  // A duplicate lecture (same composite key, new id) with attendance
+  // pointing at it, and an exact duplicate (lecture, student) pair
+  // whose later copy carries a different status.
+  const lec0 = source.lectures[0];
+  source.lectures.push({ ...lec0, id: 'LEC-DUP' });
+  const att0 = source.attendance.find((a) => a.lectureId === lec0.id);
+  source.attendance.push({ ...att0, id: 'ATT-DUP-LEC', lectureId: 'LEC-DUP' });
+  source.attendance.push({ ...att0, id: 'ATT-DUP-PAIR', status: att0.status === 'Present' ? 'Absent' : 'Present' });
+
+  recordsLayer._setBackendForTest(makeFakeRecordsBackend());
+  try {
+    const report = await recordsLayer.migrateFrom(source);
+    assert.equal(report.lectures.merged, 1, 'duplicate lecture merged');
+    assert.equal(report.attendance.duplicatesResolved, 2, 'both duplicate attendance records resolved');
+    assert.deepEqual(report.attendance.duplicateIds.sort(), ['ATT-DUP-LEC', 'ATT-DUP-PAIR']);
+
+    const verify = await recordsLayer.verifyAgainst(source);
+    assert.equal(verify.match, true, JSON.stringify(verify));
+    assert.equal(verify.actual.lectures, source.lectures.length - 1);
+    assert.equal(verify.actual.attendance, source.attendance.length - 2);
+    assert.equal(verify.actual.audit, source.audit.length);
+
+    // The EARLIEST record wins the duplicate resolution.
+    const kept = await recordsLayer.findAttendance(lec0.id, att0.studentId);
+    assert.equal(kept.id, att0.id);
+    assert.equal(kept.status, att0.status);
+
+    // Idempotent: a second run inserts nothing new.
+    const before = await recordsLayer.counts();
+    const again = await recordsLayer.migrateFrom(source);
+    assert.equal(again.attendance.out, 0);
+    assert.deepEqual(await recordsLayer.counts(), before);
+  } finally {
+    recordsLayer._setBackendForTest(null);
+  }
+  await resetAll();
+});
+
+test('phase3 unique index: 10 parallel duplicate marks produce exactly one record', async () => {
+  await resetAll();
+  recordsLayer._setBackendForTest(makeFakeRecordsBackend());
+  try {
+    const body = { ...SCOPE, subject: SUBJ, teacherId: 'T-101', date: '2026-01-15', studentId: 'ST-2', status: 'Present' };
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => req('POST', '/api/attendance/mark', { token: tokens.t101, body }))
+    );
+    assert.ok(results.every((r) => r.status === 200), JSON.stringify(results.map((r) => r.status)));
+    assert.equal(results.filter((r) => !r.json.alreadyMarked).length, 1, 'exactly one request creates the record');
+    assert.equal(results.filter((r) => r.json.alreadyMarked).length, 9, 'the other nine are answered already-marked, never 500');
+    const counts = await recordsLayer.counts();
+    assert.equal(counts.attendance, 1, 'exactly one attendance record exists');
+    assert.equal(counts.lectures, 1, 'exactly one lecture was created by the race');
+
+    // The correction guard still applies on top of the collections:
+    // a different status without a reason is refused, with a reason it
+    // updates the SAME record (no second record appears).
+    const noReason = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...body, status: 'Absent' } });
+    assert.equal(noReason.status, 400);
+    const fixed = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...body, status: 'Absent', reason: 'Student left early (test)' } });
+    assert.equal(fixed.status, 200);
+    assert.equal(fixed.json.corrected, true);
+    assert.equal((await recordsLayer.counts()).attendance, 1);
+    const rec = await recordsLayer.findAttendance(fixed.json.lecture.id, 'ST-2');
+    assert.equal(rec.status, 'Absent');
+  } finally {
+    recordsLayer._setBackendForTest(null);
+  }
+  await resetAll();
+});
+
+test('phase3 student edit: 403/404/409/400 guards, audit entry, attendance history unchanged', async () => {
+  await resetAll();
+  const before = await req('GET', '/api/student/ST-2/summary', { token: tokens.admin });
+  assert.equal(before.status, 200);
+
+  // Teachers cannot edit student records; unknown students 404.
+  assert.equal((await req('PUT', '/api/students/ST-2', { token: tokens.t101, body: { phone: '0300-0000000' } })).status, 403);
+  assert.equal((await req('PUT', '/api/students/ST-999', { token: tokens.admin, body: { phone: '0300-0000000' } })).status, 404);
+  // College Roll conflict → clear 409; invalid semester → 400.
+  const conflict = await req('PUT', '/api/students/ST-2', { token: tokens.admin, body: { collegeRoll: '232838' } });
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.json));
+  assert.match(conflict.json.error, /already registered/);
+  assert.equal((await req('PUT', '/api/students/ST-2', { token: tokens.admin, body: { semester: '9th' } })).status, 400);
+  assert.equal((await req('PUT', '/api/students/ST-2', { token: tokens.admin, body: { name: '  ' } })).status, 400);
+
+  // A real edit: phone + semester.
+  const edit = await req('PUT', '/api/students/ST-2', { token: tokens.admin, body: { phone: '0300-9999999', semester: '6th' } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.json));
+  assert.equal(edit.json.changed, true);
+  assert.equal(edit.json.student.phone, '0300-9999999');
+  assert.equal(edit.json.student.semester, '6th');
+  assert.equal(edit.json.student.collegeRoll, '232839', 'untouched fields stay');
+
+  // The audit log carries the field-level old → new changes.
+  const audit = await req('GET', '/api/audit', { token: tokens.admin });
+  const entry = audit.json.audit.find((a) => a.type === 'student-edit' && a.studentId === 'ST-2');
+  assert.ok(entry, 'student-edit audit entry exists');
+  assert.deepEqual(entry.changes.find((c) => c.field === 'phone'), { field: 'phone', from: '0321-5550132', to: '0300-9999999' });
+  assert.deepEqual(entry.changes.find((c) => c.field === 'semester'), { field: 'semester', from: '7th', to: '6th' });
+
+  // Attendance history is byte-identical after the profile edit.
+  const after = await req('GET', '/api/student/ST-2/summary', { token: tokens.admin });
+  assert.deepEqual(after.json.overall, before.json.overall);
+  assert.deepEqual(
+    after.json.history.map((h) => `${h.id}:${h.status}`),
+    before.json.history.map((h) => `${h.id}:${h.status}`)
+  );
+
+  // Active flip through the same endpoint deactivates + revokes, and
+  // reactivating restores the login — the full enrollment control.
+  const st1 = await loginStudent('232838', '113536');
+  const off = await req('PUT', '/api/students/ST-1', { token: tokens.admin, body: { active: false } });
+  assert.equal(off.status, 200);
+  assert.equal(off.json.student.active, false);
+  assert.equal((await req('GET', '/api/bootstrap', { token: st1.token })).status, 401, 'edit-driven deactivation revokes sessions');
+  assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', password: '113536' } })).status, 403);
+  const on = await req('PUT', '/api/students/ST-1', { token: tokens.admin, body: { active: true } });
+  assert.equal(on.json.student.active, true);
+  assert.equal((await req('POST', '/api/auth/student-login', { body: { collegeRoll: '232838', password: '113536' } })).status, 200);
+  await resetAll();
+});
+
+test('phase3 academic structure: CRUD, duplicate rejection, deactivate-instead-of-delete, DB-driven dropdowns', async () => {
+  await resetAll();
+  // Bootstrap carries the seeded records (constants ∪ data values).
+  const boot = await req('GET', '/api/bootstrap', { token: tokens.admin });
+  assert.equal(boot.status, 200);
+  assert.ok(boot.json.academic.departments.some((d) => d.name === 'Information Technology'));
+  assert.ok(boot.json.academic.programmes.some((d) => d.name === 'BS-IT'));
+  assert.ok(boot.json.academic.sessions.some((d) => d.name === '2023-2027'));
+  assert.ok(boot.json.academic.semesters.some((d) => d.name === '7th'));
+  assert.ok(boot.json.subjects.every((x) => typeof x.active === 'boolean' && typeof x.code === 'string'), 'subjects carry managed-record fields');
+
+  // Teachers cannot manage the structure.
+  assert.equal((await req('POST', '/api/academic/departments', { token: tokens.t101, body: { name: 'Hacking' } })).status, 403);
+  // Duplicate name → 409.
+  assert.equal((await req('POST', '/api/academic/departments', { token: tokens.admin, body: { name: 'information technology' } })).status, 409);
+  // Create → the new value is immediately a dropdown source.
+  const made = await req('POST', '/api/academic/departments', { token: tokens.admin, body: { name: 'Data Science' } });
+  assert.equal(made.status, 200, JSON.stringify(made.json));
+  const boot2 = await req('GET', '/api/bootstrap', { token: tokens.t101 });
+  assert.ok(boot2.json.academic.departments.some((d) => d.name === 'Data Science' && d.active !== false), 'teacher dropdowns read the new DB record');
+  // Rename + duplicate rename guard.
+  const ren = await req('PUT', `/api/academic/departments/${made.json.record.id}`, { token: tokens.admin, body: { name: 'Data Science & AI' } });
+  assert.equal(ren.status, 200);
+  assert.equal((await req('PUT', `/api/academic/departments/${made.json.record.id}`, { token: tokens.admin, body: { name: 'English' } })).status, 409);
+
+  // Subjects: duplicate name within department rejected on BOTH
+  // creation paths; code unique within department+programme+semester.
+  assert.equal((await req('POST', '/api/subjects', { token: tokens.admin, body: { name: 'Data Structures', department: 'Computer Science' } })).status, 409);
+  const sub = await req('POST', '/api/academic/subjects', {
+    token: tokens.admin,
+    body: { name: 'Machine Learning', department: 'Computer Science', code: 'CS-401', programme: 'BS-CS', semester: '7th' },
+  });
+  assert.equal(sub.status, 200, JSON.stringify(sub.json));
+  assert.equal(sub.json.record.code, 'CS-401');
+  assert.equal((await req('POST', '/api/academic/subjects', {
+    token: tokens.admin,
+    body: { name: 'Deep Learning', department: 'Computer Science', code: 'CS-401', programme: 'BS-CS', semester: '7th' },
+  })).status, 409, 'same code in the same context is rejected');
+  assert.equal((await req('POST', '/api/academic/subjects', {
+    token: tokens.admin,
+    body: { name: 'Deep Learning', department: 'Computer Science', code: 'CS-401', programme: 'BS-CS', semester: '8th' },
+  })).status, 200, 'same code in a different semester context is allowed');
+
+  // Deactivate-instead-of-delete: Computer Science has students and
+  // lectures depending on it — deactivation succeeds, reports the
+  // dependencies, keeps every record, and there is NO delete route.
+  const cs = boot.json.academic.departments.find((d) => d.name === 'Computer Science');
+  const deact = await req('POST', `/api/academic/departments/${cs.id}/deactivate`, { token: tokens.admin, body: {} });
+  assert.equal(deact.status, 200, JSON.stringify(deact.json));
+  assert.equal(deact.json.record.active, false);
+  assert.ok(deact.json.dependencies.students >= 2, 'students depending on the department are reported');
+  assert.ok(deact.json.dependencies.lectures >= 1, 'lectures depending on the department are reported');
+  assert.equal((await req('DELETE', `/api/academic/departments/${cs.id}`, { token: tokens.admin })).status, 404, 'no hard-delete route exists');
+  const bootAdmin = await req('GET', '/api/bootstrap', { token: tokens.admin });
+  assert.ok(bootAdmin.json.academic.departments.some((d) => d.name === 'Computer Science' && d.active === false), 'admin still sees the deactivated record');
+  assert.ok(bootAdmin.json.students.some((x) => x.department === 'Computer Science'), 'student history is preserved');
+  const bootTeacher = await req('GET', '/api/bootstrap', { token: tokens.t101 });
+  assert.ok(!bootTeacher.json.academic.departments.some((d) => d.name === 'Computer Science'), 'deactivated values leave the selectable lists');
+  const acadStudent = await req('GET', '/api/academic', { token: tokens.student });
+  assert.equal(acadStudent.status, 200);
+  assert.ok(!acadStudent.json.departments.some((d) => d.name === 'Computer Science'), 'students also read active-only lists');
+  // Reactivation restores selectability.
+  assert.equal((await req('POST', `/api/academic/departments/${cs.id}/reactivate`, { token: tokens.admin, body: {} })).status, 200);
+  const boot3 = await req('GET', '/api/bootstrap', { token: tokens.t101 });
+  assert.ok(boot3.json.academic.departments.some((d) => d.name === 'Computer Science' && d.active !== false));
+
+  // Storage status surface: admin-only, reports the live mode.
+  const storage = await req('GET', '/api/admin/storage', { token: tokens.admin });
+  assert.equal(storage.status, 200);
+  assert.equal(storage.json.mode, 'doc', 'demo mode runs on the document backend');
+  assert.ok(storage.json.document.lectures > 100);
+  assert.equal((await req('GET', '/api/admin/storage', { token: tokens.t101 })).status, 403);
+  await resetAll();
+});

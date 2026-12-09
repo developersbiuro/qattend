@@ -1,0 +1,397 @@
+'use strict';
+
+/**
+ * Records layer for RollSync — Phase 3 hybrid storage (DP-1).
+ *
+ * Lectures, Attendance and Audit Logs no longer live only as arrays
+ * inside the single main store document. They are per-record
+ * documents in their own MongoDB collections:
+ *
+ *   lectures    — one document per lecture, unique `id`, unique
+ *                 composite key (date + department + session + shift
+ *                 + subject + teacherId): the same identity the old
+ *                 findOrCreateLecture() used.
+ *   attendance  — one document per (lecture, student), with a
+ *                 DATABASE-LEVEL unique compound index on
+ *                 { lectureId, studentId } (GAP-004): a duplicate
+ *                 insert is rejected by MongoDB itself, including
+ *                 under simultaneous requests from two instances,
+ *                 and this layer translates the rejection into the
+ *                 existing "already marked" outcome — never a 500,
+ *                 never a second record.
+ *   auditlogs   — one document per audit entry (append-only writes).
+ *
+ * Everything else (students, teachers, subjects, leaves, settings…)
+ * stays in the main document, exactly as before — the approved
+ * hybrid. Reads/writes of the three record kinds go through this
+ * module ONLY; handlers never touch the document arrays for them.
+ *
+ * Backends:
+ *   - mongo: the collections above (production).
+ *   - doc:   the main document's arrays — used in demo mode (no
+ *            MONGO_URI) and as the ROLLBACK path: setting
+ *            ROLLSYNC_LEGACY_STORAGE=1 keeps the app on the embedded
+ *            arrays even when Mongo is configured (the migration
+ *            keeps those arrays in the document, stamped, precisely
+ *            so this rollback exists — see BACKUP-RECOVERY.md).
+ *   - test:  an injected in-memory backend with the same unique-key
+ *            semantics (the suite exercises the mongo code path,
+ *            duplicate rejection included, without a live database).
+ *
+ * Migration: migrateFrom(source) copies the document's embedded
+ * arrays into the collections. It is IDEMPOTENT (safe to re-run from
+ * any instance): records already present are skipped by id / pair.
+ * Duplicate (lectureId, studentId) attendance in the source is
+ * resolved deterministically — the EARLIEST record in source order
+ * (the order records were appended) is kept, the rest are counted
+ * and reported. Duplicate lecture keys are merged and attendance is
+ * re-pointed at the surviving lecture id.
+ */
+
+const crypto = require('crypto');
+
+/* ------------------------- shared helpers -------------------------- */
+
+const lectureKeyOf = (l) => [l.date, l.department, l.session, l.shift, l.subject, l.teacherId].join('|');
+const pairOf = (lectureId, studentId) => `${lectureId}|${studentId}`;
+const seqOf = (doc) => {
+  if (Number.isFinite(Number(doc.seq))) return Number(doc.seq);
+  const m = /-(\d+)$/.exec(String(doc.id || ''));
+  return m ? Number(m[1]) : 0;
+};
+const bySeq = (a, b) => (seqOf(a) - seqOf(b)) || String(a.id).localeCompare(String(b.id));
+const dupError = (what) => { const e = new Error(`duplicate key: ${what}`); e.code = 11000; return e; };
+const fallbackId = (id) => `${String(id || 'REC').split('-')[0]}-${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`;
+
+/* --------------------------- doc backend --------------------------- */
+/* The main document's own arrays. Bound by store.js (dependency
+   injection, so this module never requires the store). Insert
+   operations enforce the same unique rules in memory and throw the
+   same { code: 11000 } shape, so the public API below has ONE
+   duplicate-handling path for every backend. */
+
+let docSource = null; // { getDB, persist }
+function bindDocSource(src) { docSource = src; }
+
+const docBackend = {
+  name: 'doc',
+  arrays() {
+    const db = docSource.getDB();
+    if (!Array.isArray(db.lectures)) db.lectures = [];
+    if (!Array.isArray(db.attendance)) db.attendance = [];
+    if (!Array.isArray(db.audit)) db.audit = [];
+    return db;
+  },
+  async list(kind) { return [...this.arrays()[kind]]; },
+  async getLectureByKey(key) { return this.arrays().lectures.find((l) => lectureKeyOf(l) === key) || null; },
+  async getLectureById(id) { return this.arrays().lectures.find((l) => l.id === id) || null; },
+  async insertLecture(doc) {
+    const db = this.arrays();
+    if (db.lectures.some((l) => l.id === doc.id)) throw dupError('lecture id');
+    if (db.lectures.some((l) => lectureKeyOf(l) === lectureKeyOf(doc))) throw dupError('lecture key');
+    db.lectures.push(doc); docSource.persist();
+    return doc;
+  },
+  async getAttendance(lectureId, studentId) {
+    return this.arrays().attendance.find((a) => a.lectureId === lectureId && a.studentId === studentId) || null;
+  },
+  async listAttendanceForLecture(lectureId) { return this.arrays().attendance.filter((a) => a.lectureId === lectureId); },
+  async listAttendanceForStudent(studentId) { return this.arrays().attendance.filter((a) => a.studentId === studentId); },
+  async insertAttendance(doc) {
+    const db = this.arrays();
+    if (db.attendance.some((a) => a.lectureId === doc.lectureId && a.studentId === doc.studentId)) throw dupError('attendance pair');
+    if (db.attendance.some((a) => a.id === doc.id)) throw dupError('attendance id');
+    db.attendance.push(doc); docSource.persist();
+    return doc;
+  },
+  async updateAttendanceById(id, patch) {
+    const db = this.arrays();
+    const rec = db.attendance.find((a) => a.id === id);
+    if (!rec) return null;
+    Object.assign(rec, patch); docSource.persist();
+    return rec;
+  },
+  async insertAudit(doc) {
+    const db = this.arrays();
+    if (db.audit.some((a) => a.id === doc.id)) throw dupError('audit id');
+    db.audit.push(doc); docSource.persist();
+    return doc;
+  },
+  async count(kind) { return this.arrays()[kind].length; },
+  async clear(kind) { const db = this.arrays(); db[kind] = []; docSource.persist(); },
+};
+
+/* -------------------------- mongo backend -------------------------- */
+
+let LectureModel = null;
+let AttendanceModel = null;
+let AuditModel = null;
+
+function bindMongo(mongoose) {
+  if (LectureModel) return;
+  const loose = { strict: false };
+  const lectureSchema = new mongoose.Schema({
+    id: { type: String, unique: true },
+    seq: Number,
+  }, { ...loose, collection: 'lectures' });
+  lectureSchema.index({ date: 1, department: 1, session: 1, shift: 1, subject: 1, teacherId: 1 }, { unique: true });
+  const attendanceSchema = new mongoose.Schema({
+    id: { type: String, unique: true },
+    seq: Number,
+  }, { ...loose, collection: 'attendance' });
+  /* THE GAP-004 index: one attendance record per student per lecture,
+     enforced by MongoDB itself. */
+  attendanceSchema.index({ lectureId: 1, studentId: 1 }, { unique: true });
+  attendanceSchema.index({ studentId: 1 });
+  attendanceSchema.index({ lectureId: 1 });
+  const auditSchema = new mongoose.Schema({
+    id: { type: String, unique: true },
+    seq: Number,
+  }, { ...loose, collection: 'auditlogs' });
+  LectureModel = mongoose.models.RollSyncLecture || mongoose.model('RollSyncLecture', lectureSchema);
+  AttendanceModel = mongoose.models.RollSyncAttendance || mongoose.model('RollSyncAttendance', attendanceSchema);
+  AuditModel = mongoose.models.RollSyncAudit || mongoose.model('RollSyncAudit', auditSchema);
+}
+
+const strip = (d) => {
+  if (!d) return null;
+  const { _id, __v, ...rest } = d;
+  return rest;
+};
+
+const mongoBackend = {
+  name: 'mongo',
+  models: () => ({ lectures: LectureModel, attendance: AttendanceModel, audit: AuditModel }),
+  async list(kind) {
+    const docs = await this.models()[kind].find({}).lean();
+    return docs.map(strip).sort(bySeq);
+  },
+  async getLectureByKey(key) {
+    const [date, department, session, shift, subject, teacherId] = key.split('|');
+    return strip(await LectureModel.findOne({ date, department, session, shift, subject, teacherId }).lean());
+  },
+  async getLectureById(id) { return strip(await LectureModel.findOne({ id }).lean()); },
+  async insertLecture(doc) { await LectureModel.create({ ...doc, seq: seqOf(doc) }); return doc; },
+  async getAttendance(lectureId, studentId) {
+    return strip(await AttendanceModel.findOne({ lectureId, studentId }).lean());
+  },
+  async listAttendanceForLecture(lectureId) {
+    const docs = await AttendanceModel.find({ lectureId }).lean();
+    return docs.map(strip).sort(bySeq);
+  },
+  async listAttendanceForStudent(studentId) {
+    const docs = await AttendanceModel.find({ studentId }).lean();
+    return docs.map(strip).sort(bySeq);
+  },
+  async insertAttendance(doc) { await AttendanceModel.create({ ...doc, seq: seqOf(doc) }); return doc; },
+  async updateAttendanceById(id, patch) {
+    const d = await AttendanceModel.findOneAndUpdate({ id }, { $set: patch }, { new: true }).lean();
+    return strip(d);
+  },
+  async insertAudit(doc) { await AuditModel.create({ ...doc, seq: seqOf(doc) }); return doc; },
+  async count(kind) { return this.models()[kind].countDocuments(); },
+  async clear(kind) { await this.models()[kind].deleteMany({}); },
+};
+
+/* --------------------------- backend pick -------------------------- */
+
+let testBackend = null;
+let legacyForced = false;
+
+function setLegacyMode(v) { legacyForced = !!v; }
+function backend() {
+  if (testBackend) return testBackend;
+  if (!legacyForced && LectureModel) return mongoBackend;
+  return docBackend;
+}
+function mode() { return backend().name; }
+
+/* ---------------------------- public API --------------------------- */
+
+async function listLectures() { return backend().list('lectures'); }
+async function listAttendance() { return backend().list('attendance'); }
+async function listAudit() { return backend().list('audit'); }
+
+async function findLectureByKey(fields) { return backend().getLectureByKey(lectureKeyOf(fields)); }
+async function getLectureById(id) { return backend().getLectureById(id); }
+
+/* Find-or-create with race resolution: two instances creating the
+   same lecture simultaneously collide on a unique index; the loser
+   re-reads and returns the winner's record. An id collision (the
+   GAP-035 counter race) retries once under a fresh unique id — the
+   composite key, not the id, is the lecture's identity. */
+async function createLecture(doc) {
+  const b = backend();
+  const existing = await b.getLectureByKey(lectureKeyOf(doc));
+  if (existing) return { lecture: existing, created: false };
+  try {
+    await b.insertLecture(doc);
+    return { lecture: doc, created: true };
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const winner = await b.getLectureByKey(lectureKeyOf(doc));
+      if (winner) return { lecture: winner, created: false };
+      const retry = { ...doc, id: fallbackId(doc.id) };
+      await b.insertLecture(retry);
+      return { lecture: retry, created: true };
+    }
+    throw err;
+  }
+}
+
+/* Insert one attendance record. A (lectureId, studentId) conflict —
+   including a simultaneous duplicate request — returns the existing
+   record with inserted:false, which the handlers translate into the
+   "already marked" response. Never throws for a duplicate pair. */
+async function insertAttendance(doc) {
+  const b = backend();
+  try {
+    await b.insertAttendance(doc);
+    return { record: doc, inserted: true };
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const existing = await b.getAttendance(doc.lectureId, doc.studentId);
+      if (existing) return { record: existing, inserted: false };
+      const retry = { ...doc, id: fallbackId(doc.id) };
+      await b.insertAttendance(retry);
+      return { record: retry, inserted: true };
+    }
+    throw err;
+  }
+}
+
+async function findAttendance(lectureId, studentId) { return backend().getAttendance(lectureId, studentId); }
+async function attendanceForLecture(lectureId) { return backend().listAttendanceForLecture(lectureId); }
+async function attendanceForStudent(studentId) { return backend().listAttendanceForStudent(studentId); }
+async function updateAttendance(id, patch) { return backend().updateAttendanceById(id, patch); }
+
+async function appendAudit(entry) {
+  const b = backend();
+  try {
+    await b.insertAudit(entry);
+    return entry;
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const retry = { ...entry, id: fallbackId(entry.id) };
+      await b.insertAudit(retry);
+      return retry;
+    }
+    throw err;
+  }
+}
+
+async function counts() {
+  const b = backend();
+  return {
+    lectures: await b.count('lectures'),
+    attendance: await b.count('attendance'),
+    audit: await b.count('audit'),
+  };
+}
+
+/* Replace all three record sets (demo reset in mongo mode; restore
+   tooling). In doc mode this simply re-points the document arrays. */
+async function replaceAll({ lectures = [], attendance = [], audit = [] }) {
+  const b = backend();
+  if (b === docBackend) {
+    const db = docSource.getDB();
+    db.lectures = lectures; db.attendance = attendance; db.audit = audit;
+    docSource.persist();
+    return;
+  }
+  await b.clear('lectures'); await b.clear('attendance'); await b.clear('audit');
+  for (const l of lectures) await b.insertLecture(l);
+  for (const a of attendance) { const r = await insertAttendance(a); if (!r.inserted) continue; }
+  for (const e of audit) await appendAudit(e);
+}
+
+/* ---------------------------- migration ---------------------------- */
+/* Copy the document's embedded arrays into the collections. See the
+   header for the duplicate-resolution rules. Idempotent: anything
+   already present (by lecture key / id, attendance pair, audit id)
+   is skipped, so a crashed or repeated run converges. */
+async function migrateFrom(source) {
+  const b = backend();
+  if (b === docBackend) return null;
+  const report = {
+    lectures: { in: 0, out: 0, merged: 0 },
+    attendance: { in: 0, out: 0, duplicatesResolved: 0, duplicateIds: [] },
+    audit: { in: 0, out: 0 },
+  };
+  const idRemap = new Map();
+  const seenKeys = new Map();
+  for (const lec of source.lectures || []) {
+    report.lectures.in++;
+    const key = lectureKeyOf(lec);
+    if (seenKeys.has(key)) { idRemap.set(lec.id, seenKeys.get(key)); report.lectures.merged++; continue; }
+    const existing = (await b.getLectureByKey(key)) || (await b.getLectureById(lec.id));
+    if (existing) {
+      seenKeys.set(key, existing.id);
+      if (existing.id !== lec.id) idRemap.set(lec.id, existing.id);
+      report.lectures.out++;
+      continue;
+    }
+    await b.insertLecture(lec);
+    seenKeys.set(key, lec.id);
+    report.lectures.out++;
+  }
+  const seenPairs = new Set((await b.list('attendance')).map((a) => pairOf(a.lectureId, a.studentId)));
+  for (const rec of source.attendance || []) {
+    report.attendance.in++;
+    const lectureId = idRemap.get(rec.lectureId) || rec.lectureId;
+    const pair = pairOf(lectureId, rec.studentId);
+    if (seenPairs.has(pair)) {
+      report.attendance.duplicatesResolved++;
+      if (report.attendance.duplicateIds.length < 50) report.attendance.duplicateIds.push(rec.id);
+      continue;
+    }
+    await b.insertAttendance({ ...rec, lectureId });
+    seenPairs.add(pair);
+    report.attendance.out++;
+  }
+  const seenAudit = new Set((await b.list('audit')).map((a) => a.id));
+  for (const e of source.audit || []) {
+    report.audit.in++;
+    if (seenAudit.has(e.id)) continue;
+    await b.insertAudit(e);
+    seenAudit.add(e.id);
+    report.audit.out++;
+  }
+  return report;
+}
+
+/* Verify the collections hold exactly what a source document holds
+   (after duplicate resolution). Returns per-kind expected/actual. */
+async function verifyAgainst(source) {
+  const b = backend();
+  const uniqLectures = new Set((source.lectures || []).map(lectureKeyOf)).size;
+  const lecIds = new Map();
+  (source.lectures || []).forEach((l) => { if (!lecIds.has(lectureKeyOf(l))) lecIds.set(lectureKeyOf(l), l.id); });
+  const pairs = new Set((source.attendance || []).map((a) => {
+    const lec = (source.lectures || []).find((l) => l.id === a.lectureId);
+    const key = lec ? lectureKeyOf(lec) : null;
+    const mapped = key && lecIds.get(key) ? lecIds.get(key) : a.lectureId;
+    return pairOf(mapped, a.studentId);
+  }));
+  const expected = {
+    lectures: uniqLectures,
+    attendance: pairs.size,
+    audit: new Set((source.audit || []).map((a) => a.id)).size,
+  };
+  const actual = await counts();
+  const match = expected.lectures === actual.lectures && expected.attendance === actual.attendance && expected.audit === actual.audit;
+  return { match, expected, actual };
+}
+
+module.exports = {
+  bindDocSource, bindMongo, setLegacyMode, mode, lectureKeyOf,
+  listLectures, listAttendance, listAudit,
+  findLectureByKey, getLectureById, createLecture,
+  findAttendance, attendanceForLecture, attendanceForStudent, insertAttendance, updateAttendance,
+  appendAudit, counts, replaceAll, migrateFrom, verifyAgainst,
+  /* Test seam: inject a backend with mongo-identical unique-key
+     semantics (see server/test), or restore the default with null.
+     Production code never calls this. */
+  _setBackendForTest: (b) => { testBackend = b || null; },
+  _docBackend: docBackend,
+};

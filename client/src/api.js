@@ -128,6 +128,28 @@ export const SEMESTERS = [
 /* Student record semester values (short form, stored on the student). */
 export const SEMESTER_VALUES = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
 
+/* Phase 3 (GAP-016): dropdown option lists come from the
+   database-managed academic structure (data.academic, delivered by
+   /api/bootstrap and /api/academic) — the Super Admin's records are
+   what the forms read. The constants above remain only as a fallback
+   for a bootstrap that predates the records; the records themselves
+   were seeded from these constants + the data's values, so nothing
+   selectable is lost. Returns ACTIVE record names per kind. */
+export function academicLists(data) {
+  const a = (data && data.academic) || null;
+  const names = (arr) => (Array.isArray(arr) ? arr.filter((r) => r && r.active !== false).map((r) => r.name).filter(Boolean) : []);
+  const departments = names(a && a.departments);
+  const programmes = names(a && a.programmes);
+  const sessions = names(a && a.sessions);
+  const semesters = names(a && a.semesters);
+  return {
+    departments: departments.length ? departments : DEPARTMENTS,
+    programmes: programmes.length ? programmes : PROGRAMS,
+    sessions: sessions.length ? sessions : SESSIONS,
+    semesters: semesters.length ? semesters : SEMESTER_VALUES,
+  };
+}
+
 /* QR RULE: the QR code contains the student's College Roll No. ONLY —
    a plain string like "232838". No name, no GC roll, no phone, no other
    personal data. The server resolves the roll number when it is scanned. */

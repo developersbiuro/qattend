@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { api, DEPARTMENTS, SESSIONS, LEAVE_REASONS, SEMESTERS } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, LEAVE_REASONS, SEMESTERS, academicLists } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
 import { I, HeroRow, StatCard, AttendanceChart, QuickActions, RecentActivity } from './Dashboard.jsx';
@@ -74,8 +74,14 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
-  const deptOptions = [...new Set([student.department, ...DEPARTMENTS].filter(Boolean))];
-  const sessionOptions = [...new Set([student.session, ...SESSIONS].filter(Boolean))];
+  /* Phase 3 (GAP-016): the leave form's department/session options
+     read the database-managed academic structure (active records);
+     the constants are only the offline fallback inside the helper. */
+  const [acad, setAcad] = useState(null);
+  useEffect(() => { api.get('/api/academic').then((r) => setAcad(r)).catch(() => {}); }, []);
+  const acadLists = academicLists(acad ? { academic: acad } : null);
+  const deptOptions = [...new Set([student.department, ...acadLists.departments].filter(Boolean))];
+  const sessionOptions = [...new Set([student.session, ...acadLists.sessions].filter(Boolean))];
 
   function printCard() {
     setPrintLeaveId(null);
