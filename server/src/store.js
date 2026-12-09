@@ -37,6 +37,15 @@ function migrate(data) {
      the keys changes no number anywhere. */
   if (data.settings.lateCountsAsAttended === undefined) { data.settings.lateCountsAsAttended = true; changed = true; }
   if (data.settings.excludeApprovedLeave === undefined) { data.settings.excludeApprovedLeave = true; changed = true; }
+  /* Phase 8: WhatsApp attendance alerts. The master switch defaults
+     OFF and no ZapClaw API key exists until the Super Admin saves
+     one in Settings — until then WhatsApp sends are skipped and only
+     the in-app warnings fire. The key itself is only ever written by
+     POST /api/settings; it is never seeded and never sent back to a
+     client (settingsView exposes only a "configured" boolean). */
+  if (data.settings.whatsappAlertsEnabled === undefined) { data.settings.whatsappAlertsEnabled = false; changed = true; }
+  if (!data.settings.whatsappShortageTemplate) { data.settings.whatsappShortageTemplate = 'rollsync_attendance_shortage'; changed = true; }
+  if (!data.settings.whatsappWarningTemplate) { data.settings.whatsappWarningTemplate = 'rollsync_attendance_warning'; changed = true; }
   /* Phase 5: in-app notifications + student correction requests
      (disputes) live in the main document alongside leaves. */
   if (!Array.isArray(data.notifications)) { data.notifications = []; changed = true; }

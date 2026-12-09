@@ -10,6 +10,7 @@ const records = require('./records');
 const crypto = require('crypto');
 const { hashPassword, verifyPassword } = require('./passwords');
 const stats = require('./stats');
+const whatsapp = require('./whatsapp');
 const exportLib = require('./exports');
 const { inferProgrammeDepartment } = require('./seed');
 
@@ -573,14 +574,65 @@ function notifyAssignedTeachers(student, payload) {
     .forEach((t) => notify({ ...payload, userId: t.teacherId, userRole: 'teacher' }));
 }
 
-/* Low-attendance warning: after a marking / closure / correction /
-   leave event, a student whose OVERALL percentage (shared stats
-   service) sits below the configured threshold gets ONE warning —
-   never stacked: an unread warning, or any warning created in the
-   last 7 days, suppresses a new one. Best-effort by design: a
-   failure here must never fail the attendance request that caused
-   it, so everything is caught and logged. */
-const LOW_WARN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/* Phase 8: attendance-shortage alerts — the Phase 5 warning grown
+   into TWO tiers, graded by the ONE shared stats service against
+   the configured defaulter threshold:
+     tier 1 "Shortage"       — below the threshold but above 60
+     tier 2 "Urgent warning" — at or below 60
+   Exactly-at-threshold is NOT below it (the defaulter boundary), and
+   a student with no eligible lectures never alerts. Alert state
+   lives on the student record (`attendanceAlert`: { tier,
+   lastSentAt }): an alert fires when the student ENTERS a worse
+   tier, or — staying in the same tier — at most once per 7 days.
+   Improving into a milder tier re-arms silently (no message for
+   improving); recovering above the threshold resets the state, so a
+   later drop alerts again. Channels: (a) the in-app notification,
+   worded per tier; (b) WhatsApp via ZapClaw — ONLY when the Super
+   Admin has enabled it AND saved an API key in Settings. A WhatsApp
+   failure is audited and logged and NEVER fails the attendance
+   request that caused it. Best-effort by design, like Phase 5:
+   everything is caught and logged. */
+const ALERT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const URGENT_CEILING = 60;
+function alertTierFor(percentage, threshold) {
+  if (percentage >= threshold) return 0;
+  return percentage <= URGENT_CEILING ? 2 : 1;
+}
+
+async function auditWhatsAppAlert(st, tier, templateName, result) {
+  try {
+    await addAudit({
+      type: 'whatsapp-alert', actorRole: 'system', actorId: '', actorName: 'RollSync (automatic)',
+      reason: `WhatsApp ${tier === 2 ? 'urgent warning' : 'shortage alert'} to ${st.name} (${st.collegeRoll}) via template ${templateName}: ${result}`,
+    });
+    store.persist();
+  } catch { /* audit is evidence, not an alert dependency */ }
+}
+
+async function sendWhatsAppAlert(st, tier, percentage, threshold) {
+  const s = db().settings || {};
+  if (s.whatsappAlertsEnabled !== true) return; // master switch off — silent
+  const apiKey = String(s.whatsappZapclawApiKey || '').trim();
+  if (!apiKey) return; // not configured — silent; the in-app alert still fired
+  const templateName = tier === 2
+    ? (s.whatsappWarningTemplate || 'rollsync_attendance_warning')
+    : (s.whatsappShortageTemplate || 'rollsync_attendance_shortage');
+  if (whatsapp.toWhatsAppDigits(st.phone).length < 10) {
+    await auditWhatsAppAlert(st, tier, templateName, 'skipped — no valid phone number on the student record');
+    return;
+  }
+  try {
+    await whatsapp.sendTemplateMessage({
+      apiKey, to: st.phone, templateName,
+      params: [st.name, String(percentage), String(threshold)],
+    });
+    await auditWhatsAppAlert(st, tier, templateName, `sent — attendance ${percentage}% (threshold ${threshold}%)`);
+  } catch (err) {
+    console.warn(`[RollSync] WhatsApp alert failed for ${st.collegeRoll} (${err.message}).`);
+    await auditWhatsAppAlert(st, tier, templateName, `FAILED — ${err.message}`);
+  }
+}
+
 async function maybeWarnLowAttendance(studentId) {
   try {
     const st = studentById(studentId);
@@ -588,20 +640,55 @@ async function maybeWarnLowAttendance(studentId) {
     const data = await dataView();
     const idx = stats.buildIndex(data);
     const agg = stats.studentStats(data, idx, st, data.lectures);
+    if (!agg.eligible) return;
     const threshold = defaulterThreshold();
-    if (!agg.eligible || agg.percentage >= threshold) return;
+    const tier = alertTierFor(agg.percentage, threshold);
+    const state = (st.attendanceAlert && typeof st.attendanceAlert === 'object')
+      ? st.attendanceAlert : { tier: 0, lastSentAt: null };
+    if (tier === 0) {
+      /* Recovered above the threshold: reset the state entirely, so
+         a later drop alerts fresh. */
+      if (state.tier !== 0 || state.lastSentAt) {
+        st.attendanceAlert = { tier: 0, lastSentAt: null };
+        store.persist();
+      }
+      return;
+    }
     const now = Date.now();
-    const prior = notificationsList().filter((n) => n.userId === st.id && n.userRole === 'student' && n.type === 'low-attendance');
-    if (prior.some((n) => !n.read)) return;
-    if (prior.some((n) => now - new Date(n.createdAt).getTime() < LOW_WARN_WINDOW_MS)) return;
-    notify({
-      userId: st.id, userRole: 'student', type: 'low-attendance',
-      title: 'Low attendance warning',
-      message: `Your overall attendance is ${agg.percentage}% — below the ${threshold}% minimum. Please attend your upcoming lectures regularly.`,
-      relatedId: st.id,
-    });
+    const lastSentMs = state.lastSentAt ? new Date(state.lastSentAt).getTime() : 0;
+    let fire = false;
+    if (tier > state.tier) fire = true; // entered a worse tier
+    else if (tier === state.tier && now - lastSentMs >= ALERT_WINDOW_MS) fire = true; // weekly reminder
+    if (!fire) {
+      /* Improved into a milder tier: the state follows the student
+         silently (the 7-day clock keeps running from the last real
+         send) — no message is sent for improving. */
+      if (tier < state.tier) {
+        st.attendanceAlert = { tier, lastSentAt: state.lastSentAt };
+        store.persist();
+      }
+      return;
+    }
+    st.attendanceAlert = { tier, lastSentAt: new Date(now).toISOString() };
+    if (tier === 2) {
+      notify({
+        userId: st.id, userRole: 'student', type: 'low-attendance',
+        title: 'URGENT — Low attendance warning',
+        message: `Your overall attendance is only ${agg.percentage}% (minimum ${threshold}%). This is a critical level — please attend your upcoming lectures regularly and speak to your teacher.`,
+        relatedId: st.id,
+      });
+    } else {
+      notify({
+        userId: st.id, userRole: 'student', type: 'low-attendance',
+        title: 'Low attendance warning',
+        message: `Your overall attendance is ${agg.percentage}% — below the ${threshold}% minimum. Please attend your upcoming lectures regularly.`,
+        relatedId: st.id,
+      });
+    }
+    store.persist();
+    await sendWhatsAppAlert(st, tier, agg.percentage, threshold);
   } catch (err) {
-    console.warn(`[RollSync] low-attendance warning check failed (${err.message}).`);
+    console.warn(`[RollSync] low-attendance alert check failed (${err.message}).`);
   }
 }
 
@@ -1564,12 +1651,26 @@ app.post('/api/subjects', ah(async (req, res) => {
    place — stats.policyOf — so dashboards, the student portal,
    Reports Center and exports all follow the same policy. Both
    default TRUE, which is the behaviour the system has always had. */
+/* Phase 8: the WhatsApp alert configuration as a client may see it.
+   The ZapClaw API key itself is NEVER part of this view — only
+   whether one is saved (`whatsappConfigured`). */
+function whatsappSettingsView() {
+  const s = db().settings || {};
+  return {
+    whatsappAlertsEnabled: s.whatsappAlertsEnabled === true,
+    whatsappConfigured: !!String(s.whatsappZapclawApiKey || '').trim(),
+    whatsappShortageTemplate: s.whatsappShortageTemplate || 'rollsync_attendance_shortage',
+    whatsappWarningTemplate: s.whatsappWarningTemplate || 'rollsync_attendance_warning',
+  };
+}
+
 function settingsView() {
   const policy = stats.policyOf(db());
   return {
     defaulterThreshold: defaulterThreshold(),
     lateCountsAsAttended: policy.lateCountsAsAttended,
     excludeApprovedLeave: policy.excludeApprovedLeave,
+    ...whatsappSettingsView(),
   };
 }
 
@@ -1584,8 +1685,16 @@ app.post('/api/settings', ah(async (req, res) => {
   const hasThreshold = b.defaulterThreshold !== undefined;
   const hasLate = b.lateCountsAsAttended !== undefined;
   const hasLeave = b.excludeApprovedLeave !== undefined;
-  if (!hasThreshold && !hasLate && !hasLeave) {
-    return res.status(400).json({ ok: false, error: 'Nothing to update — send defaulterThreshold, lateCountsAsAttended and/or excludeApprovedLeave.' });
+  /* Phase 8: WhatsApp alert fields. `whatsappZapclawApiKey` is
+     write-only: a non-empty string SAVES the key, an explicit null
+     CLEARS it, and omitting the field leaves it untouched. The key
+     value itself never appears in any response or audit entry. */
+  const hasWaEnabled = b.whatsappAlertsEnabled !== undefined;
+  const hasWaKey = b.whatsappZapclawApiKey !== undefined;
+  const hasWaShortage = b.whatsappShortageTemplate !== undefined;
+  const hasWaWarning = b.whatsappWarningTemplate !== undefined;
+  if (!hasThreshold && !hasLate && !hasLeave && !hasWaEnabled && !hasWaKey && !hasWaShortage && !hasWaWarning) {
+    return res.status(400).json({ ok: false, error: 'Nothing to update — send defaulterThreshold, lateCountsAsAttended, excludeApprovedLeave and/or the WhatsApp alert fields.' });
   }
   if (!db().settings) db().settings = {};
   const changes = [];
@@ -1602,8 +1711,34 @@ app.post('/api/settings', ah(async (req, res) => {
     if (b[key] !== before) changes.push(`${key}: ${before} → ${b[key]}`);
     db().settings[key] = b[key];
   }
+  if (hasWaEnabled) {
+    if (typeof b.whatsappAlertsEnabled !== 'boolean') return res.status(400).json({ ok: false, error: 'whatsappAlertsEnabled must be true or false.' });
+    if (b.whatsappAlertsEnabled !== (db().settings.whatsappAlertsEnabled === true)) {
+      changes.push(`whatsappAlertsEnabled: ${db().settings.whatsappAlertsEnabled === true} → ${b.whatsappAlertsEnabled}`);
+    }
+    db().settings.whatsappAlertsEnabled = b.whatsappAlertsEnabled;
+  }
+  if (hasWaKey) {
+    if (b.whatsappZapclawApiKey === null) {
+      if (db().settings.whatsappZapclawApiKey) changes.push('WhatsApp API key cleared');
+      delete db().settings.whatsappZapclawApiKey;
+    } else {
+      const key = String(b.whatsappZapclawApiKey || '').trim();
+      if (!key) return res.status(400).json({ ok: false, error: 'WhatsApp API key must not be empty — omit the field to keep the saved key, or send null to clear it.' });
+      if (key.length > 512) return res.status(400).json({ ok: false, error: 'WhatsApp API key is too long.' });
+      changes.push(db().settings.whatsappZapclawApiKey ? 'WhatsApp API key replaced' : 'WhatsApp API key saved');
+      db().settings.whatsappZapclawApiKey = key;
+    }
+  }
+  for (const key of ['whatsappShortageTemplate', 'whatsappWarningTemplate']) {
+    if (b[key] === undefined) continue;
+    const name = String(b[key] || '').trim();
+    if (!/^[a-z0-9_]{1,512}$/.test(name)) return res.status(400).json({ ok: false, error: `${key} must be a valid template name (lowercase letters, numbers and underscores).` });
+    if (name !== db().settings[key]) changes.push(`${key}: ${db().settings[key] || '(default)'} → ${name}`);
+    db().settings[key] = name;
+  }
   if (changes.length) {
-    await addAudit({ type: 'settings-change', ...auditActor(req), reason: `Attendance settings changed — ${changes.join('; ')}` });
+    await addAudit({ type: 'settings-change', ...auditActor(req), reason: `Settings changed — ${changes.join('; ')}` });
   }
   store.persist();
   res.json({ ok: true, ...settingsView() });
@@ -3921,3 +4056,6 @@ app.todayStr = todayStr;
 // Exposed for the rate-limit tests: the login throttle (counters can
 // be cleared between test groups for determinism).
 app.throttle = throttle;
+// Exposed for the Phase 8 tests: the WhatsApp sender (its transport
+// can be replaced with a recording fake; no real message is sent).
+app.whatsapp = whatsapp;

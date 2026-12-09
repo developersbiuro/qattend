@@ -80,6 +80,7 @@ function AuditLog() {
     'teacher-password-reset': 'Teacher password reset by Admin',
     'student-edit': 'Student record edited',
     'settings-change': 'Settings changed',
+    'whatsapp-alert': 'WhatsApp attendance alert',
     'leave-override': 'Leave decision overridden by Admin',
     'leave-reversal': 'Leave attendance effect reversed',
     'leave-submitted': 'Leave applied',
@@ -575,6 +576,113 @@ function ThresholdSetting() {
   );
 }
 
+/* Phase 8: WhatsApp attendance alerts (ZapClaw). When a student's
+   attendance falls below the defaulter threshold, RollSync sends the
+   "shortage" template; at or below 60% it sends the stronger
+   "warning" template — at most once per tier per 7 days, and only
+   when this card is configured (API key saved) AND switched on. The
+   API key is write-only: the server never sends it back, this card
+   only ever learns whether one is saved. */
+const WA_SHORTAGE_TEMPLATE_TEXT = 'Assalam-o-Alaikum {{1}}, aap ki attendance {{2}}% hai, jo college ki required {{3}}% se kam hai. Baraye meharbani apni hazri behtar karein, warna aap defaulter list me aa sakte hain. — RollSync, Govt. Graduate College Samanabad, Faisalabad';
+const WA_WARNING_TEMPLATE_TEXT = 'URGENT — Attendance Warning: {{1}}, aap ki attendance sirf {{2}}% reh gayi hai (required: {{3}}%). Ye khatarnak hadd hai. Fauran apni hazri durust karein aur teacher se rabta karein. — RollSync, Govt. Graduate College Samanabad, Faisalabad';
+function WhatsAppAlertsCard() {
+  const [enabled, setEnabled] = useState(false);
+  const [configured, setConfigured] = useState(false);
+  const [apiKey, setApiKey] = useState('');
+  const [clearKey, setClearKey] = useState(false);
+  const [shortageTemplate, setShortageTemplate] = useState('rollsync_attendance_shortage');
+  const [warningTemplate, setWarningTemplate] = useState('rollsync_attendance_warning');
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api.get('/api/settings').then((r) => {
+      setEnabled(r.whatsappAlertsEnabled === true);
+      setConfigured(r.whatsappConfigured === true);
+      if (r.whatsappShortageTemplate) setShortageTemplate(r.whatsappShortageTemplate);
+      if (r.whatsappWarningTemplate) setWarningTemplate(r.whatsappWarningTemplate);
+    }).catch(() => {});
+  }, []);
+  async function save() {
+    setMsg(''); setErr(''); setBusy(true);
+    try {
+      const body = {
+        whatsappAlertsEnabled: enabled,
+        whatsappShortageTemplate: shortageTemplate.trim(),
+        whatsappWarningTemplate: warningTemplate.trim(),
+      };
+      if (clearKey) body.whatsappZapclawApiKey = null;
+      else if (apiKey.trim()) body.whatsappZapclawApiKey = apiKey.trim();
+      const r = await api.post('/api/settings', body);
+      setConfigured(r.whatsappConfigured === true);
+      setEnabled(r.whatsappAlertsEnabled === true);
+      setApiKey(''); setClearKey(false);
+      setMsg(r.whatsappConfigured
+        ? 'WhatsApp alert settings saved.'
+        : 'Settings saved — but no API key is saved yet, so WhatsApp messages will not be sent (the in-app warnings still work).');
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>WhatsApp Attendance Alerts</h3>
+      <p className="muted">
+        When a student&apos;s attendance falls below the defaulter threshold, RollSync messages him on WhatsApp
+        (shortage alert), and again — more strongly — if it reaches 60% or below. At most one message per
+        level every 7 days. The in-app warnings work whether or not WhatsApp is configured.
+      </p>
+      <p>
+        Status: {configured
+          ? <b style={{ color: 'var(--teal, #0e7a5f)' }}>Configured — API key saved</b>
+          : <b style={{ color: '#b3541e' }}>Not configured</b>}
+        {configured && !enabled && <span className="muted"> (saved, but the switch below is OFF — nothing will be sent)</span>}
+      </p>
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
+      <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 8 }}>
+        <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} style={{ marginTop: 3 }} />
+        <span><b>Send WhatsApp attendance alerts</b><br /><span className="muted">OFF: no WhatsApp messages are sent, whatever else is configured.</span></span>
+      </label>
+      <div className="row" style={{ alignItems: 'end', marginTop: 12 }}>
+        <div>
+          <label>ZapClaw API Key</label>
+          <input type="password" value={apiKey} onChange={(e) => { setApiKey(e.target.value); setClearKey(false); }}
+            placeholder={configured ? 'Saved — leave blank to keep it' : 'Paste the API key from ZapClaw → API keys'} autoComplete="off" />
+          <span className="muted">The key is stored on the server only and is never shown again. {configured && (
+            <button type="button" className="btn small" style={{ marginLeft: 6 }} onClick={() => { setClearKey(true); setApiKey(''); }}>Remove saved key</button>)}
+            {clearKey && <span> — the saved key will be removed when you save.</span>}</span>
+        </div>
+      </div>
+      <div className="row" style={{ alignItems: 'end', marginTop: 12 }}>
+        <div>
+          <label>Shortage Template Name (below threshold)</label>
+          <input value={shortageTemplate} onChange={(e) => setShortageTemplate(e.target.value)} />
+        </div>
+        <div>
+          <label>Warning Template Name (60% or below)</label>
+          <input value={warningTemplate} onChange={(e) => setWarningTemplate(e.target.value)} />
+        </div>
+        <div style={{ flex: '0 0 auto' }}>
+          <button className="btn amber" onClick={save} disabled={busy}>{busy ? 'Saving…' : 'Save WhatsApp Settings'}</button>
+        </div>
+      </div>
+      <div style={{ marginTop: 14 }}>
+        <p className="muted" style={{ marginBottom: 6 }}>
+          <b>Before messages can go out</b>, create these two templates in ZapClaw (WhatsApp → Templates) with
+          exactly the names above and wait for Meta&apos;s approval. Variables: {'{{1}}'} = student name,
+          {'{{2}}'} = attendance %, {'{{3}}'} = required %. Messages are sent <b>from the MALAC WhatsApp number
+          +92 323 6016684</b> (the connected WhatsApp Business account). The ZapClaw free plan includes
+          500 messages/month — the once-per-level-per-week rule keeps usage low.
+        </p>
+        <label>Shortage template text</label>
+        <div className="muted" style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px', marginBottom: 8 }}>{WA_SHORTAGE_TEMPLATE_TEXT}</div>
+        <label>Warning template text</label>
+        <div className="muted" style={{ border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>{WA_WARNING_TEMPLATE_TEXT}</div>
+      </div>
+    </div>
+  );
+}
+
 /* Phase 5: Admin announcement — posts a real notification to every
    active teacher and/or student in the chosen audience. */
 function AnnouncementCard() {
@@ -855,6 +963,7 @@ function Settings({ onReset, msg, data, refresh }) {
       )}
       {msg && <div className="success">{msg}</div>}
       <ThresholdSetting />
+      <WhatsAppAlertsCard />
       <SystemHealthCard />
       <AnnouncementCard />
       <AcademicStructure data={data} refresh={refresh} />

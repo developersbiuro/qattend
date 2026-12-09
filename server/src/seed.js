@@ -358,7 +358,7 @@ function buildSeed() {
        requests (disputes), stored with the other document data. */
     notifications: [],
     disputes: [],
-    settings: { defaulterThreshold: 75, lateCountsAsAttended: true, excludeApprovedLeave: true },
+    settings: { defaulterThreshold: 75, lateCountsAsAttended: true, excludeApprovedLeave: true, whatsappAlertsEnabled: false, whatsappShortageTemplate: 'rollsync_attendance_shortage', whatsappWarningTemplate: 'rollsync_attendance_warning' },
     counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0 },
   };
 }

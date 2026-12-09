@@ -1399,10 +1399,15 @@ test('phase3 academic structure: CRUD, duplicate rejection, deactivate-instead-o
    lecture generation, the Scheduled → Open → Closed lifecycle with
    server-side marking gates, cancel + calculation exclusion, and the
    canCreateLectures toggle for ad-hoc ("instant") lectures. */
-const p4dstr = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+/* The server computes "today" in Asia/Karachi (see pktDateStr in
+   index.js), so these helpers must too — with UTC dates the Phase 4/7
+   timetable tests broke during the 00:00–05:00 PKT window, when UTC
+   and PKT sit on different calendar days. */
+const p4pktFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit' });
+const p4dstr = (d) => p4pktFmt.format(d);
 const p4today = () => p4dstr(new Date());
 const p4plus = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return p4dstr(d); };
-const p4dayName = () => new Date().toLocaleDateString('en-US', { weekday: 'long' });
+const p4dayName = () => new Date().toLocaleDateString('en-US', { timeZone: 'Asia/Karachi', weekday: 'long' });
 const TT_BASE = () => ({
   department: 'Information Technology', programme: 'BS-IT', session: '2023-2027',
   semester: '7th', shift: 'Evening', subject: 'Programming Fundamentals', teacherId: 'T-101',
@@ -3011,5 +3016,187 @@ test('phase7 student profile: phone self-edit validated + audited; staff refused
   assert.ok(audit.json.audit.some((a) => a.type === 'student-profile-update' && a.changes && a.changes[0].to === '0300-7771234'), 'the phone change is audited with from/to');
   const after = (await req('GET', '/api/bootstrap', STU)).json.students[0];
   assert.equal(after.phone, '0300-7771234', 'the new phone persists');
+  await resetAll();
+});
+
+/* ---------------------------------------------------------- Phase 8 */
+/* WhatsApp attendance-shortage alerts: TWO tiers over the Phase 5
+   warning (tier 1 below the threshold but above 60; tier 2 at or
+   below 60), fired on tier entry + at most once per 7 days per tier,
+   re-armed by recovery. The ZapClaw transport is a recording fake —
+   NO real message is ever sent by this suite. */
+test('phase8 whatsapp alerts: tiers, cadence, recovery, config gates, failure safety, deactivated silence', async () => {
+  await resetAll();
+  const calls = [];
+  let failMode = false;
+  app.whatsapp._setTransportForTest(async (msg) => {
+    if (failMode) throw new Error('ZapClaw send failed: HTTP 500 — template missing (code 999)');
+    calls.push(msg);
+    return { delivered: true };
+  });
+  /* Test students live in a FRESH scope (IT / 2024-2028 / Morning —
+     no seed students, hence no seed lectures), so their percentages
+     are exactly the marks this test makes. A dedicated teacher holds
+     that scope; he is created by the Admin and clears his forced
+     first-login password change before marking. */
+  const FSCOPE = { department: 'Information Technology', session: '2024-2028', shift: 'Morning' };
+  let t901 = null;
+  const register = async (roll, gc, phone) => {
+    const reg = await req('POST', '/api/students', {
+      token: t901,
+      body: { name: `Student ${roll}`, collegeRoll: roll, gcRoll: gc, phone, ...FSCOPE, program: 'BS-IT', semester: '5th' },
+    });
+    assert.equal(reg.status, 200, JSON.stringify(reg.json));
+    await activateStudent(roll, gc, gc);
+    const login = await loginStudent(roll, gc);
+    return { id: reg.json.student.id, login };
+  };
+  const mark = (sid, date, status) => req('POST', '/api/attendance/mark', {
+    token: t901, body: { ...FSCOPE, subject: SUBJ, date, studentId: sid, status },
+  });
+  const lowNotifs = (login) => req('GET', '/api/notifications', { token: login.token })
+    .then((r) => r.json.notifications.filter((n) => n.type === 'low-attendance'));
+  try {
+    /* --- the dedicated teacher for the fresh scope ----------------- */
+    const tCreate = await req('POST', '/api/teachers', {
+      token: tokens.admin,
+      body: {
+        name: 'Phase8 Teacher', teacherId: 'T-901', department: 'Information Technology', shift: 'Morning',
+        password: 'Teach#901', assignments: [{ ...FSCOPE, subjects: [SUBJ] }],
+      },
+    });
+    assert.equal(tCreate.status, 200, JSON.stringify(tCreate.json));
+    t901 = await loginTeacher('T-901', 'Teach#901');
+    const cpw = await req('POST', '/api/auth/change-password', {
+      token: t901, body: { currentPassword: 'Teach#901', newPassword: 'Teach#901-new' },
+    });
+    assert.equal(cpw.status, 200, JSON.stringify(cpw.json));
+
+    /* --- the API key is write-only -------------------------------- */
+    const before = await req('GET', '/api/settings', { token: tokens.admin });
+    assert.equal(before.json.whatsappAlertsEnabled, false, 'WhatsApp alerts default OFF');
+    assert.equal(before.json.whatsappConfigured, false, 'no key saved initially');
+    const cfg = await req('POST', '/api/settings', {
+      token: tokens.admin,
+      body: { whatsappZapclawApiKey: 'test-zapclaw-key', whatsappAlertsEnabled: true },
+    });
+    assert.equal(cfg.status, 200, JSON.stringify(cfg.json));
+    assert.equal(cfg.json.whatsappConfigured, true);
+    assert.equal(cfg.json.whatsappAlertsEnabled, true);
+    assert.ok(!JSON.stringify(cfg.json).includes('test-zapclaw-key'), 'POST response must never return the key');
+    const cfgGet = await req('GET', '/api/settings', { token: tokens.admin });
+    assert.ok(!JSON.stringify(cfgGet.json).includes('test-zapclaw-key'), 'GET settings must never return the key');
+    const cfgTeacher = await req('GET', '/api/settings', { token: tokens.t101 });
+    assert.equal(cfgTeacher.status, 200);
+    assert.ok(!JSON.stringify(cfgTeacher.json).includes('test-zapclaw-key'), 'teacher settings view carries no key either');
+    // A teacher may not change settings at all.
+    assert.equal((await req('POST', '/api/settings', { token: tokens.t101, body: { whatsappAlertsEnabled: false } })).status, 403);
+
+    /* --- Student A: the full tier journey -------------------------- */
+    const A = await register('900081', '900181', '0300-1111111');
+    assert.equal((await mark(A.id, '2026-05-04', 'Present')).status, 200);
+    assert.equal((await mark(A.id, '2026-05-05', 'Present')).status, 200);
+    assert.equal(calls.length, 0, '100% — no alert');
+    // 2P + 1A = 66.7% → tier 1 entry.
+    assert.equal((await mark(A.id, '2026-05-06', 'Absent')).status, 200);
+    assert.equal(calls.length, 1, 'entering tier 1 sends the shortage template once');
+    assert.equal(calls[0].templateName, 'rollsync_attendance_shortage');
+    assert.equal(calls[0].to, '923001111111', 'phone normalized 03… → 923…');
+    assert.deepEqual(calls[0].params, ['Student 900081', '66.7', '75']);
+    assert.equal(calls[0].apiKey, 'test-zapclaw-key', 'the saved key is what the transport receives');
+    let notifs = await lowNotifs(A.login);
+    assert.equal(notifs.length, 1, 'the in-app warning fires alongside');
+    assert.equal(notifs[0].title, 'Low attendance warning');
+    // 2P + 2A = 50% → tier 2 entry: the urgent template + stronger wording.
+    assert.equal((await mark(A.id, '2026-05-07', 'Absent')).status, 200);
+    assert.equal(calls.length, 2, 'dropping into tier 2 sends the warning template');
+    assert.equal(calls[1].templateName, 'rollsync_attendance_warning');
+    assert.deepEqual(calls[1].params, ['Student 900081', '50', '75']);
+    notifs = await lowNotifs(A.login);
+    assert.equal(notifs.length, 2);
+    assert.match(notifs[0].title, /URGENT/, 'tier 2 in-app wording is stronger');
+    // Staying in tier 2 within 7 days: no re-send on either channel.
+    assert.equal((await mark(A.id, '2026-05-08', 'Absent')).status, 200);
+    assert.equal(calls.length, 2, 'same tier within 7 days does not re-send');
+    assert.equal((await lowNotifs(A.login)).length, 2);
+    // Age the alert state 8 days (the suite's direct-store seam):
+    // the next event in the same tier re-sends exactly once.
+    const stA = store.getDB().students.find((s) => s.id === A.id);
+    assert.equal(stA.attendanceAlert.tier, 2);
+    stA.attendanceAlert.lastSentAt = new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString();
+    assert.equal((await mark(A.id, '2026-05-11', 'Absent')).status, 200);
+    assert.equal(calls.length, 3, 'after 7 days in the same tier the alert re-sends once');
+    assert.equal(calls[2].templateName, 'rollsync_attendance_warning');
+    assert.deepEqual(calls[2].params, ['Student 900081', '33.3', '75']);
+    // Recovery: ten Presents climb 33.3% → exactly 75.0%. Passing up
+    // through tier 1 sends nothing (improvement is silent), and
+    // exactly-at-threshold is NOT below it (defaulter boundary).
+    for (const d of ['2026-05-12', '2026-05-13', '2026-05-14', '2026-05-15', '2026-05-18', '2026-05-19', '2026-05-20', '2026-05-21', '2026-05-22', '2026-05-25']) {
+      assert.equal((await mark(A.id, d, 'Present')).status, 200);
+    }
+    assert.equal(calls.length, 3, 'recovery sends nothing');
+    const sumA = await req('GET', `/api/student/${A.id}/summary`, { token: A.login.token });
+    assert.equal(sumA.json.overall.percentage, 75, 'recovered to exactly the threshold');
+    // A fresh drop after recovery re-arms: 12P/17 = 70.6% → tier 1 again.
+    assert.equal((await mark(A.id, '2026-05-26', 'Absent')).status, 200);
+    assert.equal(calls.length, 4, 'a drop after recovery alerts again');
+    assert.equal(calls[3].templateName, 'rollsync_attendance_shortage');
+    assert.deepEqual(calls[3].params, ['Student 900081', '70.6', '75']);
+    // The successful sends were audited (without any secret).
+    const waAudit = await req('GET', '/api/audit?type=whatsapp-alert', { token: tokens.admin });
+    assert.ok(waAudit.json.audit.some((a) => /sent — attendance 66\.7%/.test(a.reason || '')), 'sent alerts are audited');
+    assert.ok(!JSON.stringify(waAudit.json).includes('test-zapclaw-key'), 'the audit trail never carries the key');
+
+    /* --- Gate 1: master switch OFF → in-app only ------------------- */
+    await req('POST', '/api/settings', { token: tokens.admin, body: { whatsappAlertsEnabled: false } });
+    const B = await register('900082', '900182', '0300-2222222');
+    assert.equal((await mark(B.id, '2026-05-04', 'Absent')).status, 200);
+    assert.equal(calls.length, 4, 'switch OFF: no WhatsApp send even at 0%');
+    assert.equal((await lowNotifs(B.login)).length, 1, 'switch OFF: the in-app warning still fires');
+
+    /* --- Gate 2: switch ON but key cleared → in-app only ----------- */
+    await req('POST', '/api/settings', { token: tokens.admin, body: { whatsappAlertsEnabled: true, whatsappZapclawApiKey: null } });
+    const cfgCleared = await req('GET', '/api/settings', { token: tokens.admin });
+    assert.equal(cfgCleared.json.whatsappConfigured, false, 'null clears the saved key');
+    const C = await register('900083', '900183', '0300-3333333');
+    assert.equal((await mark(C.id, '2026-05-04', 'Absent')).status, 200);
+    assert.equal(calls.length, 4, 'unconfigured: no WhatsApp send');
+    assert.equal((await lowNotifs(C.login)).length, 1, 'unconfigured: the in-app warning still fires');
+
+    /* --- Send failure never breaks attendance ---------------------- */
+    await req('POST', '/api/settings', { token: tokens.admin, body: { whatsappZapclawApiKey: 'test-zapclaw-key' } });
+    failMode = true;
+    const D = await register('900084', '900184', '0300-4444444');
+    const markD = await mark(D.id, '2026-05-04', 'Absent');
+    assert.equal(markD.status, 200, 'a failed WhatsApp send must not fail the marking request');
+    failMode = false;
+    const sumD = await req('GET', `/api/student/${D.id}/summary`, { token: D.login.token });
+    assert.equal(sumD.json.overall.absent, 1, 'the attendance record itself was written');
+    assert.equal(sumD.json.overall.percentage, 0);
+    const failAudit = await req('GET', '/api/audit?type=whatsapp-alert', { token: tokens.admin });
+    assert.ok(failAudit.json.audit.some((a) => /FAILED/.test(a.reason || '') && /900084/.test(a.reason || '')), 'the failure is audited with its reason');
+    assert.equal(calls.length, 4, 'a failed send records no successful call');
+
+    /* --- Deactivated student: no alert on later events ------------- */
+    const E = await register('900085', '900185', '0300-5555555');
+    assert.equal((await mark(E.id, '2026-05-29', 'Absent')).status, 200);
+    assert.equal(calls.length, 5, 'student E alerted while active (tier 2 at 0%)');
+    const leaveE = await req('POST', '/api/leaves', {
+      token: E.login.token,
+      body: { fromDate: '2026-06-01', toDate: '2026-06-02', reason: 'Personal Work', leaveType: 'Casual Leave' },
+    });
+    assert.equal(leaveE.status, 200, JSON.stringify(leaveE.json));
+    assert.equal((await req('POST', `/api/students/${E.id}/deactivate`, { token: tokens.admin, body: {} })).status, 200);
+    const stE = store.getDB().students.find((s) => s.id === E.id);
+    stE.attendanceAlert.lastSentAt = new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString();
+    assert.equal((await req('POST', `/api/leaves/${leaveE.json.leave.id}/decision`, { token: t901, body: { status: 'Approved' } })).status, 200);
+    assert.equal(calls.length, 5, 'a deactivated student gets no WhatsApp alert');
+    const notifsE = store.getDB().notifications.filter((n) => n.userId === E.id && n.type === 'low-attendance');
+    assert.equal(notifsE.length, 1, 'a deactivated student gets no new in-app warning either');
+  } finally {
+    app.whatsapp._setTransportForTest(null);
+    // Restore the shipped defaults: alerts OFF, no key.
+    await req('POST', '/api/settings', { token: tokens.admin, body: { whatsappAlertsEnabled: false, whatsappZapclawApiKey: null } });
+  }
   await resetAll();
 });
