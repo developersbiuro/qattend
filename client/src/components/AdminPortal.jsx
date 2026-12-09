@@ -20,6 +20,7 @@ function AuditLog() {
     'logout': 'Signed out',
     'student-create': 'Student registered (card issued)',
     'student-import': 'CSV import',
+    'class-semester-promotion': 'Class promoted to next semester',
     'attendance-correction': 'Attendance corrected',
     'card-reissue': 'Card reissued',
     'student-deactivate': 'Student deactivated',
@@ -417,21 +418,25 @@ const ACADEMIC_KIND_META = [
 ];
 function AcademicStructure({ data, refresh }) {
   const [kind, setKind] = useState('departments');
-  const [form, setForm] = useState({ name: '', department: '', code: '', programme: '', semester: '', session: '' });
+  const [form, setForm] = useState({ name: '', department: '', code: '', programme: '', semester: '', session: '', teacherId: '' });
   const [editingId, setEditingId] = useState('');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [onlyUnassigned, setOnlyUnassigned] = useState(false);
   const acad = data.academic || {};
   const lists = academicLists(data);
-  const rows = kind === 'subjects' ? (data.subjects || []) : (acad[kind] || []);
+  const allRows = kind === 'subjects' ? (data.subjects || []) : (acad[kind] || []);
+  const unassignedCount = kind === 'subjects' ? allRows.filter((r) => !r.teacherId).length : 0;
+  const rows = (kind === 'subjects' && onlyUnassigned) ? allRows.filter((r) => !r.teacherId) : allRows;
+  const teacherById = (id) => (data.teachers || []).find((t) => t.teacherId === id) || null;
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
-  const blank = { name: '', department: '', code: '', programme: '', semester: '', session: '' };
+  const blank = { name: '', department: '', code: '', programme: '', semester: '', session: '', teacherId: '' };
 
-  function switchKind(k) { setKind(k); setEditingId(''); setForm(blank); setMsg(''); setErr(''); }
+  function switchKind(k) { setKind(k); setEditingId(''); setForm(blank); setMsg(''); setErr(''); setOnlyUnassigned(false); }
   function startEdit(r) {
     setEditingId(r.id);
-    setForm({ name: r.name || '', department: r.department || '', code: r.code || '', programme: r.programme || '', semester: r.semester || '', session: r.session || '' });
+    setForm({ name: r.name || '', department: r.department || '', code: r.code || '', programme: r.programme || '', semester: r.semester || '', session: r.session || '', teacherId: r.teacherId || '' });
     setMsg(''); setErr('');
   }
   async function submit(e) {
@@ -485,6 +490,11 @@ function AcademicStructure({ data, refresh }) {
                   {lists.semesters.map((x) => <option key={x} value={x}>{x}</option>)}
                 </select></div>
               <div><label>Session</label><input value={form.session} onChange={(e) => set('session', e.target.value)} placeholder="e.g. 2023-2027" /></div>
+              <div><label>Assigned Teacher</label>
+                <select value={form.teacherId} onChange={(e) => set('teacherId', e.target.value)}>
+                  <option value="">No teacher assigned</option>
+                  {(data.teachers || []).map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId}){t.active === false ? ' — deactivated' : ''}</option>)}
+                </select></div>
             </>
           )}
           {kind === 'programmes' && (
@@ -500,13 +510,25 @@ function AcademicStructure({ data, refresh }) {
           {editingId && <button type="button" className="btn ghost" onClick={() => { setEditingId(''); setForm(blank); }}>Cancel edit</button>}
         </div>
       </form>
+      {kind === 'subjects' && (
+        <p style={{ marginTop: 12 }}>
+          <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400 }}>
+            <input type="checkbox" checked={onlyUnassigned} onChange={(e) => setOnlyUnassigned(e.target.checked)} />
+            Show only subjects with no teacher assigned ({unassignedCount} of {allRows.length})
+          </label>
+        </p>
+      )}
       <div className="tbl-wrap" style={{ marginTop: 12 }}>
-      <table><thead><tr><th>Name</th>{kind === 'subjects' && <><th>Department</th><th>Code</th><th>Programme</th><th>Semester</th><th>Session</th></>}{kind === 'programmes' && <th>Department</th>}<th>Status</th><th>Actions</th></tr></thead>
+      <table><thead><tr><th>Name</th>{kind === 'subjects' && <><th>Department</th><th>Code</th><th>Programme</th><th>Semester</th><th>Session</th><th>Assigned Teacher</th></>}{kind === 'programmes' && <th>Department</th>}<th>Status</th><th>Actions</th></tr></thead>
         <tbody>{rows.map((r) => (
           <tr key={r.id} style={r.active === false ? { opacity: 0.65 } : {}}>
             <td><b>{r.name}</b></td>
             {kind === 'subjects' && <><td>{r.department}</td><td>{r.code || '—'}</td><td>{r.programme || '—'}</td><td>{r.semester || '—'}</td><td>{r.session || '—'}</td>
-</>}
+              <td>{!r.teacherId
+                ? <span className="chip absent">No teacher assigned</span>
+                : (() => { const t = teacherById(r.teacherId); return t
+                    ? (t.active === false ? <span className="chip absent">{t.name} — deactivated</span> : <span>{t.name} ({t.teacherId})</span>)
+                    : <span className="chip absent">Unknown teacher ({r.teacherId})</span>; })()}</td></>}
             {kind === 'programmes' && <td>{r.department || '—'}</td>}
             <td>{r.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -592,6 +614,33 @@ function TimetableManager({ data }) {
     set({ department: dept, programme, semester: fixSemesterFor(programme, form.semester) });
   };
   const onProg = (p) => set({ programme: p, semester: fixSemesterFor(p, form.semester) });
+  /* Phase 6: the subject list prefers this class's own subjects
+     (programme + semester), then the department's, then all — and
+     picking a subject pre-fills its assigned teacher (overridable). */
+  const subjectRecords = (data.subjects || []).filter((s) => s && typeof s === 'object');
+  const exactSubjects = form ? subjectRecords.filter((s) => (s.programme || '') === form.programme && (s.semester || '') === form.semester) : [];
+  const deptSubjects = form ? subjectRecords.filter((s) => s.department === form.department) : [];
+  const subjectChoices = form
+    ? (exactSubjects.length ? exactSubjects : (deptSubjects.length ? deptSubjects : subjectRecords)).map((s) => s.name)
+    : subjectNames;
+  const onSubject = (name) => {
+    const rec = subjectRecords.find((s) => s.name === name);
+    set(rec && rec.teacherId ? { subject: name, teacherId: rec.teacherId } : { subject: name });
+  };
+  /* Phase 6: weekly grid view state (by teacher / by class). */
+  const [gridMode, setGridMode] = useState('teacher');
+  const [gridTeacher, setGridTeacher] = useState('');
+  const [gridClass, setGridClass] = useState({ department: '', programme: '', session: '', semester: '', shift: '' });
+  const setGridClassField = (k, v) => setGridClass((c) => {
+    const next = { ...c, [k]: v };
+    if (k === 'department') {
+      const progs = programmesForDepartment(data, v);
+      if (!progs.includes(next.programme)) next.programme = '';
+      next.semester = fixSemesterFor(next.programme, next.semester);
+    }
+    if (k === 'programme') next.semester = fixSemesterFor(v, next.semester);
+    return next;
+  });
 
   async function load() {
     try { const r = await api.get('/api/timetable'); setEntries(r.timetable); }
@@ -660,7 +709,7 @@ function TimetableManager({ data }) {
           </div>
           <div className="row" style={{ alignItems: 'end' }}>
             <div><label>Subject</label>
-              <select value={form.subject} onChange={(e) => set({ subject: e.target.value })}>{subjectNames.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+              <select value={form.subject} onChange={(e) => onSubject(e.target.value)}>{[...new Set([...subjectChoices, form.subject].filter(Boolean))].map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
             <div><label>Teacher</label>
               <select value={form.teacherId} onChange={(e) => set({ teacherId: e.target.value })}>{teachers.map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId}){t.active === false ? ' — deactivated' : ''}</option>)}</select></div>
             <div><label>Day</label>
@@ -684,6 +733,85 @@ function TimetableManager({ data }) {
           </p>
         </div>
       )}
+
+      {/* Phase 6 (owner item): the weekly timetable TABLE — days as
+          columns, time slots as rows, by teacher or by class. */}
+      <div style={{ borderTop: '1px dashed var(--line, #dde3ec)', marginTop: 16, paddingTop: 12 }}>
+        <b>Weekly Timetable</b>
+        <div className="tabs" style={{ marginTop: 8 }}>
+          <button className={gridMode === 'teacher' ? 'active' : ''} onClick={() => setGridMode('teacher')}>By Teacher</button>
+          <button className={gridMode === 'class' ? 'active' : ''} onClick={() => setGridMode('class')}>By Class</button>
+        </div>
+        {gridMode === 'teacher' ? (
+          <div className="row" style={{ alignItems: 'end' }}>
+            <div><label>Teacher</label>
+              <select value={gridTeacher} onChange={(e) => setGridTeacher(e.target.value)}>
+                <option value="">Select a teacher…</option>
+                {teachers.map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId}){t.active === false ? ' — deactivated' : ''}</option>)}
+              </select></div>
+          </div>
+        ) : (
+          <div className="row" style={{ alignItems: 'end' }}>
+            <div><label>Department</label>
+              <select value={gridClass.department} onChange={(e) => setGridClassField('department', e.target.value)}>
+                <option value="">Select…</option>{lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select></div>
+            <div><label>Programme</label>
+              <select value={gridClass.programme} onChange={(e) => setGridClassField('programme', e.target.value)}>
+                <option value="">Select…</option>{programmesForDepartment(data, gridClass.department).map((d) => <option key={d} value={d}>{d}</option>)}
+              </select></div>
+            <div><label>Session</label>
+              <select value={gridClass.session} onChange={(e) => setGridClassField('session', e.target.value)}>
+                <option value="">Select…</option>{lists.sessions.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select></div>
+            <div><label>Semester</label>
+              <select value={gridClass.semester} onChange={(e) => setGridClassField('semester', e.target.value)}>
+                <option value="">Select…</option>{semestersForProgramme(SEMESTER_VALUES, gridClass.programme).map((d) => <option key={d} value={d}>{d}</option>)}
+              </select></div>
+            <div><label>Shift</label>
+              <select value={gridClass.shift} onChange={(e) => setGridClassField('shift', e.target.value)}>
+                <option value="">Select…</option>{SHIFTS.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select></div>
+          </div>
+        )}
+        {(() => {
+          const active = (entries || []).filter((e) => e.active !== false);
+          const shown = gridMode === 'teacher'
+            ? (gridTeacher ? active.filter((e) => e.teacherId === gridTeacher) : null)
+            : ((gridClass.department && gridClass.programme && gridClass.session && gridClass.semester && gridClass.shift)
+              ? active.filter((e) => e.department === gridClass.department && e.programme === gridClass.programme && e.session === gridClass.session && e.semester === gridClass.semester && e.shift === gridClass.shift)
+              : null);
+          if (shown === null) return <p className="muted" style={{ marginTop: 8 }}>{gridMode === 'teacher' ? 'Select a teacher to see his weekly timetable.' : 'Select the full class (department, programme, session, semester, shift) to see its weekly timetable.'}</p>;
+          if (shown.length === 0) return <p className="muted" style={{ marginTop: 8 }}>No timetable entries yet — add the first entry below.</p>;
+          const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+          const times = [...new Set(shown.map((e) => e.startTime))].sort();
+          return (
+            <div className="tbl-wrap" style={{ marginTop: 8 }}>
+              <table>
+                <thead><tr><th>Time</th>{days.map((d) => <th key={d}>{d}</th>)}</tr></thead>
+                <tbody>{times.map((t) => (
+                  <tr key={t}>
+                    <td style={{ whiteSpace: 'nowrap' }}><b>{t}</b></td>
+                    {days.map((d) => {
+                      const cell = shown.filter((e) => e.day === d && e.startTime === t);
+                      return (
+                        <td key={d}>{cell.map((e) => (
+                          <div key={e.id} style={{ marginBottom: 6 }}>
+                            <b>{e.subject}</b><br />
+                            <span className="muted">{gridMode === 'teacher'
+                              ? `${e.department} · ${e.programme} · ${e.session} · Sem ${e.semester} · ${e.shift}`
+                              : `${e.teacherName} (${e.teacherId})`}{e.room ? ` · Room ${e.room}` : ''}<br />{e.startTime}–{e.endTime}</span>
+                          </div>
+                        ))}</td>
+                      );
+                    })}
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          );
+        })()}
+      </div>
 
       <div className="tbl-wrap">
         <table><thead><tr><th>Day &amp; Time</th><th>Subject</th><th>Class</th><th>Teacher</th><th>Room</th><th>Effective</th><th>Status</th><th></th></tr></thead>

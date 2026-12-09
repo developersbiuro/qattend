@@ -144,6 +144,22 @@ function cascadeError({ department, program, semester }) {
   return null;
 }
 
+/* Phase 6 (owner item): every subject carries an assigned teacher
+   (teacherId, nullable). A non-empty teacherId must reference an
+   existing ACTIVE teacher — anything else is a 400 wherever subjects
+   are created or edited. Existing subjects simply have no teacherId
+   (reads as unassigned) until the Admin sets one. */
+function subjectTeacherError(teacherId) {
+  if (teacherId === undefined || teacherId === null || String(teacherId).trim() === '') return null;
+  const t = db().teachers.find((x) => x.teacherId === String(teacherId).trim());
+  if (!t) return `Assigned teacher "${teacherId}" does not exist.`;
+  if (t.active === false) return `Teacher ${t.name} (${t.teacherId}) is deactivated and cannot be assigned to a subject.`;
+  return null;
+}
+const subjectTeacherIdOf = (b) => {
+  const v = b.teacherId === undefined ? '' : String(b.teacherId).trim();
+  return v || null;
+};
 
 /* --------------------- Phase 2: login throttling -------------------- */
 /* GAP-002: every credential endpoint (the three logins, student
@@ -878,6 +894,52 @@ app.post('/api/students/bulk', async (req, res) => {
   res.json({ ok: true, imported, skipped: results.length - imported, duplicates, failed, results });
 });
 
+/* ---------------- Phase 6: class semester promotion ---------------- */
+/* Owner item: when a class finishes a semester, staff promote the
+   WHOLE class in one action (1st → 2nd, …) and the new semester's
+   subjects then apply. Only the students' current semester field
+   changes — attendance history, lectures and totals are never
+   touched (lectures match students by department/session/shift, not
+   semester), and semester reports read the semester from the lecture
+   itself (stats.js), so past-semester rows do not move. The final
+   semester of a programme (BS: 8th, ADP: 4th — the cascade rule)
+   cannot be promoted past. */
+app.post('/api/classes/promote-semester', ah(async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const b = req.body || {};
+  const department = String(b.department || '').trim();
+  const programme = String(b.programme || b.program || '').trim();
+  const session = String(b.session || '').trim();
+  const shift = String(b.shift || '').trim();
+  const fromSemester = String(b.fromSemester || '').trim();
+  for (const [f, v] of [['department', department], ['programme', programme], ['session', session], ['shift', shift], ['fromSemester', fromSemester]]) {
+    if (!v) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
+  }
+  const fromIdx = SEMESTER_VALUES.indexOf(fromSemester);
+  if (fromIdx < 0) return res.status(400).json({ ok: false, error: `Invalid semester "${fromSemester}".` });
+  const max = semesterMaxForProgramme(programme);
+  if (fromIdx + 1 >= max) {
+    return res.status(400).json({ ok: false, error: `${programme} ends at the ${SEMESTER_VALUES[max - 1]} semester — a class in its final semester cannot be promoted further.` });
+  }
+  const toSemester = SEMESTER_VALUES[fromIdx + 1];
+  /* A teacher promotes only a class inside his assignments
+     (department + session + shift — assignments carry no programme,
+     so the programme is the caller's selection within that scope). */
+  if (req.actor.role === 'teacher' && !scopeAssigned(req.actor.record, { department, session, shift })) {
+    return res.status(403).json({ ok: false, error: 'You can only promote classes assigned to you.' });
+  }
+  const targets = db().students.filter((s) => s.active !== false &&
+    s.department === department && s.program === programme && s.session === session &&
+    s.shift === shift && (s.semester || '7th') === fromSemester);
+  for (const s of targets) s.semester = toSemester;
+  await addAudit({
+    type: 'class-semester-promotion', ...auditActor(req), count: targets.length,
+    reason: `Class promoted ${fromSemester} → ${toSemester}: ${department} / ${programme} / ${session} / ${shift} — ${targets.length} active student(s)`,
+  });
+  store.persist();
+  res.json({ ok: true, promotedCount: targets.length, fromSemester, toSemester });
+}));
+
 /* Phase 6 (Spec 2 Part 4): downloadable sample CSV template for the
    bulk import — the exact headers the importer accepts plus two
    example rows. Staff-gated; a teacher additionally needs his CSV
@@ -1219,7 +1281,9 @@ app.post('/api/subjects', ah(async (req, res) => {
     return res.status(409).json({ ok: false, error: `A subject named "${name}" already exists in ${department}.` });
   if (code && db().subjects.some((x) => x.code && x.department === department && (x.programme || '') === programme && (x.semester || '') === semester && x.code.toLowerCase() === code.toLowerCase()))
     return res.status(409).json({ ok: false, error: `Subject code "${code}" is already used for this department / programme / semester.` });
-  const sub = { id: `SUB-${++db().counters.subject}`, name, department, code, programme, semester, session, active: true };
+  const teacherErr = subjectTeacherError(b.teacherId);
+  if (teacherErr) return res.status(400).json({ ok: false, error: teacherErr });
+  const sub = { id: `SUB-${++db().counters.subject}`, name, department, code, programme, semester, session, active: true, teacherId: subjectTeacherIdOf(b) };
   db().subjects.push(sub);
   store.persist();
   res.json({ ok: true, subject: sub });
@@ -1489,7 +1553,14 @@ async function runGeneration(req, entry) {
 
 app.get('/api/timetable', (req, res) => {
   if (!requireAdmin(req, res)) return;
-  res.json({ ok: true, timetable: timetableList() });
+  /* Phase 6: optional exact-match filters — the weekly grid views
+     (by teacher / by class) read their slice through these. */
+  const q = req.query || {};
+  let list = timetableList();
+  for (const f of ['teacherId', 'department', 'programme', 'session', 'semester', 'shift']) {
+    if (q[f]) list = list.filter((e) => String(e[f] || '') === String(q[f]));
+  }
+  res.json({ ok: true, timetable: list });
 });
 
 app.post('/api/timetable', ah(async (req, res) => {
@@ -2966,7 +3037,10 @@ app.post('/api/academic/:kind', ah(async (req, res) => {
       department, code: String(b.code || '').trim(),
       programme: String(b.programme || b.program || '').trim(),
       semester: String(b.semester || '').trim(), session: String(b.session || '').trim(),
+      teacherId: subjectTeacherIdOf(b),
     };
+    const teacherErr = subjectTeacherError(b.teacherId);
+    if (teacherErr) return res.status(400).json({ ok: false, error: teacherErr });
     if (subjectCodeClash(candidate, null))
       return res.status(409).json({ ok: false, error: `Subject code "${candidate.code}" is already used for this department / programme / semester.` });
     const rec = { id: `SUB-${++db().counters.subject}`, name, ...candidate, active: true };
@@ -3005,7 +3079,7 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
   const b = req.body || {};
   const changes = [];
   const editable = kind === 'subjects'
-    ? ['name', 'department', 'code', 'programme', 'semester', 'session']
+    ? ['name', 'department', 'code', 'programme', 'semester', 'session', 'teacherId']
     : (kind === 'programmes' ? ['name', 'department'] : ['name']);
   const next = { ...rec };
   for (const f of editable) {
@@ -3013,6 +3087,23 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
     const v = String(b[f] ?? '').trim();
     if ((f === 'name' || (kind === 'subjects' && f === 'department')) && !v) {
       return res.status(400).json({ ok: false, error: `Field "${f}" cannot be empty.` });
+    }
+    /* Phase 6: a subject's assigned teacher is nullable (empty =
+       unassigned) and must reference an existing ACTIVE teacher. */
+    if (kind === 'subjects' && f === 'teacherId') {
+      const teacherErr = subjectTeacherError(b.teacherId);
+      if (teacherErr) return res.status(400).json({ ok: false, error: teacherErr });
+      const nv = v || null;
+      if (nv !== (rec.teacherId ?? null)) { changes.push({ field: f, from: rec.teacherId ?? '', to: nv ?? '' }); next[f] = nv; }
+      continue;
+    }
+    /* Phase 6 cascade: a programme's department is nullable — an
+       empty value means "belongs to every department" (null), never
+       the empty string. */
+    if (kind === 'programmes' && f === 'department') {
+      const nv = v || null;
+      if (nv !== (rec.department ?? null)) { changes.push({ field: f, from: rec.department ?? '', to: nv ?? '' }); next[f] = nv; }
+      continue;
     }
     if (v !== String(rec[f] ?? '')) { changes.push({ field: f, from: rec[f] ?? '', to: v }); next[f] = v; }
   }

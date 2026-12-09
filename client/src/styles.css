@@ -504,25 +504,27 @@ svg.chart { width: 100%; height: auto; display: block; }
 .chip.late { background: #e0f2f1; color: var(--teal-dark); }
 
 /* ------------------------------------------------------------------ */
-/* Reports Center — SPEC PALETTE, scoped to this section only:        */
-/* midnight navy #172B4D, champagne gold #D8B875, ivory #F7F7F4,      */
-/* muted teal #3A9C9A, white. The rest of the app keeps the approved   */
-/* mockup theme; restyling or removing this block only affects the   */
-/* Reports Center.                                                    */
+/* Reports Center — MAIN APP THEME (Phase 6 restyle, owner item):     */
+/* the same surfaces as Dashboard/Register — pale blue-grey page      */
+/* (--light), white cards with the standard border + shadow, app      */
+/* navy headings, app teal for active chips and primary buttons,      */
+/* navy stat cards. The old cream/ivory/champagne palette that this   */
+/* block used to carry was removed entirely. Colours/surfaces only —  */
+/* no layout values changed.                                          */
 /* ------------------------------------------------------------------ */
 .reports-center {
-  --rc-navy: #172B4D; --rc-gold: #D8B875; --rc-ivory: #F7F7F4; --rc-teal: #3A9C9A;
-  background: var(--rc-ivory);
-  border: 1px solid #E7E2D4;
-  border-radius: 18px;
+  --rc-navy: var(--navy); --rc-teal: var(--teal);
+  background: var(--light);
+  border: 1px solid var(--border);
+  border-radius: 16px;
   padding: 18px;
 }
 .reports-center .rc-head h2 { color: var(--rc-navy); margin: 0 0 4px; font-size: 24px; }
-.reports-center .rc-head p { color: #5B6B82; margin: 0 0 14px; font-size: 13.5px; }
+.reports-center .rc-head p { color: var(--muted); margin: 0 0 14px; font-size: 13.5px; }
 .reports-center .rc-card {
-  background: #fff; border: 1px solid #E9E5D8; border-top: 3px solid var(--rc-gold);
-  border-radius: 14px; padding: 16px; margin-bottom: 16px;
-  box-shadow: 0 1px 2px rgba(23, 43, 77, .05), 0 8px 22px rgba(23, 43, 77, .05);
+  background: #fff; border: 1px solid var(--border);
+  border-radius: 16px; padding: 16px; margin-bottom: 16px;
+  box-shadow: var(--shadow);
 }
 .reports-center .rc-card h3 { color: var(--rc-navy); }
 .reports-center .rc-filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
@@ -530,16 +532,16 @@ svg.chart { width: 100%; height: auto; display: block; }
 .reports-center label { color: var(--rc-navy); }
 .reports-center .rc-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .reports-center .rc-tabs button {
-  border: 1px solid #D9D2BC; background: var(--rc-ivory); border-radius: 999px;
+  border: 1px solid var(--border); background: #fff; border-radius: 999px;
   padding: 8px 15px; font-weight: 600; font-size: 13.5px; color: var(--rc-navy);
 }
-.reports-center .rc-tabs button.active { background: var(--rc-navy); color: #fff; border-color: var(--rc-navy); }
+.reports-center .rc-tabs button.active { background: var(--teal); color: #fff; border-color: var(--teal); }
 .reports-center .rc-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; margin-bottom: 16px; }
 .reports-center .rc-stat {
   background: var(--rc-navy); color: #fff; border-radius: 14px; padding: 14px; text-align: center;
-  border-bottom: 3px solid var(--rc-gold);
+  border-bottom: 3px solid var(--teal);
 }
-.reports-center .rc-stat .n { font-size: 26px; font-weight: 800; color: var(--rc-gold); }
+.reports-center .rc-stat .n { font-size: 26px; font-weight: 800; color: var(--gold); }
 .reports-center .rc-stat .l { font-size: 12px; font-weight: 600; text-transform: uppercase; color: #D7DEE9; }
 .reports-center .rc-tblwrap { overflow-x: auto; }
 .reports-center .rc-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
@@ -548,19 +550,19 @@ svg.chart { width: 100%; height: auto; display: block; }
   font-size: 11.5px; text-transform: uppercase; letter-spacing: .4px; white-space: nowrap;
 }
 .reports-center .rc-table th.sortable { cursor: pointer; }
-.reports-center .rc-table th.sortable:hover { background: #21395F; }
-.reports-center .rc-table td { padding: 8px 10px; border-bottom: 1px solid #EFECE2; }
-.reports-center .rc-table tbody tr:nth-child(even) { background: var(--rc-ivory); }
-.reports-center .rc-pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 13px; color: #5B6B82; flex-wrap: wrap; gap: 8px; }
+.reports-center .rc-table th.sortable:hover { background: var(--navy2); }
+.reports-center .rc-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.reports-center .rc-table tbody tr:nth-child(even) { background: var(--light); }
+.reports-center .rc-pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 13px; color: var(--muted); flex-wrap: wrap; gap: 8px; }
 .reports-center .rc-badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
-.reports-center .rc-badge.present { background: #DFF5E3; color: #1E7A3C; }
-.reports-center .rc-badge.late { background: #E2F2F1; color: #22706D; }
-.reports-center .rc-badge.absent { background: #FDE8E9; color: #B3261E; }
-.reports-center .rc-badge.leave { background: #FBF0D3; color: #8A6D1F; }
-.reports-center .rc-badge.notmarked { background: #E8EBEF; color: #5B6B82; }
+.reports-center .rc-badge.present { background: #dcfce7; color: var(--green); }
+.reports-center .rc-badge.late { background: #e0f2f1; color: var(--teal-dark); }
+.reports-center .rc-badge.absent { background: #fee2e2; color: var(--red); }
+.reports-center .rc-badge.leave { background: #fef9c3; color: #a16207; }
+.reports-center .rc-badge.notmarked { background: var(--light); color: var(--muted); }
 .reports-center .rc-chiprow { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
-.reports-center .btn.amber { background: var(--rc-teal); }
-.reports-center .btn.amber:hover { background: #2E7F7D; }
+.reports-center .btn.amber { background: var(--teal); }
+.reports-center .btn.amber:hover { background: var(--teal-dark); }
 @media (max-width: 760px) {
   .reports-center { padding: 12px; }
   .reports-center .rc-filters > div { min-width: 46%; }

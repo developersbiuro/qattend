@@ -669,7 +669,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
   /* Phase 3: the student being edited (Super Admin) and the extra
      managed-record fields of the subject form (GAP-016). */
   const [editing, setEditing] = useState(null);
-  const [subExtra, setSubExtra] = useState({ code: '', programme: '', semester: '', session: '' });
+  const [subExtra, setSubExtra] = useState({ code: '', programme: '', semester: '', session: '', teacherId: '' });
 
   /* Shell navigation presets: the sidebar's Students/Subjects items and the
      topbar search land here with a form kind and/or a student-list filter. */
@@ -732,7 +732,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
     try {
       if (kind === 'student') { await api.post('/api/students', form); setMsg(`Student "${form.name}" registered — QR ID card is ready in the QR Cards tab. The student activates his account on the login page (College Roll + GC Roll) and sets his own password.`); }
       if (kind === 'teacher') { await api.post('/api/teachers', form); setMsg(`Teacher "${form.name}" registered with ID ${form.teacherId}.`); }
-      if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department, code: subExtra.code, programme: subExtra.programme, semester: subExtra.semester, session: subExtra.session }); setMsg(`Subject "${form.name}" added.`); setSubExtra({ code: '', programme: '', semester: '', session: '' }); }
+      if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department, code: subExtra.code, programme: subExtra.programme, semester: subExtra.semester, session: subExtra.session, teacherId: subExtra.teacherId || undefined }); setMsg(`Subject "${form.name}" added.`); setSubExtra({ code: '', programme: '', semester: '', session: '', teacherId: '' }); }
       setForm({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', teacherId: '', password: '' });
       refresh();
     } catch (ex) { setErr(ex.message); }
@@ -791,6 +791,13 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
                   {subjectSemesterOptions.map((x) => <option key={x} value={x}>{x} Semester</option>)}
                 </select>
               </div>
+              <div>
+                <label>Assigned Teacher (optional)</label>
+                <select value={subExtra.teacherId} onChange={(e) => setSubExtra((x) => ({ ...x, teacherId: e.target.value }))}>
+                  <option value="">No teacher assigned</option>
+                  {(data.teachers || []).filter((t) => t.active !== false).map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId})</option>)}
+                </select>
+              </div>
               <ListDropdown label="Session (optional)" value={subExtra.session} onChange={(v) => setSubExtra((x) => ({ ...x, session: v }))} options={sessionOptions} />
             </>
           )}
@@ -821,6 +828,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
           onSaved={(st, changed) => { setEditing(null); setMsg(changed ? `Student "${st.name}" updated — the change is recorded in the audit log.` : 'No changes were made.'); refresh(); }}
         />
       )}
+      <PromoteClassPanel data={data} refresh={refresh} isAdmin={isAdmin} teacher={teacher} />
       <h3 style={{ marginTop: 22 }}>Registered Students — {shownStudents.length}</h3>
       {filter.trim() && (
         <div className="filter-note">
@@ -851,6 +859,108 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
       </div>
       {data.students.length === 0 && <p className="muted">No students registered yet.</p>}
       {data.students.length > 0 && shownStudents.length === 0 && <p className="muted">No students match that search.</p>}
+    </div>
+  );
+}
+
+/* -------------------- Phase 6: promote a whole class -------------------- */
+/* Owner item: when a class finishes a semester, promote EVERY active
+   student of the class to the next semester in one action. Only the
+   students' current semester changes — attendance history and totals
+   never move, and semester reports keep reading the semester from the
+   lecture itself. A teacher sees only his assigned scopes here; the
+   server enforces the same boundary. */
+export function PromoteClassPanel({ data, refresh, isAdmin = false, teacher = null }) {
+  const lists = academicLists(data);
+  const assignments = (!isAdmin && teacher && Array.isArray(teacher.assignments)) ? teacher.assignments : null;
+  const deptOptions = assignments ? [...new Set(assignments.map((a) => a.department).filter(Boolean))] : lists.departments;
+  const sessionOptions = assignments ? [...new Set(assignments.map((a) => a.session).filter(Boolean))] : lists.sessions;
+  const shiftOptions = assignments ? [...new Set(assignments.map((a) => a.shift).filter(Boolean))] : SHIFTS;
+  const [sel, setSel] = useState({ department: '', programme: '', session: '', shift: '', fromSemester: '' });
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const set = (k, v) => setSel((s) => ({ ...s, [k]: v }));
+  const onDept = (v) => {
+    const progs = programmesForDepartment(data, v);
+    setSel((s) => ({ ...s, department: v, programme: progs.includes(s.programme) ? s.programme : '', fromSemester: '' }));
+  };
+  const onProg = (v) => setSel((s) => ({ ...s, programme: v, fromSemester: '' }));
+  const programmeOptions = programmesForDepartment(data, sel.department);
+  const semesterOptions = semestersForProgramme(lists.semesters, sel.programme);
+  const ready = sel.department && sel.programme && sel.session && sel.shift && sel.fromSemester;
+  const fromIdx = SEMESTER_VALUES.indexOf(sel.fromSemester);
+  const max = semesterMaxForProgramme(sel.programme);
+  const isFinal = fromIdx >= 0 && fromIdx + 1 >= max;
+  const toSemester = ready && !isFinal ? SEMESTER_VALUES[fromIdx + 1] : '';
+  const count = ready ? data.students.filter((s) => s.active !== false && s.department === sel.department && s.program === sel.programme && s.session === sel.session && s.shift === sel.shift && (s.semester || '7th') === sel.fromSemester).length : 0;
+  const nextSubjects = toSemester ? (data.subjects || []).filter((s) => (s.programme || '') === sel.programme && (s.semester || '') === toSemester) : [];
+
+  async function promote() {
+    if (!ready || isFinal) return;
+    if (!window.confirm(`Promote this class to the next semester?\n\n${sel.department} / ${sel.programme} / ${sel.session} / ${sel.shift}\n${sel.fromSemester} → ${toSemester}\n${count} active student(s) will move to the ${toSemester} semester.\n\nAttendance history, lectures and percentages are NOT changed.`)) return;
+    setMsg(''); setErr(''); setBusy(true);
+    try {
+      const r = await api.post('/api/classes/promote-semester', sel);
+      setMsg(`Class promoted: ${r.promotedCount} student(s) moved from ${r.fromSemester} to ${r.toSemester} semester. The ${r.toSemester} semester subjects now apply to this class.`);
+      if (refresh) refresh();
+    } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
+  }
+
+  if (assignments && assignments.length === 0) {
+    return (
+      <div style={{ borderTop: '1px dashed var(--line, #dde3ec)', marginTop: 22, paddingTop: 14 }}>
+        <h3>Promote Class to Next Semester</h3>
+        <p className="muted">No classes are assigned to you yet — the Super Admin assigns classes before you can promote them.</p>
+      </div>
+    );
+  }
+  return (
+    <div style={{ borderTop: '1px dashed var(--line, #dde3ec)', marginTop: 22, paddingTop: 14 }}>
+      <h3>Promote Class to Next Semester</h3>
+      <p className="muted">When a class completes its semester, promote the whole class at once — every active student moves to the next semester and that semester's subjects apply. Attendance history is never changed by a promotion.</p>
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
+      <div className="row">
+        <div><label>Department</label>
+          <select value={sel.department} onChange={(e) => onDept(e.target.value)}>
+            <option value="">Select…</option>{deptOptions.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select></div>
+        <div><label>Programme</label>
+          <select value={sel.programme} onChange={(e) => onProg(e.target.value)}>
+            <option value="">Select…</option>{programmeOptions.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select></div>
+        <div><label>Session</label>
+          <select value={sel.session} onChange={(e) => set('session', e.target.value)}>
+            <option value="">Select…</option>{sessionOptions.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select></div>
+        <div><label>Shift</label>
+          <select value={sel.shift} onChange={(e) => set('shift', e.target.value)}>
+            <option value="">Select…</option>{shiftOptions.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select></div>
+        <div><label>Current Semester</label>
+          <select value={sel.fromSemester} onChange={(e) => set('fromSemester', e.target.value)}>
+            <option value="">Select…</option>{semesterOptions.map((d) => <option key={d} value={d}>{d} Semester</option>)}
+          </select></div>
+      </div>
+      {ready && (
+        <div style={{ marginTop: 10 }}>
+          {isFinal ? (
+            <p className="muted"><b>{sel.fromSemester}</b> is the final semester of {sel.programme} — this class cannot be promoted further.</p>
+          ) : (
+            <>
+              <p style={{ margin: '4px 0' }}><b>{count}</b> active student(s) in this class are in the <b>{sel.fromSemester}</b> semester → they will move to <b>{toSemester}</b>.</p>
+              <p className="muted" style={{ margin: '4px 0' }}>
+                {toSemester} semester subjects for {sel.programme}: {nextSubjects.length
+                  ? nextSubjects.map((s) => s.name).join(', ')
+                  : `none recorded yet — add them under Academic Structure / Register (subjects with programme ${sel.programme} and semester ${toSemester}).`}
+              </p>
+              <button type="button" className="btn amber" onClick={promote} disabled={busy || count === 0}>{busy ? 'Promoting…' : `Promote ${count} student(s) to ${toSemester} Semester`}</button>
+              {count === 0 && <span className="muted" style={{ marginLeft: 8 }}>No active students match this class + semester.</span>}
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -8,10 +8,10 @@ import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists } fr
 /* Semester and Defaulters. All filters combine server-side; a        */
 /* teacher's results are scoped to his own lectures by his token.     */
 /*                                                                    */
-/* Styling: this section deliberately uses the spec palette (midnight */
-/* navy #172B4D, champagne gold #D8B875, ivory #F7F7F4, muted teal    */
-/* #3A9C9A) via the .rc-* classes in styles.css — the rest of the app */
-/* keeps the approved mockup theme.                                  */
+/* Styling: the .rc-* classes in styles.css — restyled in Phase 6 to  */
+/* match the main app theme exactly (pale blue-grey page, white       */
+/* cards, app navy, app teal accents); the old cream/ivory/champagne  */
+/* palette was removed at the owner's direction.                      */
 /* ------------------------------------------------------------------ */
 
 const VIEWS = [
