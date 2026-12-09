@@ -203,7 +203,23 @@ export default function ReportsCenter({ data }) {
     return [...map.values()].map((g) => ({ ...g, percentage: pct(g.attended, g.eligible) }));
   };
   const departmentRows = useMemo(() => groupSummaryBy('department'), [summary]); // eslint-disable-line react-hooks/exhaustive-deps
-  const semesterRows = useMemo(() => groupSummaryBy('semester'), [summary]); // eslint-disable-line react-hooks/exhaustive-deps
+  /* Phase 7 (G-12): the Semester view prefers the server-provided
+     `semesterWise` aggregate (rows grouped by the LECTURE's semester)
+     when the response carries it, falling back to the client-side
+     grouping by the student's current semester. */
+  const semesterRows = useMemo(() => {
+    if (result && Array.isArray(result.semesterWise) && result.semesterWise.length) {
+      return result.semesterWise.map((r) => ({
+        name: r.semester || r.name || '—',
+        students: r.students,
+        lectures: r.lectures,
+        present: r.present || 0, late: r.late || 0, absent: r.absent || 0, leave: r.leave || 0,
+        eligible: r.eligible || 0,
+        percentage: r.percentage != null ? r.percentage : 0,
+      }));
+    }
+    return groupSummaryBy('semester');
+  }, [result, summary]); // eslint-disable-line react-hooks/exhaustive-deps
   const defaulterRows = useMemo(
     () => summary.filter((s) => s.eligible > 0 && s.percentage < threshold).sort((a, b) => a.percentage - b.percentage),
     [summary, threshold],
@@ -449,8 +465,14 @@ export default function ReportsCenter({ data }) {
             <div className="rc-filters">
               <div><label>Report Type</label>
                 <select value={expType} onChange={(e) => { setExpType(e.target.value); setPreview(null); }}>
-                  <option value="detailed">Detailed Attendance</option>
+                  <option value="daily">Daily</option>
+                  <option value="detailed">Detailed Lecture-wise</option>
                   <option value="summary">Student Summary</option>
+                  <option value="subjectwise">Subject-wise</option>
+                  <option value="departmentwise">Department-wise</option>
+                  <option value="teacherwise">Teacher-wise</option>
+                  <option value="monthly">Monthly</option>
+                  <option value="semester">Semester</option>
                   <option value="defaulters">Defaulters</option>
                 </select></div>
               <div><label>Format</label>

@@ -158,10 +158,17 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
     (ignoreTeacher || !teacherFilter || l.teacherId === teacherFilter);
 
   const lectures = db.lectures.filter((l) => lecturePasses(l, false));
+  /* Phase 7 (G-12): the semester FILTER no longer matches the
+     student's CURRENT semester. It matches the semester OF THE
+     LECTURE each row came from (lecture.semester; lectures created
+     before semesters were recorded fall back to the student's
+     current semester for that row). After a class promotion, its
+     past-semester rows therefore stay in the old semester's report
+     instead of moving with the students. */
+  const rowSemester = (lecture, s) => lecture.semester || s.semester || '7th';
   const students = db.students.filter((s) =>
     (!f.department || s.department === f.department) &&
     (!f.session || s.session === f.session) &&
-    (!f.semester || (s.semester || '7th') === f.semester) &&
     (!f.shift || s.shift === f.shift) &&
     (!f.collegeRoll || s.collegeRoll === f.collegeRoll));
 
@@ -171,9 +178,12 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
     /* A student belongs in the summary when his class actually had
        lectures inside the filtered set — in an empty range (e.g. a
        future month) nobody is reported, while a student whose lectures
-       were all excluded by approved leave still appears with 0. */
-    if (!lectures.some((l) => sameScope(l, s))) return;
-    const rows = studentRows(idx, s, lectures);
+       were all excluded by approved leave still appears with 0. With
+       a semester filter, "his lectures" means lectures OF that
+       semester (per-lecture semester, fallback above). */
+    if (!lectures.some((l) => sameScope(l, s) && (!f.semester || rowSemester(l, s) === f.semester))) return;
+    const rows = studentRows(idx, s, lectures)
+      .filter((r) => !f.semester || rowSemester(r.lecture, s) === f.semester);
     const agg = summarise(rows, policy);
     summary.push({
       studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll,
@@ -194,6 +204,13 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
          back to the student's semester, as before. */
       semester: r.lecture.semester || s.semester || '7th',
       status: r.status,
+      /* Phase 7 (G-10): how and when the mark was made. Records
+         created before method/markedAt existed read as 'Unknown' /
+         null here (the records layer's read defaults) — stored data
+         is never rewritten. "Not Marked" rows have no record at
+         all, so both stay null. */
+      method: r.record ? (r.record.method || 'Unknown') : null,
+      markedAt: r.record ? (r.record.markedAt || null) : null,
     }));
   });
   detailedAll.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.subject.localeCompare(b.subject) || a.studentName.localeCompare(b.studentName)));
@@ -213,10 +230,12 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
     teacherWiseMap.get(l.teacherId).lectures++;
   });
   students.forEach((s) => {
-    studentRows(idx, s, lecturesForTeachers).forEach((r) => {
-      const t = teacherWiseMap.get(r.lecture.teacherId);
-      if (t) t.rows.push(r);
-    });
+    studentRows(idx, s, lecturesForTeachers)
+      .filter((r) => !f.semester || rowSemester(r.lecture, s) === f.semester)
+      .forEach((r) => {
+        const t = teacherWiseMap.get(r.lecture.teacherId);
+        if (t) t.rows.push(r);
+      });
   });
   const teacherWise = [...teacherWiseMap.values()].map((t) => {
     const agg = summarise(t.rows, policy);
@@ -246,16 +265,48 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
     };
   }).sort((a, b) => (a.month < b.month ? -1 : 1));
 
+  /* Phase 7 (G-12): semester-wise aggregates, grouped by the
+     LECTURE's semester (each detailed row already carries it), in
+     the same shape as the monthly aggregates — so the Semester view
+     and the semester export attribute past rows to the semester the
+     lectures were actually held in, never to the student's current
+     (possibly promoted) semester. */
+  const semMap = new Map();
+  detailedAll.forEach((r) => {
+    const sem = r.semester || '7th';
+    if (!semMap.has(sem)) semMap.set(sem, { semester: sem, lectureIds: new Set(), rows: [] });
+    const e = semMap.get(sem);
+    e.lectureIds.add(r.lectureId);
+    e.rows.push(r);
+  });
+  const semesterWise = [...semMap.values()].map((e) => {
+    const agg = summarise(e.rows.map((r) => ({ status: r.status })), policy);
+    return {
+      semester: e.semester, lectures: e.lectureIds.size,
+      present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
+      notMarked: agg.notMarked, eligible: agg.eligible, percentage: agg.percentage,
+    };
+  }).sort((a, b) => a.semester.localeCompare(b.semester, undefined, { numeric: true }));
+
   const totalsAgg = summarise(detailedAll.map((r) => ({ status: r.status })), policy);
   const threshold = Number.isFinite(Number(filters.threshold)) ? Number(filters.threshold) : 75;
 
+  /* Phase 7 (G-19): documented safety cap on the detailed rows sent
+     to a client — beyond 10,000 rows the response is truncated and
+     flagged (`truncated: true`) rather than streamed unbounded;
+     summary/aggregates/totals always cover the FULL result. */
+  const DETAILED_CAP = 10000;
+  const truncated = detailed.length > DETAILED_CAP;
+
   return {
     from: f.from, to: f.to,
-    lectures: detailed,
+    lectures: truncated ? detailed.slice(0, DETAILED_CAP) : detailed,
+    truncated,
     allRows: detailedAll,
     summary,
     teacherWise,
     monthly,
+    semesterWise,
     totals: {
       lectures: new Set(detailedAll.map((r) => r.lectureId)).size,
       students: summary.length,

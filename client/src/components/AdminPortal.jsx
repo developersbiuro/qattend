@@ -11,9 +11,41 @@ function AuditLog() {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
+  /* Phase 7 (G-07): server-side actor + date-range filters, and
+     limit/offset paging (200 per page) with a Load more button. The
+     action-type filter keeps its existing client-side behaviour over
+     the loaded rows. */
+  const [actorFilter, setActorFilter] = useState('');
+  const [fromFilter, setFromFilter] = useState('');
+  const [toFilter, setToFilter] = useState('');
+  const [total, setTotal] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const AUDIT_PAGE = 200;
+  const auditQs = (offset) => {
+    const p = new URLSearchParams();
+    if (actorFilter.trim()) p.set('actor', actorFilter.trim());
+    if (fromFilter) p.set('from', fromFilter);
+    if (toFilter) p.set('to', toFilter);
+    p.set('limit', String(AUDIT_PAGE));
+    p.set('offset', String(offset));
+    return p.toString();
+  };
   useEffect(() => {
-    api.get('/api/audit').then((r) => setRows(r.audit)).catch((ex) => setErr(ex.message));
-  }, []);
+    setRows(null);
+    api.get(`/api/audit?${auditQs(0)}`)
+      .then((r) => { setRows(r.audit || []); setTotal(r.total != null ? r.total : (r.audit || []).length); })
+      .catch((ex) => setErr(ex.message));
+  }, [actorFilter, fromFilter, toFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+  async function loadMore() {
+    if (!rows) return;
+    setLoadingMore(true);
+    try {
+      const r = await api.get(`/api/audit?${auditQs(rows.length)}`);
+      setRows((prev) => [...(prev || []), ...(r.audit || [])]);
+      if (r.total != null) setTotal(r.total);
+    } catch (ex) { setErr(ex.message); }
+    finally { setLoadingMore(false); }
+  }
   const label = {
     'login-success': 'Signed in',
     'login-failed': 'Failed sign-in attempt',
@@ -66,13 +98,26 @@ function AuditLog() {
     <div className="card">
       <h3>Audit Log — {shown.length}{typeFilter ? ` of ${rows.length}` : ''}</h3>
       <p className="muted">Every attendance change made after marking is recorded here with the old status, new status, the reason given, who made it and when. Sign-ins (successful and failed), registrations, imports, card reissues, settings changes and student deactivations are recorded too. Entries are append-only — they cannot be edited or deleted.</p>
-      <div className="row" style={{ marginBottom: 10 }}>
-        <label className="muted">Filter by action
-          <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} style={{ marginLeft: 8 }}>
+      <div className="row" style={{ marginBottom: 10, alignItems: 'end' }}>
+        <div>
+          <label>Filter by action</label>
+          <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
             <option value="">All actions</option>
             {typeOptions.map((t) => <option key={t} value={t}>{label[t] || t}</option>)}
           </select>
-        </label>
+        </div>
+        <div>
+          <label>Actor (name or ID)</label>
+          <input value={actorFilter} onChange={(e) => setActorFilter(e.target.value)} placeholder="e.g. T-101" />
+        </div>
+        <div>
+          <label>From</label>
+          <input type="date" value={fromFilter} onChange={(e) => setFromFilter(e.target.value)} />
+        </div>
+        <div>
+          <label>To</label>
+          <input type="date" value={toFilter} onChange={(e) => setToFilter(e.target.value)} />
+        </div>
       </div>
       <div className="tbl-wrap">
       <table><thead><tr><th>When</th><th>Action</th><th>Student</th><th>Change</th><th>Reason</th><th>By</th></tr></thead>
@@ -88,6 +133,12 @@ function AuditLog() {
         </tbody></table>
       </div>
       {rows.length === 0 && <p className="muted">No audit entries yet — corrections, reissues and deactivations will appear here.</p>}
+      {total > rows.length && (
+        <p style={{ marginTop: 10 }}>
+          <span className="muted">Showing {rows.length} of {total} entries. </span>
+          <button type="button" className="btn small ghost" disabled={loadingMore} onClick={loadMore}>{loadingMore ? 'Loading…' : 'Load more'}</button>
+        </p>
+      )}
     </div>
   );
 }
@@ -99,6 +150,7 @@ const PERMISSION_LABELS = {
   canApproveLeaves: 'Approve / reject leaves',
   canViewReports: 'View reports & exports',
   canCreateLectures: 'Create lectures directly (ad-hoc marking)',
+  canExportReports: 'Export Reports',
 };
 
 /* Phase 2 (GAP-006): one teacher's assigned classes + permission
@@ -196,6 +248,31 @@ function TeacherManagement({ data, refresh }) {
   const [err, setErr] = useState('');
   const [newPw, setNewPw] = useState({});
   const [openId, setOpenId] = useState('');
+  /* Phase 7 (C19e): server-backed teacher filters. */
+  const [tSearch, setTSearch] = useState('');
+  const [tDept, setTDept] = useState('');
+  const [tStatus, setTStatus] = useState('');
+  const [serverTeachers, setServerTeachers] = useState(null);
+  const tFiltersActive = !!(tSearch.trim() || tDept || tStatus);
+  useEffect(() => {
+    if (!tFiltersActive) { setServerTeachers(null); return; }
+    let cancelled = false;
+    const p = new URLSearchParams();
+    if (tSearch.trim()) p.set('search', tSearch.trim());
+    if (tDept) p.set('department', tDept);
+    if (tStatus) p.set('status', tStatus);
+    api.get(`/api/admin/teachers?${p.toString()}`)
+      .then((r) => { if (!cancelled) setServerTeachers(Array.isArray(r) ? r : (r.teachers || [])); })
+      .catch(() => { if (!cancelled) setServerTeachers(null); });
+    return () => { cancelled = true; };
+  }, [tSearch, tDept, tStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+  const shownTeachers = serverTeachers || data.teachers;
+  /* Phase 7 (G-03): the deactivation / reassign-future panel state —
+     { teacher, counts:{lectures, timetableEntries}, mode }. */
+  const [futurePanel, setFuturePanel] = useState(null);
+  const [reassignTarget, setReassignTarget] = useState('');
+  /* Phase 7 (G-07): per-teacher activity (audit) panel state. */
+  const [activity, setActivity] = useState(null); // { teacher, rows }
 
   async function resetPassword(t) {
     const pw = (newPw[t.teacherId] || '').trim();
@@ -208,35 +285,176 @@ function TeacherManagement({ data, refresh }) {
     } catch (ex) { setErr(ex.message); }
   }
 
-  async function setActive(t, active) {
-    if (!active && !window.confirm(`Deactivate teacher "${t.name}" (${t.teacherId})?\n\nHe/she will be logged out everywhere and cannot log in until reactivated. Past lectures stay in the reports.`)) return;
+  function fmtCounts(r) {
+    if (!r) return { lectures: 0, entries: 0 };
+    const c = r.counts || r;
+    return {
+      lectures: c.lectures ?? c.futureLectures ?? c.lectureCount ?? 0,
+      entries: c.timetableEntries ?? c.entries ?? c.timetable ?? c.timetableCount ?? 0,
+    };
+  }
+  function fmtReassigned(r) {
+    if (!r) return '';
+    const c = r.counts || r;
+    const lectures = c.reassignedLectures ?? r.reassignedLectures ?? r.lectures ?? 0;
+    const entries = c.reassignedTimetableEntries ?? c.reassignedEntries ?? r.reassignedEntries ?? r.timetableEntries ?? 0;
+    const skipped = c.skipped ?? r.skipped ?? 0;
+    return `${lectures} future lecture(s) and ${entries} timetable entr${entries === 1 ? 'y' : 'ies'} reassigned, ${skipped} skipped.`;
+  }
+
+  /* Deactivation first asks the server what future work points at
+     this teacher, then shows the counts in a panel where the Admin
+     can reassign that future work before/alongside deactivating. */
+  async function startDeactivate(t) {
+    setMsg(''); setErr('');
+    try {
+      const r = await api.get(`/api/teachers/${t.teacherId}/future-counts`);
+      const counts = fmtCounts(r);
+      if (!window.confirm(`Deactivate teacher "${t.name}" (${t.teacherId})?\n\n${counts.lectures} future lectures and ${counts.entries} timetable entries are assigned to this teacher.\n\nHe/she will be logged out everywhere and cannot log in until reactivated. Past lectures stay in the reports.`)) return;
+      setReassignTarget('');
+      setFuturePanel({ teacher: t, counts, mode: 'deactivate' });
+    } catch (ex) { setErr(ex.message); }
+  }
+  async function startReassign(t) {
+    setMsg(''); setErr('');
+    try {
+      const r = await api.get(`/api/teachers/${t.teacherId}/future-counts`);
+      setReassignTarget('');
+      setFuturePanel({ teacher: t, counts: fmtCounts(r), mode: 'reassign' });
+    } catch (ex) { setErr(ex.message); }
+  }
+  async function doReassignFuture() {
+    const t = futurePanel.teacher;
+    if (!reassignTarget) { setErr('Choose the teacher who takes over the future lectures and timetable entries first.'); return; }
+    setMsg(''); setErr('');
+    try {
+      const r = await api.post(`/api/teachers/${t.teacherId}/reassign-future`, { toTeacherId: reassignTarget });
+      return r;
+    } catch (ex) { setErr(ex.message); return null; }
+  }
+  async function panelReassignOnly() {
+    const r = await doReassignFuture();
+    if (!r) return;
+    setMsg(`Future work of "${futurePanel.teacher.name}" moved — ${fmtReassigned(r)}`);
+    setFuturePanel(null);
+    refresh();
+  }
+  async function panelReassignAndDeactivate() {
+    const r = await doReassignFuture();
+    if (!r) return;
+    const note = fmtReassigned(r);
+    await doSetActive(futurePanel.teacher, false, note);
+    setFuturePanel(null);
+  }
+  async function panelDeactivateOnly() {
+    await doSetActive(futurePanel.teacher, false, '');
+    setFuturePanel(null);
+  }
+  async function doSetActive(t, active, extraNote = '') {
     setMsg(''); setErr('');
     try {
       await api.put(`/api/teachers/${t.teacherId}`, { active });
-      setMsg(active ? `Teacher "${t.name}" reactivated.` : `Teacher "${t.name}" deactivated — all his/her sessions were closed.`);
+      setMsg(`${active ? `Teacher "${t.name}" reactivated.` : `Teacher "${t.name}" deactivated — all his/her sessions were closed.`}${extraNote ? ` ${extraNote}` : ''}`);
       refresh();
+    } catch (ex) { setErr(ex.message); }
+  }
+  async function setActive(t, active) {
+    if (!active) { startDeactivate(t); return; }
+    doSetActive(t, true);
+  }
+
+  /* Phase 7 (G-07): a teacher's audit trail. The audit endpoint's
+     `actor` parameter matches actorId exactly. */
+  async function showActivity(t) {
+    setErr('');
+    try {
+      const r = await api.get(`/api/audit?actor=${encodeURIComponent(t.teacherId)}`);
+      setActivity({ teacher: t, rows: r.audit || [] });
     } catch (ex) { setErr(ex.message); }
   }
 
-  async function removeTeacher(t) {
-    if (!window.confirm(`Remove teacher "${t.name}" (${t.teacherId})?\n\nHe/she will no longer be able to log in. Past lectures already recorded under his/her name stay in the reports.`)) return;
-    setMsg(''); setErr('');
-    try {
-      await api.del(`/api/teachers/${t.teacherId}`);
-      setMsg(`Teacher "${t.name}" removed.`);
-      refresh();
-    } catch (ex) { setErr(ex.message); }
-  }
+  const auditChange = (a) => (a.oldStatus ? `${a.oldStatus} → ${a.newStatus}` : a.count ? `${a.count} student(s)` : a.decision || (Array.isArray(a.changes) && a.changes.length ? a.changes.join('; ') : '—'));
 
   return (
     <div className="card">
-      <h3>Manage Teachers — {data.teachers.length}</h3>
-      <p className="muted">Add a new teacher from the <b>Register</b> tab. Here you manage each teacher's <b>assigned classes</b> and <b>permissions</b>, reset passwords, deactivate/reactivate accounts, or remove a teacher.</p>
+      <h3>Manage Teachers — {shownTeachers.length}</h3>
+      <p className="muted">Add a new teacher from the <b>Register</b> tab. Here you manage each teacher's <b>assigned classes</b> and <b>permissions</b>, reset passwords, reassign future work, view activity, or deactivate/reactivate accounts. Teachers are never deleted — deactivation keeps their history.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
+      <div className="row no-print" style={{ alignItems: 'end', marginBottom: 10 }}>
+        <div><label>Search teachers</label>
+          <input value={tSearch} onChange={(e) => setTSearch(e.target.value)} placeholder="Name or teacher ID…" /></div>
+        <div><label>Department</label>
+          <select value={tDept} onChange={(e) => setTDept(e.target.value)}>
+            <option value="">All Departments</option>
+            {academicLists(data).departments.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select></div>
+        <div><label>Status</label>
+          <select value={tStatus} onChange={(e) => setTStatus(e.target.value)}>
+            <option value="">All</option>
+            <option value="active">Active</option>
+            <option value="inactive">Inactive</option>
+          </select></div>
+      </div>
+      {futurePanel && (
+        <div style={{ background: 'var(--panel2, #f6f8fb)', border: '1px solid var(--line, #dde3ec)', borderRadius: 10, padding: 12, margin: '6px 0 12px' }}>
+          <b>{futurePanel.mode === 'deactivate' ? 'Deactivate' : 'Reassign future work'} — {futurePanel.teacher.name} ({futurePanel.teacher.teacherId})</b>
+          <p className="muted" style={{ margin: '4px 0 8px' }}>
+            {futurePanel.counts.lectures} future lectures and {futurePanel.counts.entries} timetable entries are assigned to this teacher.
+            {futurePanel.counts.lectures + futurePanel.counts.entries > 0
+              ? ' Choose another teacher to take them over, or continue without reassigning (they stay assigned to this teacher).'
+              : ' Nothing needs reassigning.'}
+          </p>
+          {futurePanel.counts.lectures + futurePanel.counts.entries > 0 && (
+            <div className="row" style={{ alignItems: 'end' }}>
+              <div><label>Reassign future work to</label>
+                <select value={reassignTarget} onChange={(e) => setReassignTarget(e.target.value)}>
+                  <option value="">Select a teacher…</option>
+                  {data.teachers.filter((x) => x.teacherId !== futurePanel.teacher.teacherId && x.active !== false).map((x) => (
+                    <option key={x.teacherId} value={x.teacherId}>{x.name} ({x.teacherId})</option>
+                  ))}
+                </select></div>
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }}>
+            {futurePanel.counts.lectures + futurePanel.counts.entries > 0 && (
+              <button className="btn small amber" onClick={futurePanel.mode === 'deactivate' ? panelReassignAndDeactivate : panelReassignOnly}>
+                {futurePanel.mode === 'deactivate' ? 'Reassign & Deactivate' : 'Reassign future work'}
+              </button>
+            )}
+            {futurePanel.mode === 'deactivate' && (
+              <button className="btn small red" onClick={panelDeactivateOnly}>Deactivate without reassigning</button>
+            )}
+            <button className="btn small ghost" onClick={() => setFuturePanel(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {activity && (
+        <div style={{ background: 'var(--panel2, #f6f8fb)', border: '1px solid var(--line, #dde3ec)', borderRadius: 10, padding: 12, margin: '6px 0 12px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <b>Activity — {activity.teacher.name} ({activity.teacher.teacherId})</b>
+            <button className="btn small ghost" onClick={() => setActivity(null)}>Close</button>
+          </div>
+          {activity.rows.length === 0
+            ? <p className="muted" style={{ marginTop: 8 }}>No recorded activity for this teacher yet.</p>
+            : (
+              <div className="tbl-wrap" style={{ marginTop: 8 }}>
+                <table><thead><tr><th>When</th><th>Action</th><th>Change</th><th>Reason</th></tr></thead>
+                  <tbody>{activity.rows.map((a) => (
+                    <tr key={a.id}>
+                      <td style={{ whiteSpace: 'nowrap' }}>{new Date(a.at).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</td>
+                      <td>{a.type}</td>
+                      <td>{auditChange(a)}</td>
+                      <td>{a.reason || '—'}</td>
+                    </tr>))}
+                  </tbody></table>
+              </div>
+            )}
+        </div>
+      )}
       <div className="tbl-wrap">
       <table><thead><tr><th>Teacher</th><th>Teacher ID</th><th>Home Department</th><th>Shift</th><th>Status</th><th>Last Login</th><th>Reset Password</th><th>Actions</th></tr></thead>
-        <tbody>{data.teachers.map((t) => (
+        <tbody>{shownTeachers.map((t) => (
           <React.Fragment key={t.teacherId}>
           <tr>
             <td><b>{t.name}</b></td><td>{t.teacherId}</td><td>{t.department}</td><td>{t.shift}</td>
@@ -252,10 +470,11 @@ function TeacherManagement({ data, refresh }) {
             <td>
               <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button className="btn small" onClick={() => setOpenId(openId === t.teacherId ? '' : t.teacherId)}>{openId === t.teacherId ? 'Close' : 'Classes & Permissions'}</button>
+                <button className="btn small" onClick={() => startReassign(t)}>Reassign future…</button>
+                <button className="btn small" onClick={() => showActivity(t)}>Activity</button>
                 {t.active === false
                   ? <button className="btn small amber" onClick={() => setActive(t, true)}>Reactivate</button>
                   : <button className="btn small" onClick={() => setActive(t, false)}>Deactivate</button>}
-                <button className="btn small red" onClick={() => removeTeacher(t)}>Remove</button>
               </span>
             </td>
           </tr>
@@ -265,7 +484,7 @@ function TeacherManagement({ data, refresh }) {
           </React.Fragment>))}
         </tbody></table>
       </div>
-      {data.teachers.length === 0 && <p className="muted">No teachers registered yet.</p>}
+      {shownTeachers.length === 0 && <p className="muted">{data.teachers.length === 0 ? 'No teachers registered yet.' : 'No teachers match these filters.'}</p>}
     </div>
   );
 }
@@ -451,6 +670,24 @@ function AcademicStructure({ data, refresh }) {
   }
   async function setActive(r, active) {
     setMsg(''); setErr('');
+    /* Phase 7 (G-04): BEFORE deactivating, fetch the dependency
+       counts and confirm with them named — history is always kept,
+       but the Admin sees the impact first. Applies to every kind,
+       subjects included. */
+    if (!active) {
+      try {
+        const depRes = await api.get(`/api/academic/${kind}/${r.id}/dependencies`);
+        const deps = depRes.dependencies || depRes || {};
+        const nStudents = deps.students ?? deps.studentCount ?? 0;
+        const nLectures = deps.lectures ?? deps.lectureCount ?? 0;
+        const extra = Object.entries(deps)
+          .filter(([k, v]) => !['students', 'studentCount', 'lectures', 'lectureCount'].includes(k) && typeof v === 'number' && v > 0)
+          .map(([k, v]) => `${v} ${k}`);
+        const kindLabel = { departments: 'department', programmes: 'programme', sessions: 'session', semesters: 'semester', subjects: 'subject' }[kind] || 'record';
+        const detail = [`${nStudents} students`, `${nLectures} lectures`, ...extra].join(' and ');
+        if (!window.confirm(`This ${kindLabel} has ${detail} on record. Deactivate anyway? History is kept.`)) return;
+      } catch (ex) { setErr(ex.message); return; }
+    }
     try {
       const res = await api.post(`/api/academic/${kind}/${r.id}/${active ? 'reactivate' : 'deactivate'}`, {});
       const deps = res.dependencies && Object.keys(res.dependencies).length
@@ -548,6 +785,54 @@ function AcademicStructure({ data, refresh }) {
   );
 }
 
+/* Phase 7 (G-09): System Health — the storage endpoint's view of the
+   database: mode, legacy flag, document vs collection counts, the
+   storage-migration stamp and the demo-reset state. Read-only. */
+function SystemHealthCard() {
+  const [info, setInfo] = useState(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function load() {
+    setBusy(true); setErr('');
+    try { setInfo(await api.get('/api/admin/storage')); }
+    catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+  useEffect(() => { load(); }, []);
+  const countsRows = (obj) => {
+    if (!obj || typeof obj !== 'object') return [];
+    return Object.entries(obj).filter(([, v]) => typeof v === 'number' || typeof v === 'string');
+  };
+  const mig = info && info.storageMigration ? info.storageMigration : null;
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>System Health</h3>
+      <p className="muted">How the data is stored right now — the hybrid document/collection layout and the storage migration state. Read-only.</p>
+      {err && <div className="error">{err}</div>}
+      {!info && !err && <p className="muted">Loading…</p>}
+      {info && (
+        <table><tbody>
+          <tr><td style={{ width: 220 }}><b>Database mode</b></td><td>{String(info.mode ?? info.dbMode ?? info.storageMode ?? '—')}</td></tr>
+          <tr><td><b>Legacy storage</b></td><td>{info.legacy ? 'Yes — reading the legacy document arrays' : 'No'}</td></tr>
+          <tr><td><b>Demo reset</b></td><td>{info.demoReset ? 'Enabled' : 'Disabled'}</td></tr>
+          <tr><td><b>Storage migration</b></td><td>{mig ? <>{mig.verified ? 'Verified' : 'Not verified'}{mig.at ? ` • ${String(mig.at).slice(0, 16).replace('T', ' ')}` : ''}</> : '—'}</td></tr>
+          {countsRows(info.documentCounts || info.document).map(([k, v]) => (
+            <tr key={`doc-${k}`}><td><b>Document — {k}</b></td><td>{v}</td></tr>
+          ))}
+          {countsRows(info.collectionCounts || info.collections).map(([k, v]) => (
+            <tr key={`col-${k}`}><td><b>Collection — {k}</b></td><td>{v}</td></tr>
+          ))}
+          {info.documentCount != null && <tr><td><b>Document records</b></td><td>{info.documentCount}</td></tr>}
+          {info.collectionCount != null && <tr><td><b>Collection records</b></td><td>{info.collectionCount}</td></tr>}
+        </tbody></table>
+      )}
+      <div style={{ marginTop: 10 }}>
+        <button className="btn small ghost" onClick={load} disabled={busy}>{busy ? 'Refreshing…' : '↻ Refresh'}</button>
+      </div>
+    </div>
+  );
+}
+
 /* Settings: own password + defaulter threshold + demo-data reset + audit log.
    GAP-013: the Reset Demo Data card only exists when the server says
    the demo reset is enabled (non-production). In production the
@@ -570,6 +855,7 @@ function Settings({ onReset, msg, data, refresh }) {
       )}
       {msg && <div className="success">{msg}</div>}
       <ThresholdSetting />
+      <SystemHealthCard />
       <AnnouncementCard />
       <AcademicStructure data={data} refresh={refresh} />
       <ChangePassword />
@@ -588,6 +874,78 @@ function Settings({ onReset, msg, data, refresh }) {
    Super Admin only. Every rule — end after start, teacher / class
    conflicts, duplicates, inactive teacher or subject — is enforced by
    the server, and its error message is shown as-is. */
+/* Phase 7 (G-01): Holidays — Admin-managed college holidays. Adding
+   one can auto-cancel that date's scheduled lectures (the server
+   reports how many); deactivating a holiday keeps it on record.
+   Admin only — this card renders inside the Timetable screen. */
+function HolidaysCard() {
+  const [holidays, setHolidays] = useState(null);
+  const [form, setForm] = useState({ date: '', name: '' });
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function load() {
+    try { const r = await api.get('/api/holidays'); setHolidays(Array.isArray(r) ? r : (r.holidays || [])); }
+    catch (ex) { setErr(ex.message); setHolidays([]); }
+  }
+  useEffect(() => { load(); }, []);
+  async function add(e) {
+    e.preventDefault();
+    setMsg(''); setErr(''); setBusy(true);
+    try {
+      const r = await api.post('/api/holidays', { date: form.date, name: form.name.trim() });
+      const auto = r.autoCancelled != null ? r.autoCancelled : (r.generation && r.generation.cancelled) || 0;
+      setMsg(`Holiday "${form.name.trim()}" added for ${form.date}.${auto ? ` ${auto} scheduled lecture(s) were auto-cancelled.` : ''}`);
+      setForm({ date: '', name: '' });
+      load();
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+  async function setHolidayActive(h, active) {
+    setMsg(''); setErr('');
+    try {
+      await api.put(`/api/holidays/${h.id}`, { active });
+      setMsg(`Holiday "${h.name}" ${active ? 'reactivated' : 'deactivated'}.`);
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>Holidays</h3>
+      <p className="muted">College holidays — no lectures are generated on a holiday, and adding one auto-cancels that date's still-scheduled lectures (lectures already held are never touched).</p>
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
+      <form onSubmit={add}>
+        <div className="row" style={{ alignItems: 'end' }}>
+          <div style={{ maxWidth: 220 }}><label>Date</label>
+            <input type="date" value={form.date} onChange={(e) => setForm((f) => ({ ...f, date: e.target.value }))} required /></div>
+          <div><label>Holiday name</label>
+            <input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="e.g. Eid-ul-Fitr" required /></div>
+          <div style={{ flex: '0 0 auto' }}>
+            <button className="btn amber" disabled={busy}>{busy ? 'Adding…' : 'Add Holiday'}</button>
+          </div>
+        </div>
+      </form>
+      {holidays === null ? <p className="muted" style={{ marginTop: 10 }}>Loading…</p> : (
+        <div className="tbl-wrap" style={{ marginTop: 12 }}>
+          <table><thead><tr><th>Date</th><th>Holiday</th><th>Status</th><th></th></tr></thead>
+            <tbody>{holidays.map((h) => (
+              <tr key={h.id} style={h.active === false ? { opacity: 0.6 } : {}}>
+                <td style={{ whiteSpace: 'nowrap' }}>{h.date}</td>
+                <td>{h.name}</td>
+                <td>{h.active === false ? <span className="chip none">Inactive</span> : <span className="chip present">Active</span>}</td>
+                <td>{h.active === false
+                  ? <button type="button" className="btn small green" onClick={() => setHolidayActive(h, true)}>Reactivate</button>
+                  : <button type="button" className="btn small red" onClick={() => setHolidayActive(h, false)}>Deactivate</button>}</td>
+              </tr>))}
+            </tbody></table>
+        </div>
+      )}
+      {holidays && holidays.length === 0 && <p className="muted">No holidays recorded yet.</p>}
+    </div>
+  );
+}
+
 const TT_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 const ttPlusDays = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
@@ -685,6 +1043,7 @@ function TimetableManager({ data }) {
 
   if (entries === null && !err) return <div className="card">Loading…</div>;
   return (
+    <>
     <div className="card">
       <h3>Timetable</h3>
       <p className="muted">The weekly class schedule. Saving an entry generates its lectures for the next 30 days (re-saving never duplicates a lecture, and a lecture that has been held is never changed). Teachers open each generated lecture from <b>My Lectures</b> when the class starts. A teacher or a class cannot be double-booked — conflicts are refused by the server.</p>
@@ -786,7 +1145,7 @@ function TimetableManager({ data }) {
               : null);
           if (shown === null) return <p className="muted" style={{ marginTop: 8 }}>{gridMode === 'teacher' ? 'Select a teacher to see his weekly timetable.' : 'Select the full class (department, programme, session, semester, shift) to see its weekly timetable.'}</p>;
           if (shown.length === 0) return <p className="muted" style={{ marginTop: 8 }}>No timetable entries yet — add the first entry below.</p>;
-          const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+          const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
           const times = [...new Set(shown.map((e) => e.startTime))].sort();
           return (
             <div className="tbl-wrap" style={{ marginTop: 8 }}>
@@ -839,6 +1198,8 @@ function TimetableManager({ data }) {
       </div>
       {(entries || []).length === 0 && <p className="muted">No timetable entries yet. Add the first entry above — its lectures for the next 30 days are generated automatically.</p>}
     </div>
+    <HolidaysCard />
+    </>
   );
 }
 
@@ -869,11 +1230,11 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'scanner' && <AdminScanner data={data} />}
       {tab === 'teachers' && <TeacherManagement data={data} refresh={refresh} />}
       {tab === 'register' && <Register data={data} refresh={refresh} role="admin" preset={preset} />}
-      {tab === 'lectures' && <LecturesView />}
+      {tab === 'lectures' && <LecturesView data={data} />}
       {tab === 'timetable' && <TimetableManager data={data} />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
       {tab === 'reports' && <ReportsCenter data={data} />}
-      {tab === 'leaves' && <Leaves approverName="Super Admin" isAdmin />}
+      {tab === 'leaves' && <Leaves approverName="Super Admin" isAdmin data={data} />}
       {tab === 'settings' && <Settings onReset={resetDemo} msg={msg} data={data} refresh={refresh} />}
     </div>
   );

@@ -58,6 +58,70 @@ const TYPES = {
     pctColumn: 11,
     widths: [11, 18, 15, 9, 8, 7, 7, 6, 7, 6, 10, 9],
   },
+  /* Phase 7 (G-18): the remaining six Reports Center views. `daily`
+     is the detailed row set for the queried (single-day) range;
+     subjectwise / departmentwise are grouped here from the detailed
+     rows; teacherwise / monthly / semester come from the server
+     aggregates of the same runReportQuery result (semester from the
+     Phase 7 semesterWise aggregate — the LECTURE's semester). */
+  daily: {
+    title: 'Daily Attendance Report',
+    headers: ['College Roll No.', 'Student Name', 'Department', 'Session', 'Semester', 'Shift', 'Subject', 'Teacher', 'Lecture Date', 'Status'],
+    pctColumn: -1,
+    widths: [11, 18, 15, 9, 8, 7, 16, 14, 10, 9],
+  },
+  subjectwise: {
+    title: 'Subject-wise Attendance Report',
+    headers: ['Subject', 'Department', 'Lectures', 'Present', 'Late', 'Absent', 'Leave', 'Not Marked', 'Eligible', 'Attendance %'],
+    pctColumn: 9,
+    widths: [18, 15, 8, 7, 6, 7, 6, 9, 8, 9],
+  },
+  departmentwise: {
+    title: 'Department-wise Attendance Report',
+    headers: ['Department', 'Lectures', 'Present', 'Late', 'Absent', 'Leave', 'Not Marked', 'Eligible', 'Attendance %'],
+    pctColumn: 8,
+    widths: [18, 8, 7, 6, 7, 6, 9, 8, 9],
+  },
+  teacherwise: {
+    title: 'Teacher-wise Attendance Report',
+    headers: ['Teacher', 'Lectures', 'Present', 'Late', 'Absent', 'Leave', 'Eligible', 'Attendance %'],
+    pctColumn: 7,
+    widths: [18, 8, 7, 6, 7, 6, 8, 9],
+  },
+  monthly: {
+    title: 'Monthly Attendance Report',
+    headers: ['Month', 'Lectures', 'Present', 'Late', 'Absent', 'Leave', 'Not Marked', 'Eligible', 'Attendance %'],
+    pctColumn: 8,
+    widths: [10, 8, 7, 6, 7, 6, 9, 8, 9],
+  },
+  semester: {
+    title: 'Semester-wise Attendance Report',
+    headers: ['Semester', 'Lectures', 'Present', 'Late', 'Absent', 'Leave', 'Not Marked', 'Eligible', 'Attendance %'],
+    pctColumn: 8,
+    widths: [10, 8, 7, 6, 7, 6, 9, 8, 9],
+  },
+};
+
+/* Group detailed rows by a key into aggregate rows (Phase 7, G-18). */
+function groupRows(rows, keyOf, labelOf) {
+  const map = new Map();
+  rows.forEach((r) => {
+    const k = keyOf(r);
+    if (!map.has(k)) map.set(k, { label: labelOf(r), first: r, lectureIds: new Set(), present: 0, late: 0, absent: 0, leave: 0, notMarked: 0, eligible: 0 });
+    const e = map.get(k);
+    e.lectureIds.add(r.lectureId);
+    e.eligible++;
+    if (r.status === 'Present') e.present++;
+    else if (r.status === 'Late') e.late++;
+    else if (r.status === 'Absent') e.absent++;
+    else if (r.status === 'Leave') e.leave++;
+    else e.notMarked++;
+  });
+  return [...map.values()].sort((a, b) => String(a.label).localeCompare(String(b.label)));
+}
+const aggPct = (e, policy) => {
+  const attended = e.present + (!policy || policy.lateCountsAsAttended !== false ? e.late : 0);
+  return e.eligible ? Math.round((attended / e.eligible) * 1000) / 10 : 0;
 };
 
 function summaryRow(s) {
@@ -70,12 +134,27 @@ function prepareExport(db, type, filters = {}, actorTeacherId = null) {
   if (!spec) return null;
   const result = runReportQuery(db, filters, actorTeacherId);
   let rows;
-  if (type === 'detailed') {
-    rows = result.lectures.map((r) => [r.collegeRoll, r.studentName, r.department, r.session, r.semester, r.shift, r.subject, r.teacherName, r.date, r.status]);
+  const detailedRow = (r) => [r.collegeRoll, r.studentName, r.department, r.session, r.semester, r.shift, r.subject, r.teacherName, r.date, r.status];
+  if (type === 'detailed' || type === 'daily') {
+    rows = result.lectures.map(detailedRow);
   } else if (type === 'summary') {
     rows = result.summary.map(summaryRow);
-  } else {
+  } else if (type === 'defaulters') {
     rows = result.summary.filter((s) => s.eligible > 0 && s.percentage < result.threshold).map(summaryRow);
+  } else if (type === 'subjectwise') {
+    rows = groupRows(result.allRows, (r) => `${r.subject}|${r.department}`, (r) => r.subject)
+      .map((e) => [e.label, e.first.department || '', e.lectureIds.size, e.present, e.late, e.absent, e.leave, e.notMarked, e.eligible, aggPct(e, result.policy)]);
+  } else if (type === 'departmentwise') {
+    rows = groupRows(result.allRows, (r) => r.department, (r) => r.department)
+      .map((e) => [e.label, e.lectureIds.size, e.present, e.late, e.absent, e.leave, e.notMarked, e.eligible, aggPct(e, result.policy)]);
+  } else if (type === 'teacherwise') {
+    rows = result.teacherWise.map((t) => [t.teacherName || t.teacherId, t.lectures, t.present, t.late, t.absent, t.leave, t.eligible, t.percentage]);
+  } else if (type === 'monthly') {
+    rows = result.monthly.map((m) => [m.month, m.lectures, m.present, m.late, m.absent, m.leave, m.notMarked, m.eligible, m.percentage]);
+  } else if (type === 'semester') {
+    rows = (result.semesterWise || []).map((m) => [m.semester, m.lectures, m.present, m.late, m.absent, m.leave, m.notMarked, m.eligible, m.percentage]);
+  } else {
+    return null;
   }
   const deptPart = String(filters.department || 'all').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'all';
   const fromPart = filters.from || 'start';

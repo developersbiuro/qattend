@@ -80,7 +80,7 @@ h1, h2, h3 { margin: 0 0 8px; color: var(--navy); }
 .grid { display: grid; gap: 14px; }
 .grid.stats { grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); }
 .grid.two { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }
-.stat { background: #fff; border: 1px solid var(--border); border-top: 3px solid var(--gold); border-radius: 16px; padding: 14px; text-align: center; box-shadow: var(--shadow); }
+.stat { background: #fff; border: 1px solid var(--border); border-top: 3px solid var(--teal); border-radius: 16px; padding: 14px; text-align: center; box-shadow: var(--shadow); }
 .stat .num { font-size: 26px; font-weight: 800; color: var(--navy); }
 .stat .lbl { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; }
 
@@ -104,6 +104,7 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 .chip.leave { background: #fef9c3; color: #a16207; }
 .chip.none { background: var(--light); color: var(--muted); }
 .chip.warn { background: #fee2e2; color: var(--red); }
+.chip.cancelled { background: #e5e7eb; color: #6b7280; }
 .muted { color: var(--muted); font-size: 13px; }
 
 /* Login */
@@ -184,6 +185,7 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
 .cal .day.absent { background: #fee2e2; }
 .cal .day.leave { background: #fef9c3; }
 .cal .day.mixed { background: #ffedd5; }
+.cal .day.cancelled { background: #e5e7eb; color: #6b7280; }
 .cal .day.empty { background: transparent; border: none; }
 .cal .day .n { font-weight: 700; }
 

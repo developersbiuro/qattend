@@ -99,7 +99,15 @@ function academicView(role) {
     sessions: act(a.sessions), semesters: act(a.semesters),
   };
 }
-const todayStr = () => new Date().toISOString().slice(0, 10);
+/* Phase 7 (G-13): ONE "today" for the whole server — the calendar
+   date in Asia/Karachi (the college's timezone), never UTC. Between
+   00:00–05:00 PKT the UTC date is still yesterday, which used to
+   shift leave appliedOn dates, overview/register defaults and
+   generation windows. True timestamps (createdAt, decidedAt, …)
+   remain ISO instants via new Date().toISOString() — only BUSINESS
+   dates go through this helper. 'en-CA' yields YYYY-MM-DD. */
+const pktDateFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit' });
+const todayStr = () => pktDateFmt.format(new Date());
 const inScope = (x, f) =>
   (!f.department || x.department === f.department) &&
   (!f.session || x.session === f.session) &&
@@ -173,8 +181,8 @@ const subjectTeacherIdOf = (b) => {
    write, name references must resolve to real records. Helpers
    return a field-naming error string, or null when the reference
    resolves. (References stay NAME-based for display/history — the
-   G-26 rename cascade in the resumed Phase 7 keeps them in step;
-   there is deliberately no ID-storage migration in this phase.) */
+   S18 rename cascade keeps them in step; there is deliberately no
+   ID-storage migration in this phase.) */
 function academicRecord(kind, name) {
   const needle = String(name || '').trim().toLowerCase();
   if (!needle) return null;
@@ -296,6 +304,11 @@ function safeStudent(s, { gcRoll = true } = {}) {
 const TEACHER_PERMISSION_DEFAULTS = {
   canRegisterStudents: true, canImportStudents: true, canReissueCards: true,
   canApproveLeaves: true, canViewReports: true, canCreateLectures: true,
+  /* Phase 7: canExportReports defaults FALSE for NEW teachers (the
+     permission normalizer). Existing teachers were migrated in
+     store.migrate to !!canViewReports, so their behaviour is
+     unchanged until the Super Admin sets the toggle explicitly. */
+  canExportReports: false,
 };
 function teacherPermissions(t) {
   return { ...TEACHER_PERMISSION_DEFAULTS, ...((t && t.permissions) || {}) };
@@ -334,6 +347,19 @@ function requireReportAccess(req, res) {
   if (!requireStaff(req, res)) return false;
   if (req.actor.role === 'teacher' && !actorCan(req, 'canViewReports')) {
     res.status(403).json({ ok: false, error: 'Report access is disabled for your account — contact the Super Admin.' });
+    return false;
+  }
+  return true;
+}
+
+/* Phase 7: export endpoints additionally require the dedicated
+   canExportReports toggle for teachers (viewing reports and
+   exporting them are separate grants). The Super Admin is never
+   toggled. Export HISTORY keeps the plain report-access rule. */
+function requireExportAccess(req, res) {
+  if (!requireReportAccess(req, res)) return false;
+  if (req.actor.role === 'teacher' && !actorCan(req, 'canExportReports')) {
+    res.status(403).json({ ok: false, error: 'Exporting reports is disabled for your account — contact the Super Admin.' });
     return false;
   }
   return true;
@@ -432,6 +458,17 @@ async function requireAuth(req, res, next) {
     return res.status(401).json({ ok: false, error: 'Session no longer valid — this account has been deactivated.' });
   }
   req.actor = { role: sess.role, id: sess.id, name: record.name || sess.name, record, token: sess.token };
+  /* Phase 7: a teacher flagged mustChangePassword (set on CREATE and
+     on Admin password reset) may do nothing with a session except
+     change the password, log out, or load the bootstrap — every
+     other protected route answers 403 until the flag clears. */
+  if (sess.role === 'teacher' && record.mustChangePassword === true) {
+    const p = String(req.originalUrl || req.url || '').split('?')[0];
+    const exempt = /\/(?:auth\/change-password|auth\/logout|bootstrap)\/?$/.test(p);
+    if (!exempt) {
+      return res.status(403).json({ ok: false, error: 'Password change required', mustChangePassword: true });
+    }
+  }
   next();
 }
 
@@ -789,6 +826,10 @@ app.post('/api/auth/change-password', async (req, res) => {
   }
   if (a.role === 'student') a.record.passwordHash = hashPassword(newPassword);
   else a.record.password = hashPassword(newPassword);
+  /* Phase 7: a successful self-service change clears the teacher's
+     mustChangePassword flag (the audited password-change below is
+     unchanged). */
+  if (a.role === 'teacher' && a.record.mustChangePassword) a.record.mustChangePassword = false;
   store.persist();
   // The password change (main document) and the invalidation of the
   // user's other sessions (sessions collection) must both be durable
@@ -839,6 +880,30 @@ app.get('/api/bootstrap', (req, res) => {
 
 /* --------------------------- Registration --------------------------- */
 
+/* Phase 7: staff student list with server-side filters — search
+   (name / College Roll substring), department, session, shift and
+   status (active / inactive / all; default active+inactive = all
+   records, matching the register table). Teacher callers are
+   scope-filtered and never receive GC Rolls, exactly like their
+   bootstrap view. */
+app.get('/api/students', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const q = req.query || {};
+  let list = db().students;
+  if (req.actor.role === 'teacher') list = list.filter((s) => studentScopeAssigned(req.actor.record, s));
+  if (q.search) {
+    const needle = String(q.search).toLowerCase();
+    list = list.filter((s) => String(s.name || '').toLowerCase().includes(needle) || String(s.collegeRoll || '').toLowerCase().includes(needle));
+  }
+  if (q.department) list = list.filter((s) => s.department === String(q.department));
+  if (q.session) list = list.filter((s) => s.session === String(q.session));
+  if (q.shift) list = list.filter((s) => s.shift === String(q.shift));
+  if (q.status === 'active') list = list.filter((s) => s.active !== false);
+  else if (q.status === 'inactive') list = list.filter((s) => s.active === false);
+  const forTeacher = req.actor.role === 'teacher';
+  res.json({ ok: true, students: list.map((s) => safeStudent(s, { gcRoll: !forTeacher })) });
+});
+
 app.post('/api/students', async (req, res) => {
   if (!requireStaff(req, res)) return;
   const b = req.body || {};
@@ -873,6 +938,14 @@ app.post('/api/students', async (req, res) => {
        student sets one through first-time activation (GAP-001). */
     authStatus: 'unactivated',
     passwordHash: null,
+    /* Phase 7: enrollment history (lite) opens with the registration
+       entry, and the card history with the first issue (version 1). */
+    enrollmentHistory: [{
+      at: new Date().toISOString(), from: null,
+      to: { department: String(b.department).trim(), program: String(b.program || '').trim() || 'BS-IT', semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th', session: String(b.session).trim(), shift: String(b.shift).trim() },
+      actorId: req.actor.id, actorName: req.actor.name, source: 'register',
+    }],
+    cardHistory: [{ kind: 'issue', version: 1, at: new Date().toISOString(), byId: req.actor.id, byName: req.actor.name, reason: 'Initial issue' }],
   };
   /* Phase 6 cascade: the effective department/programme/semester
      (after defaults) must be a possible combination. */
@@ -946,6 +1019,12 @@ app.post('/api/students/bulk', async (req, res) => {
       cardVersion: 1,
       authStatus: 'unactivated',
       passwordHash: null,
+      enrollmentHistory: [{
+        at: new Date().toISOString(), from: null,
+        to: { department: String(b.department).trim(), program: String(b.program || '').trim() || 'BS-IT', semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th', session: String(b.session).trim(), shift: String(b.shift).trim() },
+        actorId: req.actor.id, actorName: req.actor.name, source: 'register',
+      }],
+      cardHistory: [{ kind: 'issue', version: 1, at: new Date().toISOString(), byId: req.actor.id, byName: req.actor.name, reason: 'Initial issue' }],
     };
     /* Phase 6 cascade: an impossible department/programme/semester
        combination is a per-row rejection, like a duplicate. */
@@ -1018,7 +1097,18 @@ app.post('/api/classes/promote-semester', ah(async (req, res) => {
   const targets = db().students.filter((s) => s.active !== false &&
     s.department === department && s.program === programme && s.session === session &&
     s.shift === shift && (s.semester || '7th') === fromSemester);
-  for (const s of targets) s.semester = toSemester;
+  for (const s of targets) {
+    /* Phase 7: every promoted student gains an enrollment-history
+       entry (the semester change is an enrollment event). */
+    if (!Array.isArray(s.enrollmentHistory)) s.enrollmentHistory = [];
+    s.enrollmentHistory.push({
+      at: new Date().toISOString(),
+      from: { department: s.department, program: s.program, semester: fromSemester, session: s.session, shift: s.shift },
+      to: { department: s.department, program: s.program, semester: toSemester, session: s.session, shift: s.shift },
+      actorId: req.actor.id, actorName: req.actor.name, source: 'promotion',
+    });
+    s.semester = toSemester;
+  }
   await addAudit({
     type: 'class-semester-promotion', ...auditActor(req), count: targets.length,
     reason: `Class promoted ${fromSemester} → ${toSemester}: ${department} / ${programme} / ${session} / ${shift} — ${targets.length} active student(s)`,
@@ -1135,10 +1225,16 @@ app.post('/api/students/:id/reissue-card', ah(async (req, res) => {
   }
   st.cardVersion = (st.cardVersion || 1) + 1;
   st.cardReissuedAt = new Date().toISOString();
+  /* Phase 7 (G-20): the reissue is recorded on the student's card
+     history with the reason SUPPLIED by the caller (a sensible
+     default when none is given). */
+  const reissueReason = String((req.body && req.body.reason) || '').trim() || 'Reissue requested';
+  if (!Array.isArray(st.cardHistory)) st.cardHistory = [];
+  st.cardHistory.push({ kind: 'reissue', version: st.cardVersion, at: st.cardReissuedAt, byId: req.actor.id, byName: req.actor.name, reason: reissueReason });
   await addAudit({
     type: 'card-reissue', ...auditActor(req),
     studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
-    reason: `Card reissued (version ${st.cardVersion})`,
+    reason: `Card reissued (version ${st.cardVersion}): ${reissueReason}`,
   });
   store.persist();
   res.json({ ok: true, student: safeStudent(st), cardVersion: st.cardVersion });
@@ -1198,6 +1294,9 @@ app.post('/api/teachers', ah(async (req, res) => {
     password: hashPassword(String(b.password)),
     active: true,
     lastLogin: null,
+    /* Phase 7: a newly created teacher must set his own password at
+       first login (see the requireAuth guard). */
+    mustChangePassword: true,
     assignments,
     permissions: { ...TEACHER_PERMISSION_DEFAULTS, ...(b.permissions && typeof b.permissions === 'object' ? pickPermissions(b.permissions) : {}) },
   };
@@ -1294,21 +1393,26 @@ app.put('/api/teachers/:id', async (req, res) => {
 
 app.get('/api/admin/teachers', (req, res) => {
   if (!requireAdmin(req, res)) return;
-  res.json({ ok: true, teachers: db().teachers.map(({ password, ...t }) => t) });
+  /* Phase 7 filters: search (name / Teacher ID substring),
+     department (exact), status (active / inactive / all). */
+  const q = req.query || {};
+  let list = db().teachers;
+  if (q.search) {
+    const needle = String(q.search).toLowerCase();
+    list = list.filter((t) => String(t.name || '').toLowerCase().includes(needle) || String(t.teacherId || '').toLowerCase().includes(needle));
+  }
+  if (q.department) list = list.filter((t) => t.department === String(q.department));
+  if (q.status === 'active') list = list.filter((t) => t.active !== false);
+  else if (q.status === 'inactive') list = list.filter((t) => t.active === false);
+  res.json({ ok: true, teachers: list.map(({ password, ...t }) => t) });
 });
 
-app.delete('/api/teachers/:id', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
-  const t = db().teachers.find((x) => x.id === req.params.id || x.teacherId === req.params.id);
-  if (!t) return res.status(404).json({ ok: false, error: 'Teacher not found' });
-  db().teachers = db().teachers.filter((x) => x.teacherId !== t.teacherId);
-  store.persist();
-  // The teacher's sessions are stripped from the sessions collection,
-  // and the record deletion is flushed — both durable before we reply.
-  await sessions.removeForUser('teacher', t.teacherId);
-  await store.saveNow();
-  res.json({ ok: true, removed: { teacherId: t.teacherId, name: t.name } });
-});
+/* Phase 7 (G-11): there is deliberately NO teacher-delete route.
+   The old DELETE /api/teachers/:id permanently destroyed the record
+   (unaudited) and orphaned the teacher's lectures, timetable entries
+   and subject assignments. Deactivation (PUT {active:false}) is the
+   only removal path — the record, its history and its snapshots all
+   survive. DELETE requests therefore 404 like any unknown route. */
 
 app.post('/api/teachers/:id/reset-password', async (req, res) => {
   if (!requireAdmin(req, res)) return;
@@ -1317,6 +1421,9 @@ app.post('/api/teachers/:id/reset-password', async (req, res) => {
   const password = req.body && req.body.password;
   if (!password || !String(password).trim()) return res.status(400).json({ ok: false, error: 'New password is required' });
   t.password = hashPassword(String(password));
+  /* Phase 7: an Admin-set password is temporary — the teacher must
+     replace it with his own at next login. */
+  t.mustChangePassword = true;
   await addAudit({
     type: 'teacher-password-reset', ...auditActor(req),
     reason: `Teacher password reset by Super Admin: ${t.name} (${t.teacherId}) — all sessions signed out`,
@@ -1330,6 +1437,63 @@ app.post('/api/teachers/:id/reset-password', async (req, res) => {
   res.json({ ok: true, teacherId: t.teacherId });
 });
 
+/* ---------------- Phase 7: teacher reassignment (G-02/G-03) ------- */
+/* Scope coverage for reassignment uses the SAME rule as marking:
+   an assignment matching department+session+shift, whose subjects[]
+   (when non-empty) includes the lecture/entry subject. */
+const teacherCoversScope = (t, scope) => !!t && scopeAssigned(t, scope);
+const findTeacher = (id) => db().teachers.find((x) => x.id === id || x.teacherId === id);
+
+app.get('/api/teachers/:id/future-counts', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const t = findTeacher(req.params.id);
+  if (!t) return res.status(404).json({ ok: false, error: 'Teacher not found' });
+  const today = todayStr();
+  const lectures = (await records.listLectures())
+    .filter((l) => l.teacherId === t.teacherId && lectureStatus(l) === 'Scheduled' && l.date >= today).length;
+  const timetableEntries = timetableList()
+    .filter((e) => e.teacherId === t.teacherId && e.active !== false && (!e.effectiveTo || e.effectiveTo >= today)).length;
+  res.json({ ok: true, lectures, timetableEntries });
+}));
+
+app.post('/api/teachers/:id/reassign-future', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const from = findTeacher(req.params.id);
+  if (!from) return res.status(404).json({ ok: false, error: 'Teacher not found' });
+  const toId = String((req.body || {}).toTeacherId || '').trim();
+  const to = db().teachers.find((x) => x.teacherId === toId);
+  if (!to) return res.status(400).json({ ok: false, error: `Target teacher "${toId}" does not exist.` });
+  if (to.active === false) return res.status(400).json({ ok: false, error: `Teacher ${to.name} (${to.teacherId}) is deactivated and cannot receive lectures.` });
+  if (to.teacherId === from.teacherId) return res.status(400).json({ ok: false, error: 'Target teacher is the same teacher.' });
+  const today = todayStr();
+  let movedLectures = 0; let skippedLectures = 0;
+  for (const l of await records.listLectures()) {
+    if (l.teacherId !== from.teacherId || lectureStatus(l) !== 'Scheduled' || l.date < today) continue;
+    if (!teacherCoversScope(to, { department: l.department, session: l.session, shift: l.shift, subject: l.subject })) { skippedLectures++; continue; }
+    try {
+      await records.updateLecture(l.id, { teacherId: to.teacherId, teacherName: to.name });
+      movedLectures++;
+    } catch (err) {
+      if (err && err.code === 11000) skippedLectures++; // another lecture owns that key for the target
+      else throw err;
+    }
+  }
+  let movedEntries = 0; let skippedEntries = 0;
+  for (const e of timetableList()) {
+    if (e.teacherId !== from.teacherId || e.active === false || (e.effectiveTo && e.effectiveTo < today)) continue;
+    if (!teacherCoversScope(to, { department: e.department, session: e.session, shift: e.shift, subject: e.subject })) { skippedEntries++; continue; }
+    e.teacherId = to.teacherId; e.teacherName = to.name;
+    movedEntries++;
+  }
+  await addAudit({
+    type: 'teacher-reassign-future', ...auditActor(req),
+    reason: `Future work reassigned ${from.name} (${from.teacherId}) → ${to.name} (${to.teacherId}): ${movedLectures} lecture(s) + ${movedEntries} timetable entr(ies) moved; ${skippedLectures} lecture(s) + ${skippedEntries} entr(ies) skipped (target not assigned to their class/subject)`,
+    count: movedLectures + movedEntries,
+  });
+  store.persist();
+  res.json({ ok: true, movedLectures, movedEntries, skippedLectures, skippedEntries });
+}));
+
 app.post('/api/admin/reset-demo', async (req, res) => {
   /* GAP-013 (DP-4): in production this route does not exist — the
      gate runs BEFORE the admin check so the answer is a plain 404,
@@ -1341,6 +1505,12 @@ app.post('/api/admin/reset-demo', async (req, res) => {
   /* Phase 3: the record collections are reset to the seed's records
      too (a no-op in document mode, where the arrays ARE the store). */
   await records.replaceAll({ lectures: db().lectures, attendance: db().attendance, audit: db().audit });
+  /* Phase 7 sweep (G-17): the demo reset itself is a sensitive
+     write — it leaves one audit entry in the fresh data saying so. */
+  await addAudit({
+    type: 'demo-reset', actorRole: 'admin', actorId: adminRecord.id, actorName: adminRecord.name,
+    reason: 'Demo data reset to the original seed by the Super Admin',
+  });
   // The reset wipes ALL sessions (including the caller's) from the
   // sessions collection — then hands back a fresh token for the same
   // Super Admin so his console keeps working.
@@ -1379,6 +1549,10 @@ app.post('/api/subjects', ah(async (req, res) => {
   if (subRefErr) return res.status(400).json({ ok: false, error: subRefErr });
   const sub = { id: `SUB-${++db().counters.subject}`, name, department, code, programme, semester, session, active: true, teacherId: subjectTeacherIdOf(b) };
   db().subjects.push(sub);
+  /* Phase 7 (G-17): subject creation via this Register path is
+     audited as 'subject-create', consistent with the Academic
+     Structure path's 'academic-create'. */
+  await addAudit({ type: 'subject-create', ...auditActor(req), reason: `Subject created: ${name} (${department})` });
   store.persist();
   res.json({ ok: true, subject: sub });
 }));
@@ -1534,6 +1708,18 @@ function validateTimetable(b, selfId) {
   if (tClash) return { status: 409, error: `Teacher conflict — ${entry.teacherName} already has "${tClash.subject}" on ${entry.day} ${tClash.startTime}–${tClash.endTime} within that period.` };
   const cClash = overlapping.find((e) => e.department === entry.department && e.session === entry.session && e.shift === entry.shift && e.semester === entry.semester);
   if (cClash) return { status: 409, error: `Class conflict — this class already has "${cClash.subject}" on ${entry.day} ${cClash.startTime}–${cClash.endTime} within that period.` };
+  /* Phase 7 (G-21): room conflicts — the same non-empty room cannot
+     host two entries at the same time on the same day within
+     overlapping effective ranges (the `overlapping` set above is
+     already exactly that intersection). Entries with no room never
+     conflict on room. */
+  if (entry.room) {
+    const rClash = overlapping.find((e) => String(e.room || '').trim().toLowerCase() === entry.room.toLowerCase());
+    if (rClash) {
+      const rTeacher = db().teachers.find((t) => t.teacherId === rClash.teacherId);
+      return { status: 409, error: `Room conflict — Room ${entry.room} is already booked on ${entry.day} ${rClash.startTime}–${rClash.endTime} for "${rClash.subject}" (${rClash.department} / ${rClash.session} / ${rClash.shift}, teacher ${rTeacher ? rTeacher.name : rClash.teacherId}) within that period.` };
+    }
+  }
   return { entry };
 }
 
@@ -1546,9 +1732,18 @@ function validateTimetable(b, selfId) {
    refreshed when the entry's times/room/teacher change, and removed
    when it no longer matches the entry (day moved, range shrunk, entry
    deactivated) — it was never held, so nothing of record is lost. */
+/* Phase 7 (G-01): the Admin-managed holiday list (main document).
+   Generation skips active-holiday dates entirely. */
+function holidaysList() {
+  if (!Array.isArray(db().holidays)) db().holidays = [];
+  return db().holidays;
+}
+const activeHolidayDates = () => new Set(holidaysList().filter((h) => h.active !== false).map((h) => h.date));
+
 async function generateLecturesForEntry(entry) {
-  const result = { created: 0, updated: 0, removed: 0, skipped: 0, existing: 0, createdTomorrow: 0 };
+  const result = { created: 0, updated: 0, removed: 0, skipped: 0, existing: 0, createdTomorrow: 0, skippedHolidays: 0 };
   const today = todayStr();
+  const holidayDates = activeHolidayDates();
   const all = await records.listLectures();
   const attendance = await records.listAttendance();
   const attCount = new Map();
@@ -1561,8 +1756,15 @@ async function generateLecturesForEntry(entry) {
     const from = entry.effectiveFrom > today ? entry.effectiveFrom : today;
     const horizon = addDays(today, GENERATION_HORIZON_DAYS);
     const to = entry.effectiveTo < horizon ? entry.effectiveTo : horizon;
+    /* Phase 7 (G-22): remember how far this entry has been generated
+       through, so the generation-on-read extension (GET /api/timetable
+       and GET /api/lectures/mine) can top up only the entries whose
+       horizon has fallen behind today+30. */
+    entry.generatedUntil = to;
     for (let date = from; date <= to; date = addDays(date, 1)) {
       if (dayNameOf(date) !== entry.day) continue;
+      /* Phase 7 (G-01): no lectures are generated on holidays. */
+      if (holidayDates.has(date)) { result.skippedHolidays++; continue; }
       const mine = byEntryDate.get(date);
       if (mine) {
         if (lectureStatus(mine) !== 'Scheduled' || hasAttendance(mine.id)) { result.skipped++; continue; }
@@ -1645,13 +1847,35 @@ async function runGeneration(req, entry) {
       type: 'lecture-generate', ...auditActor(req),
       reason: `Lectures generated from timetable entry ${entry.id} (${entry.subject} — ${entry.day} ${entry.startTime}–${entry.endTime}): ${g.created} created, ${g.updated} updated, ${g.removed} removed, ${g.skipped} left untouched`,
     });
-    store.persist();
   }
+  store.persist(); // generatedUntil moved even when nothing was created
   return g;
 }
 
-app.get('/api/timetable', (req, res) => {
+/* Phase 7 (G-22): generation-on-read horizon extension. There is no
+   cron; instead, the two read paths staff actually open (the Admin
+   timetable list and My Lectures) quietly top up any ACTIVE entry
+   whose generatedUntil has fallen behind today+30 by re-running its
+   (idempotent) generation. Cheap: entries already at the horizon
+   are skipped with one date comparison, and generation itself is a
+   no-op when nothing is missing. A failure here must never fail the
+   read, so it is best-effort. */
+async function extendGenerationHorizon(req) {
+  try {
+    const horizon = addDays(todayStr(), GENERATION_HORIZON_DAYS);
+    for (const entry of timetableList()) {
+      if (entry.active === false) continue;
+      if (entry.generatedUntil && entry.generatedUntil >= horizon) continue;
+      await runGeneration(req, entry);
+    }
+  } catch (err) {
+    console.warn(`[RollSync] generation-on-read extension failed (${err.message}).`);
+  }
+}
+
+app.get('/api/timetable', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
+  await extendGenerationHorizon(req); // Phase 7 (G-22) — see helper
   /* Phase 6: optional exact-match filters — the weekly grid views
      (by teacher / by class) read their slice through these. */
   const q = req.query || {};
@@ -1660,7 +1884,7 @@ app.get('/api/timetable', (req, res) => {
     if (q[f]) list = list.filter((e) => String(e[f] || '') === String(q[f]));
   }
   res.json({ ok: true, timetable: list });
-});
+}));
 
 app.post('/api/timetable', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
@@ -1729,6 +1953,74 @@ app.post('/api/timetable/:id/generate', ah(async (req, res) => {
   res.json({ ok: true, entry, generation });
 }));
 
+/* ------------------- Phase 7: holidays (G-01) --------------------- */
+/* Admin-managed holiday list in the main document. Staff read it
+   (Admin sees active + inactive; teachers active only). Creating an
+   ACTIVE holiday auto-cancels that date's Scheduled lectures that
+   have NO attendance records (lectures already marked or already
+   held are history and stay), each audited as a lecture-cancel with
+   reason 'Holiday'. Generation skips holiday dates (see
+   generateLecturesForEntry). */
+app.get('/api/holidays', (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const list = holidaysList().filter((h) => req.actor.role === 'admin' || h.active !== false)
+    .slice().sort((a, b) => (a.date < b.date ? -1 : 1));
+  res.json({ ok: true, holidays: list });
+});
+
+app.post('/api/holidays', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const b = req.body || {};
+  const date = String(b.date || '').trim();
+  const name = String(b.name || '').trim();
+  if (!date || !name) return res.status(400).json({ ok: false, error: 'Holiday date and name are required.' });
+  if (!isDateStr(date)) return res.status(400).json({ ok: false, error: 'Holiday date must be a valid date (YYYY-MM-DD).' });
+  if (holidaysList().some((h) => h.date === date && h.active !== false)) {
+    return res.status(409).json({ ok: false, error: `An active holiday already exists on ${date}.` });
+  }
+  if (!db().counters) db().counters = {};
+  db().counters.holiday = (db().counters.holiday || 0) + 1;
+  const holiday = { id: `HOL-${db().counters.holiday}`, date, name, active: true };
+  holidaysList().push(holiday);
+  /* Auto-cancel: Scheduled lectures on this date with no attendance
+     records at all. */
+  let autoCancelled = 0;
+  for (const l of await records.listLectures()) {
+    if (l.date !== date || lectureStatus(l) !== 'Scheduled') continue;
+    const recs = await records.attendanceForLecture(l.id);
+    if (recs.length) continue;
+    await records.updateLecture(l.id, {
+      status: 'Cancelled', cancelReason: 'Holiday', cancelledBy: req.actor.id, cancelledAt: new Date().toISOString(),
+    });
+    autoCancelled++;
+    await addAudit({
+      type: 'lecture-cancel', ...auditActor(req),
+      lectureId: l.id, ...lectureSnapshot(l), reason: 'Holiday',
+    });
+  }
+  await addAudit({
+    type: 'holiday-create', ...auditActor(req), count: autoCancelled,
+    reason: `Holiday created: ${name} on ${date} — ${autoCancelled} untouched Scheduled lecture(s) auto-cancelled`,
+  });
+  store.persist();
+  res.json({ ok: true, holiday, autoCancelled });
+}));
+
+app.put('/api/holidays/:id', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const holiday = holidaysList().find((h) => h.id === req.params.id);
+  if (!holiday) return res.status(404).json({ ok: false, error: 'Holiday not found' });
+  const b = req.body || {};
+  if (b.name !== undefined && String(b.name).trim()) holiday.name = String(b.name).trim();
+  if (b.active !== undefined && typeof b.active === 'boolean') holiday.active = b.active;
+  await addAudit({
+    type: 'holiday-update', ...auditActor(req),
+    reason: `Holiday updated: ${holiday.name} on ${holiday.date} — active: ${holiday.active !== false}`,
+  });
+  store.persist();
+  res.json({ ok: true, holiday });
+}));
+
 /* ------------------------- Lecture lifecycle ------------------------ */
 
 /* My Lectures: the signed-in teacher's assigned lectures (today and
@@ -1736,14 +2028,30 @@ app.post('/api/timetable/:id/generate', ah(async (req, res) => {
    all. Each row carries its lifecycle status and marking progress. */
 app.get('/api/lectures/mine', ah(async (req, res) => {
   if (!requireStaff(req, res)) return;
+  /* Phase 7 (G-22): generation-on-read — top up stale horizons
+     before reading (system-attributed; see extendGenerationHorizon). */
+  await extendGenerationHorizon({ actor: { role: 'admin', id: 'system', name: 'System (generation-on-read)' } });
   const teacherId = req.actor.role === 'teacher' ? req.actor.id : String(req.query.teacherId || '');
   const today = todayStr();
+  /* Phase 7 filters: status keeps its existing comma-list meaning;
+     when a single exact status is given it behaves the same. Plus
+     date (exact), department, session, shift. */
   const statuses = String(req.query.status || 'Scheduled,Open').split(',').map((s) => s.trim()).filter(Boolean);
   const includePast = req.query.all === '1';
-  const lectures = (await records.listLectures())
+  let lectures = (await records.listLectures())
     .filter((l) => (!teacherId || l.teacherId === teacherId) && statuses.includes(lectureStatus(l)) && (includePast || l.date >= today))
+    .filter((l) => (!req.query.date || l.date === String(req.query.date)) &&
+      (!req.query.department || l.department === String(req.query.department)) &&
+      (!req.query.session || l.session === String(req.query.session)) &&
+      (!req.query.shift || l.shift === String(req.query.shift)))
     .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1
       : String(a.startTime || '').localeCompare(String(b.startTime || '')) || a.subject.localeCompare(b.subject)));
+  /* Phase 7 (G-19): optional limit (default none — the shape is
+     unchanged); when supplied it is capped at 1000. */
+  if (req.query.limit !== undefined) {
+    const lim = Math.min(1000, Math.max(1, Number(req.query.limit) || 0));
+    if (lim) lectures = lectures.slice(0, lim);
+  }
   const out = [];
   for (const l of lectures) {
     const recs = await records.attendanceForLecture(l.id);
@@ -1817,6 +2125,7 @@ app.post('/api/lectures/:id/close', ah(async (req, res) => {
     for (const st of unmarked) {
       const { inserted } = await records.insertAttendance({
         id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: st.id, status: 'Absent', markedBy: lecture.teacherId,
+        method: 'Manual', markedAt: new Date().toISOString(),
       });
       if (inserted) markedAbsent++;
     }
@@ -1898,6 +2207,43 @@ app.post('/api/lectures/:id/reopen', ah(async (req, res) => {
   res.json({ ok: true, lecture: updated });
 }));
 
+/* Phase 7 (G-02): reassign ONE lecture to another teacher. Admin
+   only; only a Scheduled or Open lecture can move (a held/closed or
+   cancelled lecture's teacher is history). The new teacher must
+   exist, be active, and be ASSIGNED to the lecture's class scope
+   (subject included when his assignment names subjects). */
+app.post('/api/lectures/:id/reassign', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const lecture = await records.getLectureById(req.params.id);
+  if (!lecture) return res.status(404).json({ ok: false, error: 'Lecture not found' });
+  const status = lectureStatus(lecture);
+  if (status !== 'Scheduled' && status !== 'Open') {
+    return res.status(409).json({ ok: false, error: `A ${status.toLowerCase()} lecture cannot be reassigned — only Scheduled or Open lectures can change teacher.` });
+  }
+  const toId = String((req.body || {}).teacherId || '').trim();
+  const to = db().teachers.find((x) => x.teacherId === toId);
+  if (!to) return res.status(400).json({ ok: false, error: `Teacher "${toId}" does not exist.` });
+  if (to.active === false) return res.status(400).json({ ok: false, error: `Teacher ${to.name} (${to.teacherId}) is deactivated and cannot be assigned lectures.` });
+  if (!teacherCoversScope(to, { department: lecture.department, session: lecture.session, shift: lecture.shift, subject: lecture.subject })) {
+    return res.status(400).json({ ok: false, error: `Teacher ${to.name} (${to.teacherId}) is not assigned to this class (${lecture.department}, ${lecture.session}, ${lecture.shift}${lecture.subject ? `, ${lecture.subject}` : ''}) — update his assignments first, or choose another teacher.` });
+  }
+  const oldName = lecture.teacherName || lecture.teacherId;
+  let updated;
+  try {
+    updated = await records.updateLecture(lecture.id, { teacherId: to.teacherId, teacherName: to.name });
+  } catch (err) {
+    if (err && err.code === 11000) return res.status(409).json({ ok: false, error: 'Another lecture with the same class, subject, date and teacher already exists — this lecture cannot be moved.' });
+    throw err;
+  }
+  await addAudit({
+    type: 'lecture-reassign', ...auditActor(req),
+    lectureId: lecture.id, ...lectureSnapshot(lecture),
+    reason: `Lecture reassigned: ${lecture.subject} (${lecture.date}) — ${oldName} → ${to.name} (${to.teacherId})`,
+  });
+  store.persist();
+  res.json({ ok: true, lecture: updated });
+}));
+
 /* ----------------------------- Lectures ----------------------------- */
 
 function approvedLeaveFor(studentId, date) {
@@ -1924,7 +2270,7 @@ async function backfillLeaveForLecture(lecture) {
        record is stamped with the leave that created it (Phase 5):
        if that leave's approval is later overridden to Rejected, the
        reversal removes exactly these synthesized records. */
-    await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: st.id, status: 'Leave', leaveId: leave.id, leaveOrigin: 'created' });
+    await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: st.id, status: 'Leave', leaveId: leave.id, leaveOrigin: 'created', method: 'Leave', markedAt: new Date().toISOString() });
   }
 }
 
@@ -2130,6 +2476,8 @@ app.post('/api/attendance/mark', ah(async (req, res) => {
      a second record. */
   const { record, inserted } = await records.insertAttendance({
     id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: newStatus, markedBy: teacherId,
+    /* Phase 7 (G-10): every record is born with its method + time. */
+    method: 'Manual', markedAt: new Date().toISOString(),
   });
   store.persist();
   if (!inserted) {
@@ -2197,6 +2545,9 @@ app.post('/api/attendance/scan', ah(async (req, res) => {
   }
   const { record, inserted } = await records.insertAttendance({
     id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: student.id, status: 'Present', markedBy: teacherId,
+    /* Phase 7 (G-10): a scan is 'Photo' only when the client says
+       the card was read from a photo; otherwise it is a QR scan. */
+    method: String(b.method || '').trim() === 'Photo' ? 'Photo' : 'QR', markedAt: new Date().toISOString(),
   });
   store.persist();
   if (!inserted) {
@@ -2227,7 +2578,7 @@ app.post('/api/attendance/mark-all-absent', ah(async (req, res) => {
   const roster = await rosterFor(lecture);
   for (const st of roster) {
     if (!st.status && isActive(st)) {
-      const { inserted } = await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: st.id, status: 'Absent', markedBy: teacherId });
+      const { inserted } = await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: lecture.id, studentId: st.id, status: 'Absent', markedBy: teacherId, method: 'Manual', markedAt: new Date().toISOString() });
       if (inserted) { marked++; newlyAbsent.push(st.id); }
     }
   }
@@ -2247,9 +2598,25 @@ app.post('/api/attendance/mark-all-absent', ah(async (req, res) => {
 app.get('/api/audit', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   /* Phase 3: entries are individual documents in the audit
-     collection; newest first, exactly as the document array read. */
-  const list = (await records.listAudit()).slice().reverse();
-  res.json({ ok: true, audit: list });
+     collection; newest first, exactly as the document array read.
+     Phase 7 (G-19/G-07): limit+offset pagination (default limit
+     500) with a `total`, plus actor / from / to filters — actor
+     matches the actorId exactly OR the actorName as a substring.
+     The legacy `audit` field keeps the page of entries. */
+  let list = (await records.listAudit()).slice().reverse();
+  const q = req.query || {};
+  if (q.actor) {
+    const needle = String(q.actor);
+    const lower = needle.toLowerCase();
+    list = list.filter((e) => e.actorId === needle || String(e.actorName || '').toLowerCase().includes(lower));
+  }
+  if (q.from) list = list.filter((e) => String(e.at || '').slice(0, 10) >= String(q.from));
+  if (q.to) list = list.filter((e) => String(e.at || '').slice(0, 10) <= String(q.to));
+  if (q.type) list = list.filter((e) => e.type === String(q.type));
+  const total = list.length;
+  const limit = Math.min(5000, Math.max(1, Number(q.limit) || 500));
+  const offset = Math.max(0, Number(q.offset) || 0);
+  res.json({ ok: true, audit: list.slice(offset, offset + limit), entries: list.slice(offset, offset + limit), total });
 }));
 
 /* ----------------------------- Overview ----------------------------- */
@@ -2266,7 +2633,16 @@ app.get('/api/overview', ah(async (req, res) => {
   const teacherId = req.actor.role === 'teacher' ? req.actor.id : '';
   const idx = stats.buildIndex(data);
   const students = data.students.filter((x) => inScope(x, f));
-  const lectures = data.lectures.filter((l) => inScope(l, f) && (!subject || l.subject === subject) && (!teacherId || l.teacherId === teacherId));
+  /* Phase 7 (G-08): optional from/to range — when present, the
+     lecture set behind overall / byDepartment / bySubject is
+     restricted to lectures inside it. The 'today' block always
+     stays literal today, range or not. */
+  const from = String(req.query.from || '');
+  const to = String(req.query.to || '');
+  const lecturesAll = data.lectures.filter((l) => inScope(l, f) && (!subject || l.subject === subject) && (!teacherId || l.teacherId === teacherId));
+  const lectures = (from || to)
+    ? lecturesAll.filter((l) => (!from || l.date >= from) && (!to || l.date <= to))
+    : lecturesAll;
 
   const aggregate = (lecs) => {
     let attended = 0; let eligible = 0;
@@ -2278,7 +2654,9 @@ app.get('/api/overview', ah(async (req, res) => {
   };
 
   const today = todayStr();
-  const todayLectures = lectures.filter((l) => l.date === today);
+  /* 'today' is literal today even when a range is in force — it is
+     computed from the unranged (scope-filtered) lecture set. */
+  const todayLectures = lecturesAll.filter((l) => l.date === today);
   const overall = aggregate(lectures);
   const todayAgg = aggregate(todayLectures);
 
@@ -2289,12 +2667,24 @@ app.get('/api/overview', ah(async (req, res) => {
       return { name: key, lectures: ls.length, present: agg.present, total: agg.total, percentage: agg.percentage };
     }).filter((x) => x.lectures > 0);
 
+  /* Phase 7 (G-08): filtered counts — with a department filter,
+     teachers count when their home department matches OR they hold
+     an assignment in it, and subjects count by their department.
+     With a subject filter, subjects = the subjects matching ALL
+     given filters. No department filter → the historic totals. */
+  const teachersCount = f.department
+    ? data.teachers.filter((t) => t.department === f.department ||
+        (t.assignments || []).some((a) => a.department === f.department)).length
+    : data.teachers.length;
+  const subjectsCount = (f.department || subject)
+    ? data.subjects.filter((x) => (!f.department || x.department === f.department) && (!subject || x.name === subject)).length
+    : data.subjects.length;
   res.json({
     ok: true,
     counts: {
       students: students.length,
-      teachers: data.teachers.length,
-      subjects: data.subjects.length,
+      teachers: teachersCount,
+      subjects: subjectsCount,
       lectures: lectures.length,
       todayLectures: todayLectures.length,
     },
@@ -2406,7 +2796,7 @@ function exportFiltersFrom(req) {
 }
 
 app.get('/api/exports/preview', ah(async (req, res) => {
-  if (!requireReportAccess(req, res)) return;
+  if (!requireExportAccess(req, res)) return;
   const type = String(req.query.type || 'summary');
   const actorTeacherId = req.actor.role === 'teacher' ? req.actor.id : null;
   const prepared = exportLib.prepareExport(await dataView(), type, exportFiltersFrom(req), actorTeacherId);
@@ -2415,7 +2805,7 @@ app.get('/api/exports/preview', ah(async (req, res) => {
 }));
 
 app.get('/api/exports/download', async (req, res) => {
-  if (!requireReportAccess(req, res)) return;
+  if (!requireExportAccess(req, res)) return;
   const type = String(req.query.type || 'summary');
   const format = String(req.query.format || 'csv').toLowerCase();
   if (!['csv', 'xlsx', 'pdf'].includes(format)) return res.status(400).json({ ok: false, error: `Unknown export format "${format}"` });
@@ -2431,6 +2821,12 @@ app.get('/api/exports/download', async (req, res) => {
     at: new Date().toISOString(),
     byRole: req.actor.role, byId: req.actor.id, byName: req.actor.name,
     type, format, filters: prepared.filtersLine, rowCount: prepared.count,
+  });
+  /* Phase 7 sweep (G-17): downloads are also written to the audit
+     log (the export history above remains the detailed record). */
+  await addAudit({
+    type: 'export', ...auditActor(req), count: prepared.count,
+    reason: `Report exported: ${type} (${format}) — ${prepared.count} row(s); ${prepared.filtersLine}`,
   });
   store.persist();
 
@@ -2468,6 +2864,36 @@ app.get('/api/exports/history', (req, res) => {
 
 /* --------------------------- Student view --------------------------- */
 
+/* Phase 7 (G-05): the student's own Profile write — the ONLY field a
+   student may change himself is his contact phone. Academic fields
+   are read-only for students (staff edit them via PUT
+   /api/students/:id). Validated, persisted and audited. */
+app.put('/api/student/profile', ah(async (req, res) => {
+  if (req.actor.role !== 'student') {
+    return res.status(403).json({ ok: false, error: 'Forbidden — only a student can edit his own profile.' });
+  }
+  const s = studentById(req.actor.id);
+  if (!s) return res.status(404).json({ ok: false, error: 'Student not found' });
+  const phone = String((req.body || {}).phone || '').trim();
+  if (!phone) return res.status(400).json({ ok: false, error: 'Phone is required.' });
+  if (!/^[0-9+\-\s]{7,20}$/.test(phone)) {
+    return res.status(400).json({ ok: false, error: 'Phone looks invalid — use digits, e.g. 0300-0000000.' });
+  }
+  if (phone === s.phone) return res.json({ ok: true, student: safeStudent(s), unchanged: true });
+  const from = s.phone;
+  s.phone = phone;
+  store.persist();
+  await store.saveNow();
+  await addAudit({
+    type: 'student-profile-update', ...auditActor(req),
+    studentId: s.id, collegeRoll: s.collegeRoll,
+    changes: [{ field: 'phone', from, to: phone }],
+    reason: 'Student updated his own contact phone from his Profile screen',
+  });
+  store.persist();
+  res.json({ ok: true, student: safeStudent(s) });
+}));
+
 app.get('/api/student/:id/summary', ah(async (req, res) => {
   // A student may read only his own summary; staff may read any.
   if (req.actor.role === 'student' && req.actor.id !== req.params.id) {
@@ -2491,7 +2917,20 @@ app.get('/api/student/:id/summary', ah(async (req, res) => {
   const recMap = new Map();
   data.attendance.forEach((a) => { if (a.studentId === s.id) recMap.set(a.lectureId, a); });
   const recOf = (lecId) => recMap.get(lecId);
-  const withStatus = lectures.map((l) => ({ ...l, status: (recOf(l.id) || {}).status || 'Not Marked' }));
+  /* Phase 7 (G-15): every row also carries the lecture's lifecycle
+     status as `lectureStatus`. A Cancelled lecture is NOT presented
+     as a student status — its `status` is null and the client
+     renders the row from lectureStatus instead. (Previously the
+     lecture's own status field was overwritten by the student's
+     record status; the lifecycle value now travels separately.) */
+  const withStatus = lectures.map((l) => {
+    const ls = lectureStatus(l);
+    return {
+      ...l,
+      lectureStatus: ls,
+      status: ls === 'Cancelled' ? null : ((recOf(l.id) || {}).status || 'Not Marked'),
+    };
+  });
 
   const agg = stats.studentStats(data, idx, s, lectures);
   const overall = {
@@ -2508,13 +2947,26 @@ app.get('/api/student/:id/summary', ah(async (req, res) => {
   });
 
   const today = todayStr();
+  /* Phase 7 filters (from / to / subject / status) apply to the
+     HISTORY list only — overall and subjectWise stay whole. The
+     status filter matches the student's record status (or
+     'Cancelled' for cancelled lectures, via lectureStatus). */
+  const q = req.query || {};
+  const history = withStatus.filter((l) =>
+    (!q.from || l.date >= String(q.from)) &&
+    (!q.to || l.date <= String(q.to)) &&
+    (!q.subject || l.subject === String(q.subject)) &&
+    (!q.status || (String(q.status) === 'Cancelled' ? l.lectureStatus === 'Cancelled' : l.status === String(q.status))));
   res.json({
     ok: true,
     student: safeStudent(s, { gcRoll: !forTeacher }),
+    /* Phase 7 (G-15): the CONFIGURED defaulter threshold, so the
+       portal's warning chips never hardcode 75. */
+    threshold: defaulterThreshold(),
     overall,
     subjects,
     todayLectures: withStatus.filter((l) => l.date === today),
-    history: withStatus,
+    history,
     leaves: data.leaves.filter((l) => l.studentId === s.id)
       .map((l) => (forTeacher ? (({ gcRoll, ...rest }) => rest)(l) : l)),
     /* Phase 5: the active calculation policy (so the portal can label
@@ -2528,18 +2980,58 @@ app.get('/api/student/:id/summary', ah(async (req, res) => {
 /* ------------------------------- Leaves ----------------------------- */
 
 app.get('/api/leaves', (req, res) => {
+  /* Phase 7 filters (status / from / to / studentId) apply AFTER
+     the role scoping below — a caller can only ever narrow his own
+     view. `from`/`to` match leaves whose range overlaps the window. */
+  const q = req.query || {};
+  const applyFilters = (list) => list.filter((l) =>
+    (!q.status || l.status === String(q.status)) &&
+    (!q.studentId || l.studentId === String(q.studentId)) &&
+    (!q.from || l.toDate >= String(q.from)) &&
+    (!q.to || l.fromDate <= String(q.to)));
   if (req.actor.role === 'student') {
-    return res.json({ ok: true, leaves: db().leaves.filter((l) => l.studentId === req.actor.id) });
+    return res.json({ ok: true, leaves: applyFilters(db().leaves.filter((l) => l.studentId === req.actor.id)) });
   }
   /* GAP-007: a teacher sees only the leave applications of students
      in his assigned classes (and without their GC Rolls); the Super
      Admin sees all. */
   if (req.actor.role === 'teacher') {
     const mine = db().leaves.filter((l) => studentScopeAssigned(req.actor.record, studentById(l.studentId)));
-    return res.json({ ok: true, leaves: mine.map((l) => (({ gcRoll, ...rest }) => rest)(l)) });
+    return res.json({ ok: true, leaves: applyFilters(mine).map((l) => (({ gcRoll, ...rest }) => rest)(l)) });
   }
-  res.json({ ok: true, leaves: db().leaves });
+  res.json({ ok: true, leaves: applyFilters(db().leaves) });
 });
+
+/* Phase 7 (G-16): a student may WITHDRAW his own still-Pending
+   application. It leaves the blocking set ({Pending, Approved}) the
+   moment it is withdrawn, so the same dates can be applied for
+   again. Decided applications cannot be withdrawn (409). */
+app.post('/api/leaves/:id/withdraw', ah(async (req, res) => {
+  if (req.actor.role !== 'student') return res.status(403).json({ ok: false, error: 'Only students can withdraw their own leave applications.' });
+  const leave = db().leaves.find((l) => l.id === req.params.id && l.studentId === req.actor.id);
+  if (!leave) return res.status(404).json({ ok: false, error: 'Leave not found' });
+  if (leave.status !== 'Pending') {
+    return res.status(409).json({ ok: false, error: `This leave has already been ${leave.status.toLowerCase()} — only a pending application can be withdrawn.` });
+  }
+  leave.status = 'Withdrawn';
+  leave.withdrawnAt = new Date().toISOString();
+  await addAudit({
+    type: 'leave-withdraw', ...auditActor(req),
+    leaveId: leave.id,
+    studentId: leave.studentId, studentName: leave.studentName, collegeRoll: leave.collegeRoll,
+    reason: `Leave application withdrawn by the student (${leave.fromDate} to ${leave.toDate})`,
+  });
+  const payload = {
+    type: 'leave-withdrawn',
+    title: 'Leave application withdrawn',
+    message: `${leave.studentName} (College Roll ${leave.collegeRoll}) withdrew his ${leave.leaveType || 'leave'} application (${leave.fromDate} to ${leave.toDate}).`,
+    relatedId: leave.id,
+  };
+  notifyAdmins(payload);
+  notifyAssignedTeachers(studentById(leave.studentId), payload);
+  store.persist();
+  res.json({ ok: true, leave });
+}));
 
 const LEAVE_TYPES = ['Sick Leave', 'Casual Leave', 'Emergency Leave', 'Other'];
 const LEAVE_REASONS = ['Fever / Illness', 'Medical Appointment', 'Family Function', 'Family Emergency', 'Personal Work', 'Other'];
@@ -2638,7 +3130,7 @@ async function applyLeaveApprovalEffects(req, leave) {
   for (const l of await leaveLecturesFor(st, leave)) {
     const rec = await records.findAttendance(l.id, st.id);
     if (!rec) {
-      await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: l.id, studentId: st.id, status: 'Leave', leaveId: leave.id, leaveOrigin: 'created' });
+      await records.insertAttendance({ id: `ATT-${++db().counters.attendance}`, lectureId: l.id, studentId: st.id, status: 'Leave', leaveId: leave.id, leaveOrigin: 'created', method: 'Leave', markedAt: new Date().toISOString() });
     } else if (rec.status === 'Absent') {
       // An Absent recorded before the approval becomes Leave, and
       // the conversion is written to the audit log.
@@ -2840,7 +3332,7 @@ app.post('/api/notifications/read-all', (req, res) => {
    recipient in the chosen audience, generated here on the server.
    (Announcements go to teachers and/or students; the Super Admin
    posts them, he does not receive his own.) */
-app.post('/api/notifications/announce', (req, res) => {
+app.post('/api/notifications/announce', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const b = req.body || {};
   const audience = ['all', 'teachers', 'students'].includes(b.audience) ? b.audience : null;
@@ -2857,8 +3349,16 @@ app.post('/api/notifications/announce', (req, res) => {
     (db().students || []).filter((s) => isActive(s))
       .forEach((s) => { notify({ userId: s.id, userRole: 'student', type: 'admin-announcement', title, message, relatedId: null }); sent++; });
   }
+  /* Phase 7 (G-17): announcements are audited like every other
+     sensitive write — audience + recipient count (the message text
+     itself is not copied into the log). */
+  await addAudit({
+    type: 'announcement', ...auditActor(req), count: sent,
+    reason: `Announcement posted to ${audience} — ${sent} recipient(s)`,
+  });
+  store.persist();
   res.json({ ok: true, sent });
-});
+}));
 
 /* ------------- Phase 5: student attendance disputes ---------------- */
 /* Spec 2 Part 6: a student who believes a record is wrong files a
@@ -3060,6 +3560,20 @@ app.put('/api/students/:id', ah(async (req, res) => {
     if (b.active) delete st.deactivatedAt; else { st.deactivatedAt = new Date().toISOString(); deactivated = true; }
   }
   if (!changes.length) return res.json({ ok: true, student: safeStudent(st), changed: false });
+  /* Phase 7: an edit that moves any of the five enrollment scope
+     fields appends an enrollment-history entry (from = the values
+     before this edit, reconstructed from the change list). */
+  const SCOPE_FIELDS = ['department', 'program', 'semester', 'session', 'shift'];
+  if (changes.some((c) => SCOPE_FIELDS.includes(c.field))) {
+    if (!Array.isArray(st.enrollmentHistory)) st.enrollmentHistory = [];
+    const fromScope = { department: st.department, program: st.program, semester: st.semester, session: st.session, shift: st.shift };
+    for (const c of changes) if (SCOPE_FIELDS.includes(c.field)) fromScope[c.field] = c.from;
+    st.enrollmentHistory.push({
+      at: new Date().toISOString(), from: fromScope,
+      to: { department: st.department, program: st.program, semester: st.semester, session: st.session, shift: st.shift },
+      actorId: req.actor.id, actorName: req.actor.name, source: 'edit',
+    });
+  }
   await addAudit({
     type: 'student-edit', ...auditActor(req),
     studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
@@ -3117,6 +3631,20 @@ function subjectCodeClash(candidate, selfId) {
     (x.semester || '') === (candidate.semester || '') &&
     x.code.toLowerCase() === candidate.code.toLowerCase()) || null;
 }
+
+/* Phase 7 (G-04): pre-deactivation dependency check — the counts a
+   record carries BEFORE anyone deactivates it, so the client can
+   warn with real numbers. Admin only. */
+app.get('/api/academic/:kind/:id/dependencies', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const kind = req.params.kind;
+  const meta = ACADEMIC_KINDS[kind];
+  if (!meta) return res.status(404).json({ ok: false, error: `Unknown academic kind "${kind}".` });
+  const rec = academicList(kind).find((x) => x.id === req.params.id);
+  if (!rec) return res.status(404).json({ ok: false, error: `${meta.label} not found.` });
+  const dependencies = await academicDependencies(kind, rec);
+  res.json({ ok: true, name: rec.name, record: rec, dependencies });
+}));
 
 app.get('/api/academic', (req, res) => {
   const role = req.actor.role;
@@ -3176,11 +3704,9 @@ app.post('/api/academic/:kind', ah(async (req, res) => {
   db().counters.academic = (db().counters.academic || 0) + 1;
   const rec = { id: `${meta.prefix}-${db().counters.academic}`, name, active: true };
   if (kind === 'programmes') {
-    /* Phase 6 cascade, Phase 7 (S25) semantics: an explicit
-       department wins; an explicit blank means NO department is
-       assigned yet (null — such a programme cannot be used in any
-       form until the Admin assigns one); when the caller does not
-       mention a department at all, infer it from the name. */
+    /* Phase 6 cascade: an explicit department wins; an explicit blank
+       means "belongs to every department" (null); when the caller
+       does not mention a department at all, infer it from the name. */
     rec.department = b.department !== undefined
       ? (String(b.department).trim() || null)
       : inferProgrammeDepartment(name, academicList('departments').map((d) => d.name));
@@ -3220,9 +3746,8 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
       if (nv !== (rec.teacherId ?? null)) { changes.push({ field: f, from: rec.teacherId ?? '', to: nv ?? '' }); next[f] = nv; }
       continue;
     }
-    /* Phase 6 cascade, Phase 7 (S25) semantics: a programme's
-       department is nullable — an empty value means NO department
-       assigned (null — unusable in forms until assigned), never
+    /* Phase 6 cascade: a programme's department is nullable — an
+       empty value means "belongs to every department" (null), never
        the empty string. */
     if (kind === 'programmes' && f === 'department') {
       const nv = v || null;
@@ -3252,11 +3777,71 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
     }
     if (kind === 'subjects' && subjectCodeClash(next, rec.id))
       return res.status(409).json({ ok: false, error: `Subject code "${next.code}" is already used for this department / programme / semester.` });
+    const oldName = rec.name;
     Object.assign(rec, next);
     await addAudit({
       type: 'academic-update', ...auditActor(req),
       reason: `${meta.label} updated: ${rec.name} — ${changes.map((c) => `${c.field}: ${c.from} → ${c.to}`).join('; ')}`,
     });
+    /* Phase 7 (G-26): a RENAME cascades the old name to the new one
+       across every name-based reference, so historical joins never
+       split. Only exact matches move; attendance records reference
+       lecture ids, so totals are untouched by construction. */
+    if (next.name !== oldName) {
+      const renameIn = (arr, field) => {
+        let n = 0;
+        (arr || []).forEach((x) => { if (x[field] === oldName) { x[field] = next.name; n++; } });
+        return n;
+      };
+      const cascade = {};
+      const lectures = await records.listLectures();
+      const renameLectures = async (field) => {
+        let n = 0;
+        for (const l of lectures) {
+          if (l[field] === oldName) { await records.updateLecture(l.id, { [field]: next.name }); n++; }
+        }
+        return n;
+      };
+      if (kind === 'departments') {
+        cascade.students = renameIn(db().students, 'department');
+        cascade.subjects = renameIn(db().subjects, 'department');
+        cascade.lectures = await renameLectures('department');
+        cascade.timetable = renameIn(timetableList(), 'department');
+      } else if (kind === 'programmes') {
+        cascade.students = renameIn(db().students, 'program');
+        cascade.timetable = renameIn(timetableList(), 'programme');
+        cascade.lectures = await renameLectures('programme');
+      } else if (kind === 'sessions') {
+        cascade.students = renameIn(db().students, 'session');
+        cascade.lectures = await renameLectures('session');
+        cascade.timetable = renameIn(timetableList(), 'session');
+      } else if (kind === 'semesters') {
+        /* Student semester values are '7th'-style while academic
+           names may be '7th Semester' — renameIn only moves values
+           EXACTLY equal to the old name, as specified. */
+        cascade.students = renameIn(db().students, 'semester');
+        cascade.subjects = renameIn(db().subjects, 'semester');
+        cascade.timetable = renameIn(timetableList(), 'semester');
+      } else if (kind === 'subjects') {
+        cascade.lectures = await renameLectures('subject');
+        cascade.timetable = renameIn(timetableList(), 'subject');
+        let assignmentEntries = 0;
+        (db().teachers || []).forEach((t) => {
+          (t.assignments || []).forEach((a) => {
+            if (Array.isArray(a.subjects)) {
+              a.subjects = a.subjects.map((s) => { if (s === oldName) { assignmentEntries++; return next.name; } return s; });
+            }
+          });
+        });
+        cascade.teacherAssignments = assignmentEntries;
+      }
+      await addAudit({
+        type: 'academic-rename', ...auditActor(req),
+        reason: `${meta.label} renamed "${oldName}" → "${next.name}" — cascaded: ${Object.entries(cascade).map(([k, v]) => `${k}: ${v}`).join(', ')}`,
+      });
+      store.persist();
+      return res.json({ ok: true, record: rec, changed: true, cascade });
+    }
     store.persist();
   }
   res.json({ ok: true, record: rec, changed: changes.length > 0 });
@@ -3331,6 +3916,8 @@ if (require.main === module) {
 module.exports = app;
 // Exposed for the regression tests: the auth gate's public-path matcher.
 app.isPublicPath = isPublicPath;
+// Exposed for the Phase 7 timezone test: the one Asia/Karachi "today".
+app.todayStr = todayStr;
 // Exposed for the rate-limit tests: the login throttle (counters can
 // be cleared between test groups for determinism).
 app.throttle = throttle;

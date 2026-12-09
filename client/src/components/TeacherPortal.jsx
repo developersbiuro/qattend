@@ -86,6 +86,9 @@ function ScopeFilters({ data, scope, setScope, includeSubject, allowAll }) {
 export function Dashboard({ data, teacher = null, goTo }) {
   const isAdmin = !teacher;
   const [scope, setScope] = useState({ department: '', session: '', shift: '', subject: '' });
+  /* Phase 7 (G-08): optional From/To range for the College Overview —
+     when set, the server restricts the overview's lecture set to it. */
+  const [ovRange, setOvRange] = useState({ from: '', to: '' });
   const [ov, setOv] = useState(null);
   const [ovAll, setOvAll] = useState(null);
   const [absentToday, setAbsentToday] = useState(0);
@@ -95,9 +98,11 @@ export function Dashboard({ data, teacher = null, goTo }) {
   const [activity, setActivity] = useState([]);
 
   useEffect(() => {
-    const q = new URLSearchParams(scope).toString();
-    api.get(`/api/overview?${q}`).then(setOv).catch(() => setOv(null));
-  }, [scope.department, scope.session, scope.shift, scope.subject]);
+    const p = new URLSearchParams(scope);
+    if (ovRange.from) p.set('from', ovRange.from);
+    if (ovRange.to) p.set('to', ovRange.to);
+    api.get(`/api/overview?${p.toString()}`).then(setOv).catch(() => setOv(null));
+  }, [scope.department, scope.session, scope.shift, scope.subject, ovRange.from, ovRange.to]);
 
   useEffect(() => {
     api.get('/api/overview').then(setOvAll).catch(() => {});
@@ -226,6 +231,21 @@ export function Dashboard({ data, teacher = null, goTo }) {
       <div className="card">
         <h3>College Overview</h3>
         <ScopeFilters data={data} scope={scope} setScope={setScope} includeSubject allowAll />
+        <div className="row" style={{ marginTop: 8 }}>
+          <div style={{ maxWidth: 220 }}>
+            <label>From</label>
+            <input type="date" value={ovRange.from} onChange={(e) => setOvRange((r) => ({ ...r, from: e.target.value }))} />
+          </div>
+          <div style={{ maxWidth: 220 }}>
+            <label>To</label>
+            <input type="date" value={ovRange.to} onChange={(e) => setOvRange((r) => ({ ...r, to: e.target.value }))} />
+          </div>
+          {(ovRange.from || ovRange.to) && (
+            <div style={{ flex: '0 0 auto' }}>
+              <button className="btn small ghost" onClick={() => setOvRange({ from: '', to: '' })}>Clear dates</button>
+            </div>
+          )}
+        </div>
       </div>
       {!ov ? <div className="card">Loading…</div> : (
         <>
@@ -266,21 +286,54 @@ export function Dashboard({ data, teacher = null, goTo }) {
    close, after confirmation). Closed lectures reopen only by the
    Super Admin, with a reason; Cancel needs a reason too. Both are
    audit-logged by the server. */
-function LifecycleLectures({ teacher = null }) {
+function LifecycleLectures({ teacher = null, data = null }) {
   const [rows, setRows] = useState(null);
   const [showAll, setShowAll] = useState(false);
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState('');
   const isAdmin = !teacher;
+  /* Phase 7 (C19c): server-backed lecture filters. */
+  const [fDate, setFDate] = useState('');
+  const [fStatus, setFStatus] = useState('');
+  const [fDept, setFDept] = useState('');
+  const [fSession, setFSession] = useState('');
+  const [fShift, setFShift] = useState('');
+  const [fTeacher, setFTeacher] = useState('');
+  /* Phase 7 (G-02): per-lecture reassign target (Admin only). */
+  const [reassignTo, setReassignTo] = useState({});
+  const lecDeptOptions = data ? academicLists(data).departments : DEPARTMENTS;
+  const lecSessionOptions = data ? academicLists(data).sessions : SESSIONS;
+  const lecTeachers = data ? (data.teachers || []) : [];
 
   async function load() {
     try {
-      const qs = showAll ? '?status=Scheduled,Open,Closed,Cancelled&all=1' : '';
-      const r = await api.get(`/api/lectures/mine${qs}`);
+      const p = new URLSearchParams();
+      if (fStatus) { p.set('status', fStatus); p.set('all', '1'); }
+      else if (showAll) { p.set('status', 'Scheduled,Open,Closed,Cancelled'); p.set('all', '1'); }
+      if (fDate) p.set('date', fDate);
+      if (isAdmin && fDept) p.set('department', fDept);
+      if (isAdmin && fSession) p.set('session', fSession);
+      if (isAdmin && fShift) p.set('shift', fShift);
+      if (isAdmin && fTeacher) p.set('teacherId', fTeacher);
+      const qs = p.toString();
+      const r = await api.get(`/api/lectures/mine${qs ? `?${qs}` : ''}`);
       setRows(r.lectures);
     } catch (ex) { setErr(ex.message); setRows([]); }
   }
-  useEffect(() => { load(); }, [showAll]);
+  useEffect(() => { load(); }, [showAll, fDate, fStatus, fDept, fSession, fShift, fTeacher]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* Phase 7 (G-02): change a Scheduled/Open lecture's teacher. Server
+     errors (ineligible teacher etc.) are shown verbatim. */
+  async function reassignLecture(l) {
+    const to = reassignTo[l.id] || '';
+    if (!to) { setErr('Choose the new teacher for this lecture first.'); return; }
+    setErr(''); setMsg('');
+    try {
+      await api.post(`/api/lectures/${l.id}/reassign`, { teacherId: to });
+      setMsg(`Lecture reassigned: ${l.subject} (${l.date}) now belongs to ${to}.`);
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
 
   async function act(l, action) {
     setErr(''); setMsg('');
@@ -323,6 +376,37 @@ function LifecycleLectures({ teacher = null }) {
       <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', margin: '6px 0' }}>
         <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} /> Show closed &amp; cancelled lectures too
       </label>
+      <div className="row no-print" style={{ alignItems: 'end', marginBottom: 10 }}>
+        <div><label>Date</label>
+          <input type="date" value={fDate} onChange={(e) => setFDate(e.target.value)} /></div>
+        <div><label>Status</label>
+          <select value={fStatus} onChange={(e) => setFStatus(e.target.value)}>
+            <option value="">Default (Scheduled &amp; Open)</option>
+            {['Scheduled', 'Open', 'Closed', 'Cancelled'].map((s) => <option key={s} value={s}>{s}</option>)}
+          </select></div>
+        {isAdmin && (<>
+          <div><label>Department</label>
+            <select value={fDept} onChange={(e) => setFDept(e.target.value)}>
+              <option value="">All Departments</option>
+              {lecDeptOptions.map((d) => <option key={d} value={d}>{d}</option>)}
+            </select></div>
+          <div><label>Session</label>
+            <select value={fSession} onChange={(e) => setFSession(e.target.value)}>
+              <option value="">All Sessions</option>
+              {lecSessionOptions.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select></div>
+          <div><label>Shift</label>
+            <select value={fShift} onChange={(e) => setFShift(e.target.value)}>
+              <option value="">All Shifts</option>
+              {SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select></div>
+          <div><label>Teacher</label>
+            <select value={fTeacher} onChange={(e) => setFTeacher(e.target.value)}>
+              <option value="">All Teachers</option>
+              {lecTeachers.map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId})</option>)}
+            </select></div>
+        </>)}
+      </div>
       {rows === null ? <p className="muted">Loading…</p> : (
         <div className="tbl-wrap">
           <table><thead><tr><th>Date</th><th>Time</th><th>Subject</th><th>Class</th>{isAdmin && <th>Teacher</th>}<th>Marked</th><th>Status</th><th></th></tr></thead>
@@ -340,6 +424,15 @@ function LifecycleLectures({ teacher = null }) {
                   {l.status === 'Open' && <button className="btn small red" onClick={() => act(l, 'close')}>Close</button>}
                   {isAdmin && (l.status === 'Scheduled' || l.status === 'Open') && <> <button className="btn small ghost" onClick={() => act(l, 'cancel')}>Cancel</button></>}
                   {isAdmin && l.status === 'Closed' && <> <button className="btn small amber" onClick={() => act(l, 'reopen')}>Reopen</button></>}
+                  {isAdmin && (l.status === 'Scheduled' || l.status === 'Open') && (
+                    <span style={{ display: 'inline-flex', gap: 4, marginLeft: 6, alignItems: 'center' }}>
+                      <select value={reassignTo[l.id] || ''} onChange={(e) => setReassignTo((m) => ({ ...m, [l.id]: e.target.value }))} aria-label="New teacher for this lecture">
+                        <option value="">Reassign to…</option>
+                        {lecTeachers.filter((t) => t.active !== false && t.teacherId !== l.teacherId).map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId})</option>)}
+                      </select>
+                      <button className="btn small" onClick={() => reassignLecture(l)}>Reassign</button>
+                    </span>
+                  )}
                 </td>
               </tr>))}
             </tbody></table>
@@ -353,7 +446,7 @@ function LifecycleLectures({ teacher = null }) {
 /* ------------------------------ Lectures ------------------------------ */
 /* Read-only lecture list for one date (from the real register data).
    Teachers see only their own lectures; the Super Admin sees all. */
-export function LecturesView({ teacher = null }) {
+export function LecturesView({ teacher = null, data = null }) {
   const [date, setDate] = useState(todayLocal());
   const [lectures, setLectures] = useState(null);
   useEffect(() => {
@@ -367,7 +460,7 @@ export function LecturesView({ teacher = null }) {
   const rows = (lectures || []).map((l) => ({ ...l, ...lectureProgress(l) }));
   return (
     <div>
-      <LifecycleLectures teacher={teacher} />
+      <LifecycleLectures teacher={teacher} data={data} />
       <div className="card" style={{ marginBottom: 16 }}>
         <h3>{teacher ? 'Lecture Register' : 'Lecture Register'}</h3>
         <div className="row">
@@ -670,8 +763,70 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
           <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
         </div>
       </form>
+      {Array.isArray(student.enrollmentHistory) && student.enrollmentHistory.length > 0 && (
+        <div style={{ marginTop: 12, borderTop: '1px dashed var(--line, #dde3ec)', paddingTop: 10 }}>
+          <b>Enrollment History</b>
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+            {student.enrollmentHistory.map((h, i) => (
+              <li key={i} style={{ marginBottom: 4 }}>
+                <span className="muted">{String(h.at || h.date || '').slice(0, 10) || '—'}</span>{' — '}
+                {fmtEnrollScope(h.from)} → {fmtEnrollScope(h.to)}
+                {h.source ? <span className="muted"> • {h.source}</span> : null}
+                {h.by ? <span className="muted"> • by {h.by}</span> : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
+}
+
+/* --------------------- Phase 7 (G-29): reset codes -------------------- */
+/* Staff-issued one-time reset code for a student's forgotten password.
+   The code is returned by the server ONCE — it is shown in a modal so
+   the staff member can read it out / hand it to the student, and it is
+   never stored or shown again. Shared by the Admin and Teacher
+   register tables (the server enforces teacher scope). */
+export function ResetCodeButton({ student }) {
+  const [issued, setIssued] = useState(null); // { code, expiresAt }
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function issue() {
+    setErr(''); setBusy(true);
+    try {
+      const r = await api.post(`/api/students/${student.id}/issue-reset-code`, {});
+      setIssued({ code: r.code || r.resetCode || '', expiresAt: r.expiresAt || r.expiry || '' });
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+  return (
+    <>
+      <button type="button" className="btn small" disabled={busy} onClick={issue}>{busy ? 'Issuing…' : 'Reset Code'}</button>
+      {err && <span className="error" style={{ display: 'block', marginTop: 4 }}>{err}</span>}
+      {issued && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(10,20,40,0.55)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}
+          onClick={() => setIssued(null)}>
+          <div className="card" style={{ maxWidth: 420, width: '100%', textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
+            <h3>Password Reset Code</h3>
+            <p className="muted">For <b>{student.name}</b> (College Roll {student.collegeRoll})</p>
+            <div style={{ fontSize: 40, fontWeight: 800, letterSpacing: 6, margin: '14px 0', color: 'var(--navy)' }}>{issued.code}</div>
+            <p><b>Valid for 30 minutes, single use.</b></p>
+            <p className="muted">Give this code to the student — he enters it on the login page under “Forgot password?”. <b>It will not be shown again</b> — if it is lost, issue a new one.</p>
+            <button type="button" className="btn amber" onClick={() => setIssued(null)}>Done</button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/* Phase 7 (C21): one enrollment-history scope (from/to on a student's
+   enrollmentHistory entries) rendered as a short readable summary. */
+function fmtEnrollScope(s) {
+  if (!s) return '—';
+  if (typeof s === 'string') return s;
+  return [s.department, s.program, s.semester ? `Sem ${s.semester}` : '', s.session, s.shift].filter(Boolean).join(' · ') || '—';
 }
 
 /* ------------------------------ Register ------------------------------- */
@@ -694,7 +849,28 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
     if (preset.search !== undefined) setFilter(preset.search || '');
   }, [preset]);
 
-  const shownStudents = data.students.filter((s) => {
+  /* Phase 7 (C19d): server-backed student filters — search +
+     department + status. While any filter is set, the table reads
+     GET /api/students?search&department&status (teachers get scoped
+     results server-side); with no filters the bootstrap table is the
+     default unfiltered view. */
+  const [fDept, setFDept] = useState('');
+  const [fStatus, setFStatus] = useState('');
+  const [serverStudents, setServerStudents] = useState(null);
+  const filtersActive = !!(filter.trim() || fDept || fStatus);
+  useEffect(() => {
+    if (!filtersActive) { setServerStudents(null); return; }
+    let cancelled = false;
+    const p = new URLSearchParams();
+    if (filter.trim()) p.set('search', filter.trim());
+    if (fDept) p.set('department', fDept);
+    if (fStatus) p.set('status', fStatus);
+    api.get(`/api/students?${p.toString()}`)
+      .then((r) => { if (!cancelled) setServerStudents(Array.isArray(r) ? r : (r.students || [])); })
+      .catch(() => { if (!cancelled) setServerStudents(null); });
+    return () => { cancelled = true; };
+  }, [filter, fDept, fStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+  const shownStudents = serverStudents || data.students.filter((s) => {
     const q = filter.trim().toLowerCase();
     if (!q) return true;
     return [s.name, s.collegeRoll, s.gcRoll, s.phone, s.department, s.program, s.session]
@@ -857,21 +1033,35 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
       {isAdmin
         ? <p className="muted">Deactivate a student who has left the college: his record and attendance history are kept, but he can no longer be marked and his QR card stops working. You can reactivate him any time.</p>
         : <p className="muted">Only the Super Admin can deactivate or remove a student. If a student has left the college, please ask the Super Admin — his history is never deleted by teachers.</p>}
+      <div className="row no-print" style={{ alignItems: 'end', marginBottom: 10 }}>
+        <div><label>Search students</label>
+          <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Name, roll, phone…" /></div>
+        <div><label>Department</label>
+          <select value={fDept} onChange={(e) => setFDept(e.target.value)}>
+            <option value="">All Departments</option>
+            {deptOptions.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select></div>
+        <div><label>Status</label>
+          <select value={fStatus} onChange={(e) => setFStatus(e.target.value)}>
+            <option value="">All</option>
+            <option value="active">Active</option>
+            <option value="inactive">Inactive</option>
+          </select></div>
+      </div>
       <div className="tbl-wrap">
-      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Status</th>{isAdmin && <th>Action</th>}</tr></thead>
+      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>{shownStudents.map((s) => (
           <tr key={s.id} style={s.active === false ? { opacity: 0.65 } : {}}>
             <td><b>{s.name}</b><br /><span className="muted">{s.phone}</span></td>
             <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.semester || '7th'}</td><td>{s.session}</td><td>{s.shift}</td>
             <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
-            {isAdmin && (
-              <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <button type="button" className="btn small" onClick={() => setEditing(editing && editing.id === s.id ? null : s)}>Edit</button>
-                {s.active === false
-                  ? <button type="button" className="btn small green" onClick={() => setStudentActive(s, true)}>Reactivate</button>
-                  : <button type="button" className="btn small red" onClick={() => setStudentActive(s, false)}>Deactivate</button>}
-              </span></td>
-            )}
+            <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {s.active !== false && <ResetCodeButton student={s} />}
+              {isAdmin && <button type="button" className="btn small" onClick={() => setEditing(editing && editing.id === s.id ? null : s)}>Edit</button>}
+              {isAdmin && (s.active === false
+                ? <button type="button" className="btn small green" onClick={() => setStudentActive(s, true)}>Reactivate</button>
+                : <button type="button" className="btn small red" onClick={() => setStudentActive(s, false)}>Deactivate</button>)}
+            </span></td>
           </tr>))}
         </tbody></table>
       </div>
@@ -996,10 +1186,14 @@ export function QrCards({ data, refresh, teacher = null }) {
   /* Reissue = regenerate the same card for a lost/damaged one. The QR still
      carries only the College Roll No.; the reissue is audit-logged. */
   async function reissue(s) {
-    if (!window.confirm(`Reissue the QR ID card for "${s.name}" (College Roll ${s.collegeRoll})?\n\nUse this when the student's card is lost or damaged. The new card has the same QR (College Roll No. only) and the reissue is recorded.`)) return;
+    /* Phase 7 (G-20): the reissue reason is collected and stored with
+       the audit entry, instead of an auto-generated text. Cancel on
+       the prompt aborts the reissue. */
+    const reason = window.prompt(`Reissue the QR ID card for "${s.name}" (College Roll ${s.collegeRoll})?\n\nUse this when the student's card is lost or damaged. The new card has the same QR (College Roll No. only) and the reissue is recorded.\n\nReason (optional):`, '');
+    if (reason === null) return;
     setMsg(''); setErr('');
     try {
-      const r = await api.post(`/api/students/${s.id}/reissue-card`, {});
+      const r = await api.post(`/api/students/${s.id}/reissue-card`, { reason: reason.trim() });
       setMsg(`Card reissued for ${s.name} — card version ${r.cardVersion}. The student can print the fresh card from his portal.`);
       if (refresh) refresh();
     } catch (ex) { setErr(ex.message); }
@@ -1338,35 +1532,83 @@ function LeaveDecisionTrail({ leave }) {
   );
 }
 
-export function Leaves({ approverName = '', isAdmin = false }) {
+export function Leaves({ approverName = '', isAdmin = false, data = null }) {
   const [leaves, setLeaves] = useState([]);
-  const load = () => api.get('/api/leaves').then((r) => setLeaves(r.leaves)).catch(() => {});
-  useEffect(() => { load(); }, []); // braces: never return the promise (React would treat it as the cleanup and crash on unmount)
+  /* Phase 7 (G-28): optional decision remarks, one shared input per
+     application, sent as the decision's reason. */
+  const [remarks, setRemarks] = useState({});
+  const [decideErr, setDecideErr] = useState('');
+  /* Phase 7 (C19a): server-backed filters — status / date range /
+     student. The student filter passes studentId only when the typed
+     roll number matches exactly one student in the loaded list;
+     otherwise the loaded list is narrowed on the client. */
+  const [fStatus, setFStatus] = useState('');
+  const [fFrom, setFFrom] = useState('');
+  const [fTo, setFTo] = useState('');
+  const [fStudent, setFStudent] = useState('');
+  const matchedStudents = fStudent.trim() && data
+    ? (data.students || []).filter((s) => String(s.collegeRoll) === fStudent.trim())
+    : [];
+  const studentIdParam = matchedStudents.length === 1 ? matchedStudents[0].id : '';
+  const load = () => {
+    const p = new URLSearchParams();
+    if (fStatus) p.set('status', fStatus);
+    if (fFrom) p.set('from', fFrom);
+    if (fTo) p.set('to', fTo);
+    if (studentIdParam) p.set('studentId', studentIdParam);
+    const qs = p.toString();
+    return api.get(`/api/leaves${qs ? `?${qs}` : ''}`).then((r) => setLeaves(r.leaves)).catch(() => {});
+  };
+  useEffect(() => { load(); }, [fStatus, fFrom, fTo, studentIdParam]); // eslint-disable-line react-hooks/exhaustive-deps
+  const shownLeaves = studentIdParam || !fStudent.trim() ? leaves : leaves.filter((l) => {
+    const q = fStudent.trim().toLowerCase();
+    return String(l.studentName || '').toLowerCase().includes(q) || String(l.collegeRoll || '').toLowerCase().includes(q);
+  });
   async function decide(id, status) {
     // decidedBy is taken from the session token on the server.
-    await api.post(`/api/leaves/${id}/decision`, { status });
-    load();
+    setDecideErr('');
+    try {
+      await api.post(`/api/leaves/${id}/decision`, { status, reason: (remarks[id] || '').trim() });
+      setRemarks((m) => ({ ...m, [id]: '' }));
+      load();
+    } catch (ex) { setDecideErr(ex.message); }
   }
   return (
     <div>
       <div className="card">
         <h3>Leave Applications</h3>
-        {leaves.map((l) => (
+        <div className="row no-print" style={{ alignItems: 'end', marginBottom: 10 }}>
+          <div><label>Status</label>
+            <select value={fStatus} onChange={(e) => setFStatus(e.target.value)}>
+              <option value="">All</option>
+              {['Pending', 'Approved', 'Rejected', 'Withdrawn'].map((s) => <option key={s} value={s}>{s}</option>)}
+            </select></div>
+          <div><label>From</label>
+            <input type="date" value={fFrom} onChange={(e) => setFFrom(e.target.value)} /></div>
+          <div><label>To</label>
+            <input type="date" value={fTo} onChange={(e) => setFTo(e.target.value)} /></div>
+          <div><label>Student (roll no. or name)</label>
+            <input value={fStudent} onChange={(e) => setFStudent(e.target.value)} placeholder="e.g. 232838" /></div>
+        </div>
+        {decideErr && <div className="error">{decideErr}</div>}
+        {shownLeaves.map((l) => (
           <div key={l.id}>
             <LeaveLetter
               leave={l}
               footerExtra={l.status === 'Pending' ? (
-                <span className="no-print">
-                  <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>{' '}
+                <span className="no-print" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input value={remarks[l.id] || ''} onChange={(e) => setRemarks((m) => ({ ...m, [l.id]: e.target.value }))}
+                    placeholder="Remarks (optional)" style={{ minWidth: 180 }} />
+                  <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>
                   <button className="btn small red" onClick={() => decide(l.id, 'Rejected')}>Reject</button>
                 </span>
               ) : null}
             />
             <LeaveDecisionTrail leave={l} />
-            {isAdmin && l.status !== 'Pending' && <LeaveOverrideForm leave={l} onDone={load} />}
+            {isAdmin && l.status !== 'Pending' && l.status !== 'Withdrawn' && <LeaveOverrideForm leave={l} onDone={load} />}
           </div>
         ))}
-        {leaves.length === 0 && <p className="muted">No leave applications.</p>}
+        {shownLeaves.length === 0 && <p className="muted">No leave applications.</p>}
       </div>
       <DisputesPanel />
     </div>
@@ -1453,7 +1695,7 @@ function PasswordField({ label, value, onChange, placeholder }) {
    verifies the current password, stores the new one as a scrypt hash
    and signs out the user's other sessions — this session stays signed
    in. Used by the teacher's My Account tab and the admin Settings. */
-export function ChangePassword() {
+export function ChangePassword({ onChanged = null }) {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -1464,7 +1706,7 @@ export function ChangePassword() {
   async function submit(e) {
     e.preventDefault();
     setMsg(''); setErr('');
-    if (next.length < 8) { setErr('New password must be at least 8 characters long.'); return; }
+    if (next.length < 6) { setErr('New password must be at least 6 characters long.'); return; }
     if (next === current) { setErr('New password must be different from your current password.'); return; }
     if (next !== confirm) { setErr('New password and Confirm New Password do not match.'); return; }
     setBusy(true);
@@ -1472,6 +1714,7 @@ export function ChangePassword() {
       await api.post('/api/auth/change-password', { currentPassword: current, newPassword: next });
       setMsg('Password updated — you stay signed in here; any other signed-in sessions were signed out.');
       setCurrent(''); setNext(''); setConfirm('');
+      if (onChanged) onChanged();
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
   }
@@ -1479,13 +1722,13 @@ export function ChangePassword() {
   return (
     <div className="card" style={{ marginTop: 16 }}>
       <h3>Change Password</h3>
-      <p className="muted">Choose a new password for your own account. You will need your current password. The new password must be at least 8 characters.</p>
+      <p className="muted">Choose a new password for your own account. You will need your current password. The new password must be at least 6 characters.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
       <form onSubmit={submit}>
         <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
           <PasswordField label="Current Password" value={current} onChange={setCurrent} placeholder="Your current password" />
-          <PasswordField label="New Password" value={next} onChange={setNext} placeholder="At least 8 characters" />
+          <PasswordField label="New Password" value={next} onChange={setNext} placeholder="At least 6 characters" />
           <PasswordField label="Confirm New Password" value={confirm} onChange={setConfirm} placeholder="Type the new password again" />
         </div>
         <button className="btn amber" style={{ marginTop: 14 }} disabled={busy}>
@@ -1496,8 +1739,52 @@ export function ChangePassword() {
   );
 }
 
+const TEACHER_PERMISSION_LABELS = {
+  canRegisterStudents: 'Register students',
+  canImportStudents: 'Import students (CSV)',
+  canReissueCards: 'Reissue ID cards',
+  canApproveLeaves: 'Approve / reject leaves',
+  canViewReports: 'View reports & exports',
+  canCreateLectures: 'Create lectures directly (ad-hoc marking)',
+  canExportReports: 'Export Reports',
+};
+
+/* Phase 7 (G-24): the teacher's own assignments + permission toggles,
+   read from his bootstrap teacher record — previously he could only
+   learn his scope by hitting 403s. Read-only. */
+export function MyAssignmentsCard({ teacher }) {
+  const assignments = Array.isArray(teacher.assignments) ? teacher.assignments : [];
+  const perms = teacher.permissions || {};
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>My Assignments &amp; Permissions</h3>
+      <p className="muted">The classes the Super Admin has assigned to you, and what your account is allowed to do. Only the Super Admin can change these.</p>
+      {assignments.length === 0 && <p className="muted">No classes are assigned to you yet.</p>}
+      {assignments.length > 0 && (
+        <div className="tbl-wrap">
+          <table><thead><tr><th>Department</th><th>Session</th><th>Shift</th><th>Subjects</th></tr></thead>
+            <tbody>{assignments.map((a, i) => (
+              <tr key={i}>
+                <td>{a.department}</td><td>{a.session}</td><td>{a.shift}</td>
+                <td>{Array.isArray(a.subjects) && a.subjects.length ? a.subjects.join(', ') : 'All subjects'}</td>
+              </tr>
+            ))}</tbody></table>
+        </div>
+      )}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
+        {Object.entries(TEACHER_PERMISSION_LABELS).map(([key, label]) => {
+          const on = perms[key] !== false;
+          return (
+            <span key={key} className={`chip ${on ? 'present' : 'none'}`}>{label}: {on ? 'Enabled' : 'Disabled'}</span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 /* Teacher's own account page: profile summary + change password. */
-export function MyAccount({ teacher }) {
+export function MyAccount({ teacher, onPasswordChanged = null }) {
   return (
     <div>
       <div className="card">
@@ -1509,7 +1796,79 @@ export function MyAccount({ teacher }) {
           <tr><td><b>Shift</b></td><td>{teacher.shift}</td></tr>
         </tbody></table>
       </div>
-      <ChangePassword />
+      <MyAssignmentsCard teacher={teacher} />
+      <ChangePassword onChanged={onPasswordChanged} />
+    </div>
+  );
+}
+
+/* Phase 7 (G-06): My Subjects — the teacher's subjects grouped by
+   class scope, from the bootstrap subjects + his assignments +
+   GET /api/lectures/mine?all=1. Read-only. A subject is his when it
+   appears in an assignment's subjects[] or its teacherId is him. */
+export function MySubjects({ teacher, data }) {
+  const [lectures, setLectures] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    api.get('/api/lectures/mine?all=1').then((r) => setLectures(r.lectures || [])).catch((ex) => { setErr(ex.message); setLectures([]); });
+  }, []);
+  const subjects = data.subjects || [];
+  const subjectByName = (name) => subjects.find((s) => s.name === name) || null;
+  const teacherNameById = (id) => {
+    const t = (data.teachers || []).find((x) => x.teacherId === id);
+    return t ? t.name : id;
+  };
+  /* Groups: key = department|session|shift. From assignments first,
+     then subjects assigned to him by teacherId that no assignment row
+     already covers. */
+  const groups = new Map();
+  const addToGroup = (scope, subjName) => {
+    const key = `${scope.department}|${scope.session || ''}|${scope.shift || ''}`;
+    if (!groups.has(key)) groups.set(key, { ...scope, subjects: [] });
+    const g = groups.get(key);
+    if (!g.subjects.some((x) => x.name === subjName)) g.subjects.push(subjectByName(subjName) || { name: subjName });
+  };
+  (teacher.assignments || []).forEach((a) => {
+    (a.subjects || []).forEach((name) => addToGroup(a, name));
+  });
+  subjects.filter((s) => s.teacherId === teacher.teacherId).forEach((s) => {
+    const covered = [...groups.values()].some((g) => g.subjects.some((x) => x.name === s.name));
+    if (!covered) addToGroup({ department: s.department || teacher.department || '', session: s.session || '', shift: teacher.shift || '' }, s.name);
+  });
+  const groupList = [...groups.values()];
+  const hasAny = groupList.some((g) => g.subjects.length > 0);
+  return (
+    <div className="card">
+      <h3>My Subjects</h3>
+      <p className="muted">The subjects assigned to you, grouped by class. Lecture counts and recent lectures come from your own lectures.</p>
+      {err && <div className="error">{err}</div>}
+      {lectures === null && <p className="muted">Loading…</p>}
+      {lectures !== null && !hasAny && <p className="muted">No subjects are assigned to you yet — the Super Admin assigns subjects in Teachers → Classes &amp; Permissions, or on the subject itself.</p>}
+      {lectures !== null && groupList.map((g, gi) => (
+        <div key={gi} style={{ borderTop: gi ? '1px dashed var(--line, #dde3ec)' : 'none', padding: '10px 0' }}>
+          <b>{g.department}</b>{g.session ? <span className="muted"> • {g.session}</span> : null}{g.shift ? <span className="muted"> • {g.shift}</span> : null}
+          {g.subjects.map((s) => {
+            const mine = (lectures || []).filter((l) => l.subject === s.name && l.teacherId === teacher.teacherId)
+              .slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+            const state = !s.teacherId
+              ? <span className="chip none">No teacher assigned on the subject record</span>
+              : s.teacherId === teacher.teacherId
+                ? <span className="chip present">Assigned to me</span>
+                : <span className="chip warn">Assigned to {teacherNameById(s.teacherId)}</span>;
+            return (
+              <div key={s.name} style={{ margin: '8px 0 8px 12px' }}>
+                <div><b>{s.name}</b> {state} <span className="muted">• {mine.length} lecture(s)</span></div>
+                {mine.slice(0, 5).map((l) => (
+                  <div key={l.id} className="muted" style={{ fontSize: 13, marginLeft: 12 }}>
+                    {l.date} — {l.status}{l.startTime ? ` • ${l.startTime}–${l.endTime}` : ''}
+                  </div>
+                ))}
+                {mine.length === 0 && <div className="muted" style={{ fontSize: 13, marginLeft: 12 }}>No lectures yet.</div>}
+              </div>
+            );
+          })}
+        </div>
+      ))}
     </div>
   );
 }
@@ -1518,15 +1877,33 @@ export function MyAccount({ teacher }) {
 /* Tab state lives in the app shell (sidebar navigation); this component
    simply renders the view the shell selected. */
 export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard', preset = null, goTo }) {
+  /* Phase 7 (C6): a teacher whose record carries mustChangePassword
+     (new account, or an Admin reset) lands on — and stays on — the
+     change-password screen until a successful change clears it. The
+     flag is re-read from the refreshed bootstrap record when present. */
+  const [pwChanged, setPwChanged] = useState(false);
+  const freshTeacher = (data.teachers || []).find((t) => t.teacherId === teacher.teacherId);
+  const mustChange = !pwChanged && (freshTeacher && typeof freshTeacher.mustChangePassword === 'boolean'
+    ? freshTeacher.mustChangePassword
+    : !!teacher.mustChangePassword);
+  if (mustChange) {
+    return (
+      <div>
+        <div className="error" style={{ marginBottom: 12 }}>Your password must be changed before continuing — please set a new password below.</div>
+        <MyAccount teacher={teacher} onPasswordChanged={() => { setPwChanged(true); if (refresh) refresh(); }} />
+      </div>
+    );
+  }
   return (
     <div>
       {tab === 'dashboard' && <Dashboard data={data} teacher={teacher} goTo={goTo} />}
       {tab === 'register' && <Register data={data} refresh={refresh} role="teacher" preset={preset} teacher={teacher} />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} teacher={teacher} />}
       {tab === 'scanner' && <Scanner data={data} teacher={teacher} />}
-      {tab === 'lectures' && <LecturesView teacher={teacher} />}
+      {tab === 'lectures' && <LecturesView teacher={teacher} data={data} />}
+      {tab === 'subjects' && <MySubjects teacher={teacher} data={data} />}
       {tab === 'reports' && <ReportsCenter data={data} />}
-      {tab === 'leaves' && <Leaves approverName={teacher.name} />}
+      {tab === 'leaves' && <Leaves approverName={teacher.name} data={data} />}
       {tab === 'account' && <MyAccount teacher={teacher} />}
     </div>
   );

@@ -252,6 +252,20 @@ function mode() { return backend().name; }
 /* ---------------------------- public API --------------------------- */
 
 async function listLectures() { return backend().list('lectures'); }
+
+/* Phase 7 (G-10): attendance records carry `method` (QR / Photo /
+   Manual / Leave) and `markedAt` (ISO timestamp) from creation.
+   Records written before that carry neither — and are NEVER
+   rewritten in storage. The per-record read paths below present
+   the honest defaults instead: a missing method reads as 'Unknown'
+   and a missing markedAt as null. The BULK list (listAttendance)
+   deliberately stays byte-faithful — backup/restore verification
+   and the storage migration compare it record-for-record — and
+   its consumers (stats.js) apply the same defaults themselves. */
+const withAttendanceReadDefaults = (a) => (a
+  ? { ...a, method: a.method || 'Unknown', markedAt: a.markedAt ?? null }
+  : a);
+
 async function listAttendance() { return backend().list('attendance'); }
 async function listAudit() { return backend().list('audit'); }
 
@@ -303,9 +317,9 @@ async function insertAttendance(doc) {
   }
 }
 
-async function findAttendance(lectureId, studentId) { return backend().getAttendance(lectureId, studentId); }
-async function attendanceForLecture(lectureId) { return backend().listAttendanceForLecture(lectureId); }
-async function attendanceForStudent(studentId) { return backend().listAttendanceForStudent(studentId); }
+async function findAttendance(lectureId, studentId) { return withAttendanceReadDefaults(await backend().getAttendance(lectureId, studentId)); }
+async function attendanceForLecture(lectureId) { return (await backend().listAttendanceForLecture(lectureId)).map(withAttendanceReadDefaults); }
+async function attendanceForStudent(studentId) { return (await backend().listAttendanceForStudent(studentId)).map(withAttendanceReadDefaults); }
 async function updateAttendance(id, patch) { return backend().updateAttendanceById(id, patch); }
 async function removeAttendance(id) { return backend().removeAttendanceById(id); }
 async function updateLecture(id, patch) { return backend().updateLectureById(id, patch); }

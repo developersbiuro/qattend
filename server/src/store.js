@@ -50,6 +50,9 @@ function migrate(data) {
      main document; lecture INSTANCES live in the records layer. */
   if (!Array.isArray(data.timetable)) { data.timetable = []; changed = true; }
   if (!Number.isFinite(Number(data.counters.timetable))) { data.counters.timetable = 0; changed = true; }
+  /* Phase 7 (G-01): Admin-managed holidays live in the main document. */
+  if (!Array.isArray(data.holidays)) { data.holidays = []; changed = true; }
+  if (!Number.isFinite(Number(data.counters.holiday))) { data.counters.holiday = 0; changed = true; }
   /* Phase 4: lectures that predate the lifecycle gain its fields in
      the document copy too (status Closed — they were held and marked
      under the old flow). The collections get the same treatment from
@@ -68,6 +71,11 @@ function migrate(data) {
        activation flow (College Roll + GC Roll proof). Nothing about
        the academic record changes. */
     if (!s.authStatus) { s.authStatus = s.passwordHash ? 'active' : 'unactivated'; changed = true; }
+    /* Phase 7: enrollment history (lite) + card issue history exist
+       on every student record, legacy ones included (empty until an
+       event is recorded — history is never backfilled by guesswork). */
+    if (!Array.isArray(s.enrollmentHistory)) { s.enrollmentHistory = []; changed = true; }
+    if (!Array.isArray(s.cardHistory)) { s.cardHistory = []; changed = true; }
   });
   /* Phase 2 teacher model (GAP-006/GAP-019): assignments, permission
      toggles and an active flag. Existing teachers keep working after
@@ -78,10 +86,22 @@ function migrate(data) {
      Admin narrows assignments afterwards in Teacher Management. */
   (data.teachers || []).forEach((t) => {
     if (t.active === undefined) { t.active = true; changed = true; }
+    /* Phase 7: existing teachers are NOT forced into a password
+       change (the live demo teachers keep logging in as before);
+       the flag is set only on teacher CREATE and Admin reset. */
+    if (t.mustChangePassword === undefined) { t.mustChangePassword = false; changed = true; }
     if (!t.permissions || typeof t.permissions !== 'object') {
-      t.permissions = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true, canCreateLectures: true };
+      t.permissions = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true, canCreateLectures: true, canExportReports: true };
       changed = true;
-    } else if (t.permissions.canCreateLectures === undefined) {
+    } else if (t.permissions.canExportReports === undefined) {
+      /* Phase 7: the export toggle starts from the teacher's
+         existing reports access — a teacher who could view reports
+         keeps exporting exactly as before until the Admin narrows
+         it; one who could not view them gains nothing. */
+      t.permissions.canExportReports = !!t.permissions.canViewReports;
+      changed = true;
+    }
+    if (t.permissions.canCreateLectures === undefined) {
       /* Phase 4: the ad-hoc ("instant") lecture toggle is new; existing
          teachers keep the ability they have always had — creating a
          lecture by opening a roster — until the Super Admin switches

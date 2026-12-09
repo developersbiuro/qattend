@@ -32,6 +32,7 @@ const NAV = {
     { id: 'register', tab: 'register', label: 'Register', icon: 'userPlus' },
     { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
     { id: 'lectures', tab: 'lectures', label: 'My Lectures', icon: 'clock' },
+    { id: 'subjects', tab: 'subjects', label: 'My Subjects', icon: 'book' },
     { id: 'leaves', tab: 'leaves', label: 'Leaves', icon: 'send' },
     { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
     { id: 'account', tab: 'account', label: 'My Account', icon: 'key' },
@@ -42,6 +43,7 @@ const NAV = {
     { id: 'attendance', tab: 'attendance', label: 'My Attendance', icon: 'list' },
     { id: 'apply', tab: 'apply', label: 'Apply Leave', icon: 'file' },
     { id: 'myleaves', tab: 'leaves', label: 'My Leaves', icon: 'send' },
+    { id: 'profile', tab: 'profile', label: 'Profile', icon: 'key' },
   ],
 };
 

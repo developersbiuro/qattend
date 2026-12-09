@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { api, LEAVE_REASONS } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
+import { ChangePassword } from './TeacherPortal.jsx';
 import { I, HeroRow, StatCard, AttendanceChart, QuickActions, RecentActivity } from './Dashboard.jsx';
 
 function Calendar({ history }) {
@@ -13,7 +14,9 @@ function Calendar({ history }) {
     const map = {};
     history.forEach((l) => {
       if (!map[l.date]) map[l.date] = [];
-      map[l.date].push(l.status);
+      /* Phase 7 (G-15): a cancelled lecture is its own calendar state,
+         not "Not Marked". */
+      map[l.date].push(l.lectureStatus === 'Cancelled' ? 'Cancelled' : l.status);
     });
     return map;
   }, [history]);
@@ -30,7 +33,8 @@ function Calendar({ history }) {
     const key = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     const st = byDate[key];
     if (!st) return 'day';
-    const marked = st.filter((x) => x !== 'Not Marked');
+    if (st.every((x) => x === 'Cancelled')) return 'day cancelled';
+    const marked = st.filter((x) => x !== 'Not Marked' && x !== 'Cancelled');
     if (!marked.length) return 'day';
     if (marked.every((x) => x === 'Present' || x === 'Late')) return 'day present';
     if (marked.every((x) => x === 'Absent')) return 'day absent';
@@ -54,7 +58,7 @@ function Calendar({ history }) {
           ? <div key={i} className="day empty" />
           : <div key={i} className={cls(d)}><span className="n">{d}</span></div>)}
       </div>
-      <p className="muted" style={{ marginTop: 8 }}>Green = all lectures present • Red = absent • Yellow = leave • Orange = mixed day</p>
+      <p className="muted" style={{ marginTop: 8 }}>Green = all lectures present • Red = absent • Yellow = leave • Orange = mixed day • Grey = lecture cancelled</p>
     </div>
   );
 }
@@ -92,7 +96,65 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
      would store it as the cleanup function and crash the whole app
      ("x is not a function") when this component unmounts. */
   useEffect(() => { load(); }, [student.id]);
+
+  /* Phase 7 (C19b / G-31): My Attendance filters — date range, subject
+     and status are applied by re-calling the summary endpoint (the
+     server filters the history). The unfiltered summary stays the
+     source for the dashboard and the other tabs. */
+  const [attFilters, setAttFilters] = useState({ from: '', to: '', subject: '', status: '' });
+  const [fSum, setFSum] = useState(null);
+  const attFiltered = !!(attFilters.from || attFilters.to || attFilters.subject || attFilters.status);
+  useEffect(() => {
+    if (!attFiltered) { setFSum(null); return; }
+    let cancelled = false;
+    const p = new URLSearchParams();
+    if (attFilters.from) p.set('from', attFilters.from);
+    if (attFilters.to) p.set('to', attFilters.to);
+    if (attFilters.subject) p.set('subject', attFilters.subject);
+    if (attFilters.status) p.set('status', attFilters.status);
+    api.get(`/api/student/${student.id}/summary?${p.toString()}`)
+      .then((r) => { if (!cancelled) setFSum(r); })
+      .catch(() => { if (!cancelled) setFSum(null); });
+    return () => { cancelled = true; };
+  }, [attFilters, student.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* Phase 7 (G-05): Profile tab — editable phone + feedback. */
+  const [phone, setPhone] = useState('');
+  const [pMsg, setPMsg] = useState('');
+  const [pErr, setPErr] = useState('');
+  const [pBusy, setPBusy] = useState(false);
+  useEffect(() => { if (sum) setPhone(sum.student.phone || ''); }, [sum && sum.student && sum.student.phone]); // eslint-disable-line react-hooks/exhaustive-deps
+  async function savePhone(e) {
+    e.preventDefault();
+    setPMsg(''); setPErr(''); setPBusy(true);
+    try {
+      await api.put('/api/student/profile', { phone: phone.trim() });
+      setPMsg('Phone number updated.');
+      load();
+    } catch (ex) { setPErr(ex.message); }
+    finally { setPBusy(false); }
+  }
+  async function withdrawLeave(l) {
+    if (!window.confirm(`Withdraw this leave application?\n\n${l.leaveType || 'Leave'} — ${l.fromDate} → ${l.toDate}\n\nA withdrawn application can no longer be approved or rejected.`)) return;
+    setMsg(''); setErr('');
+    try {
+      await api.post(`/api/leaves/${l.id}/withdraw`, {});
+      setMsg('Leave application withdrawn.');
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
+
   if (!sum) return <div className="card">Loading…</div>;
+  /* Phase 7 (G-15): the warn threshold comes from the summary payload
+     (the Admin's configured defaulter threshold), never hardcoded. */
+  const threshold = sum.threshold != null ? sum.threshold : 75;
+  const attSum = fSum || sum;
+  const attByDate = {};
+  attSum.history.forEach((l) => {
+    if (!attByDate[l.date]) attByDate[l.date] = [];
+    attByDate[l.date].push(l);
+  });
+  const attDates = Object.keys(attByDate).sort().reverse();
 
   const byDate = {};
   sum.history.forEach((l) => {
@@ -219,7 +281,9 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
               {sum.todayLectures.map((l) => (
                 <div className="roster-item" key={l.id}>
                   <div><b>{l.subject}</b><br /><span className="muted">{l.teacherName}</span></div>
-                  <span className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.status}</span>
+                  {l.lectureStatus === 'Cancelled'
+                    ? <span className="chip cancelled">Cancelled</span>
+                    : <span className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.status}</span>}
                 </div>
               ))}
             </div>
@@ -230,7 +294,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
             <div className="tbl-wrap"><table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
               <tbody>{sum.subjects.map((s) => (
                 <tr key={s.name}><td>{s.name}</td><td>{s.attended != null ? s.attended : s.present + (s.late || 0)}/{s.total}</td>
-                  <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
+                  <td><span className={`chip ${s.percentage < threshold ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
               </tbody></table></div>
           </div>
         </div>
@@ -250,26 +314,52 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
       {tab === 'attendance' && (
         <div>
           <div className="card">
+            <h3>Filter Attendance</h3>
+            <div className="row" style={{ alignItems: 'end' }}>
+              <div><label>From</label>
+                <input type="date" value={attFilters.from} onChange={(e) => setAttFilters((f) => ({ ...f, from: e.target.value }))} /></div>
+              <div><label>To</label>
+                <input type="date" value={attFilters.to} onChange={(e) => setAttFilters((f) => ({ ...f, to: e.target.value }))} /></div>
+              <div><label>Subject</label>
+                <select value={attFilters.subject} onChange={(e) => setAttFilters((f) => ({ ...f, subject: e.target.value }))}>
+                  <option value="">All Subjects</option>
+                  {sum.subjects.map((s) => <option key={s.name} value={s.name}>{s.name}</option>)}
+                </select></div>
+              <div><label>Status</label>
+                <select value={attFilters.status} onChange={(e) => setAttFilters((f) => ({ ...f, status: e.target.value }))}>
+                  <option value="">All Statuses</option>
+                  {['Present', 'Late', 'Absent', 'Leave', 'Not Marked'].map((s) => <option key={s} value={s}>{s}</option>)}
+                </select></div>
+              {attFiltered && (
+                <div style={{ flex: '0 0 auto' }}>
+                  <button type="button" className="btn small ghost" onClick={() => setAttFilters({ from: '', to: '', subject: '', status: '' })}>Clear filters</button>
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="card">
             <h3>Subject-wise Attendance</h3>
             <div className="tbl-wrap"><table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
-              <tbody>{sum.subjects.map((s) => (
+              <tbody>{attSum.subjects.map((s) => (
                 <tr key={s.name}><td>{s.name}</td><td>{s.attended != null ? s.attended : s.present + (s.late || 0)}/{s.total}</td>
-                  <td><span className={`chip ${s.percentage < 75 ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
+                  <td><span className={`chip ${s.percentage < threshold ? 'warn' : 'present'}`}>{s.percentage}%</span></td></tr>))}
               </tbody></table></div>
           </div>
-          <Calendar history={sum.history} />
+          <Calendar history={attSum.history} />
           <div className="card">
             <h3>History (lecture-by-lecture)</h3>
             <p className="muted">If a record looks wrong, use <b>Request Correction</b> next to it — your teacher reviews the request; attendance itself is never edited by students.</p>
             {dMsg && <div className="success">{dMsg}</div>}
             {dErr && <div className="error">{dErr}</div>}
-            {dates.map((d) => (
+            {attDates.map((d) => (
               <div key={d} style={{ marginBottom: 10 }}>
                 <b>{d}</b>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4, alignItems: 'center' }}>
-                  {byDate[d].map((l) => (
+                  {attByDate[d].map((l) => (
                     <span key={l.id} style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-                      <span className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.subject}: {l.status}</span>
+                      {l.lectureStatus === 'Cancelled'
+                        ? <span className="chip cancelled">{l.subject}: Cancelled</span>
+                        : <span className={`chip ${l.status === 'Not Marked' ? 'none' : l.status.toLowerCase()}`}>{l.subject}: {l.status}</span>}
                       {l.status !== 'Not Marked' && !openDisputeLectures.has(l.id) && disputeFor !== l.id && (
                         <button type="button" className="btn small ghost no-print" onClick={() => { setDisputeFor(l.id); setDisputeForm({ requestedStatus: ['Present', 'Late', 'Absent'].find((s) => s !== l.status), reason: '' }); setDMsg(''); setDErr(''); }}>Request Correction</button>
                       )}
@@ -279,8 +369,8 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
                     </span>
                   ))}
                 </div>
-                {byDate[d].some((l) => l.id === disputeFor) && (() => {
-                  const lec = byDate[d].find((l) => l.id === disputeFor);
+                {attByDate[d].some((l) => l.id === disputeFor) && (() => {
+                  const lec = attByDate[d].find((l) => l.id === disputeFor);
                   return (
                     <div className="no-print" style={{ marginTop: 8, border: '1px dashed var(--border)', borderRadius: 10, padding: 10 }}>
                       <b>{lec.subject} ({lec.date})</b> — current status: <b>{lec.status}</b>
@@ -371,17 +461,56 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
       {tab === 'leaves' && (
         <div className="card">
           <h3>My Leave Applications</h3>
+          {msg && <div className="success">{msg}</div>}
+          {err && <div className="error">{err}</div>}
           {sum.leaves.map((l) => (
-            <div className="roster-item" key={l.id}>
+            <div className="roster-item" key={l.id} style={l.status === 'Withdrawn' ? { opacity: 0.6 } : {}}>
               <div><b>{l.leaveType || 'Leave'}</b> — {l.fromDate} → {l.toDate} ({l.totalDays || 1} day{(l.totalDays || 1) > 1 ? 's' : ''})<br />
-                <span className="muted">{l.reason}{l.reasonDetail ? ` — ${l.reasonDetail}` : ''}{l.semester ? ` • ${l.semester}` : ''}{l.decidedBy ? ` • Decided by: ${l.decidedBy}` : ''}</span></div>
+                <span className="muted">{l.reason}{l.reasonDetail ? ` — ${l.reasonDetail}` : ''}{l.semester ? ` • ${l.semester}` : ''}{l.decidedBy ? ` • Decided by: ${l.decidedBy}` : ''}{l.decisionReason ? ` • Remarks: ${l.decisionReason}` : ''}</span></div>
               <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                <span className={`chip ${l.status === 'Approved' ? 'present' : l.status === 'Rejected' ? 'absent' : 'leave'}`}>{l.status}</span>
+                <span className={`chip ${l.status === 'Approved' ? 'present' : l.status === 'Rejected' ? 'absent' : l.status === 'Withdrawn' ? 'none' : 'leave'}`}>{l.status}</span>
+                {l.status === 'Pending' && (
+                  <button type="button" className="btn small red no-print" onClick={() => withdrawLeave(l)}>Withdraw</button>
+                )}
                 <button type="button" className="btn small no-print" onClick={() => printLeave(l.id)}>🖨 Print</button>
               </span>
             </div>
           ))}
           {sum.leaves.length === 0 && <p className="muted">No applications yet.</p>}
+        </div>
+      )}
+
+      {tab === 'profile' && (
+        <div>
+          <div className="card">
+            <h3>My Profile</h3>
+            <table><tbody>
+              <tr><td style={{ width: 180 }}><b>Name</b></td><td>{sum.student.name}</td></tr>
+              <tr><td><b>College Roll No</b></td><td>{sum.student.collegeRoll}</td></tr>
+              <tr><td><b>GC Roll No</b></td><td>{sum.student.gcRoll}</td></tr>
+              <tr><td><b>Department</b></td><td>{sum.student.department}</td></tr>
+              <tr><td><b>Programme</b></td><td>{sum.student.program || '—'}</td></tr>
+              <tr><td><b>Semester</b></td><td>{sum.student.semester ? `${sum.student.semester} Semester` : '—'}</td></tr>
+              <tr><td><b>Session</b></td><td>{sum.student.session}</td></tr>
+              <tr><td><b>Shift</b></td><td>{sum.student.shift}</td></tr>
+              <tr><td><b>Status</b></td><td>{sum.student.active === false ? 'Inactive (deactivated)' : 'Active'}</td></tr>
+            </tbody></table>
+            <p className="muted" style={{ marginTop: 8 }}>These details are kept by the college office — if any of them is wrong, please contact the office. You can update your phone number yourself below.</p>
+            {pMsg && <div className="success">{pMsg}</div>}
+            {pErr && <div className="error">{pErr}</div>}
+            <form onSubmit={savePhone}>
+              <div className="row" style={{ alignItems: 'end' }}>
+                <div style={{ maxWidth: 280 }}>
+                  <label>Phone Number</label>
+                  <input value={phone} onChange={(e) => setPhone(e.target.value)} required />
+                </div>
+                <div style={{ flex: '0 0 auto' }}>
+                  <button className="btn amber" disabled={pBusy}>{pBusy ? 'Saving…' : 'Save Phone'}</button>
+                </div>
+              </div>
+            </form>
+          </div>
+          <ChangePassword />
         </div>
       )}
 

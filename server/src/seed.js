@@ -198,6 +198,10 @@ function buildSeed() {
 
   students.forEach((s) => {
     s.active = true; s.cardVersion = 1; s.semester = '7th';
+    /* Phase 7: enrollment + card histories exist from birth (the API
+       create path records the first entries; seed records start with
+       empty histories rather than invented ones). */
+    s.enrollmentHistory = []; s.cardHistory = [];
     /* Phase 2 student auth (GAP-001): demo students are seeded
        ACTIVATED, with their password set to their GC Roll No. — so the
        published demo login (College Roll + GC Roll number, now entered
@@ -212,7 +216,7 @@ function buildSeed() {
      are derived from the lecture plans above — the scopes and subjects
      he actually teaches — and every permission toggle starts enabled.
      The Super Admin can narrow both in Teacher Management. */
-  const TEACHER_PERMISSIONS = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true, canCreateLectures: true };
+  const TEACHER_PERMISSIONS = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true, canCreateLectures: true, canExportReports: true };
   teachers.forEach((t) => {
     const byScope = new Map();
     Object.entries(plans).forEach(([key, combos]) => {
@@ -227,6 +231,9 @@ function buildSeed() {
     t.permissions = { ...TEACHER_PERMISSIONS };
     t.active = true;
     t.lastLogin = null;
+    /* Phase 7: existing/demo teachers are never force-flagged for a
+       password change; the flag is set on CREATE and Admin reset. */
+    t.mustChangePassword = false;
   });
 
   const scopeOf = (s) => `${s.department}|${s.session}|${s.shift}`;
@@ -339,6 +346,10 @@ function buildSeed() {
     /* Phase 4: recurring timetable entries (Admin-managed). Lecture
        instances generated from them live with the other lectures. */
     timetable: [],
+    /* Phase 7 (G-01): Admin-managed holidays — generation skips
+       these dates and creating one auto-cancels untouched Scheduled
+       lectures on it. */
+    holidays: [],
     academic: seededAcademic.academic,
     // NOTE: no `sessions` here — login tokens live in their own store
     // (see sessions.js), never inside this document.
@@ -348,7 +359,7 @@ function buildSeed() {
     notifications: [],
     disputes: [],
     settings: { defaulterThreshold: 75, lateCountsAsAttended: true, excludeApprovedLeave: true },
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0, notification: 0, dispute: 0 },
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0 },
   };
 }
 

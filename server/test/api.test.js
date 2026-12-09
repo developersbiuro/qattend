@@ -970,6 +970,10 @@ test('phase2 teacher scoping: assignments + permission toggles enforced on every
   assert.equal(mk.status, 200, JSON.stringify(mk.json));
   assert.equal(mk.json.teacher.assignments.length, 1);
   const t201 = await loginTeacher('T-201', 'Scoped#201');
+  /* Phase 7 (S8): a teacher created by the Admin must change his
+     password before the guard lets him use the portal — perform the
+     real first-login change here (the session survives it). */
+  assert.equal((await req('POST', '/api/auth/change-password', { token: t201, body: { currentPassword: 'Scoped#201', newPassword: 'Scoped#201-new' } })).status, 200);
 
   // Roster: assigned scope+subject opens; another subject / class is 403.
   const rosterBody = { ...SCOPE, subject: SUBJ, date: '2026-06-01' };
@@ -1028,6 +1032,8 @@ test('phase2 teacher scoping: assignments + permission toggles enforced on every
   });
   assert.equal(mk2.status, 200, JSON.stringify(mk2.json));
   const t202 = await loginTeacher('T-202', 'Toggle#202');
+  /* Phase 7 (S8): first-login password change, as for T-201 above. */
+  assert.equal((await req('POST', '/api/auth/change-password', { token: t202, body: { currentPassword: 'Toggle#202', newPassword: 'Toggle#202-new' } })).status, 200);
   assert.equal((await req('POST', '/api/students', { token: t202, body: { name: 'No Reg', collegeRoll: '900213', gcRoll: '900313', phone: '0300-0000213', ...SCOPE } })).status, 403);
   assert.equal((await req('POST', '/api/students/bulk', { token: t202, body: { students: [] } })).status, 403);
   assert.equal((await req('POST', `/api/students/${tokens.studentId}/reissue-card`, { token: t202, body: {} })).status, 403);
@@ -1620,6 +1626,11 @@ test('phase4 ad-hoc lectures: canCreateLectures toggle gates instant creation on
      in Teacher Management. */
   const boot = await req('GET', '/api/bootstrap', { token: tokens.admin });
   const t101 = boot.json.teachers.find((t) => t.teacherId === 'T-101');
+  /* Phase 7 (S26): assignment subjects must be real subject records —
+     create the two ad-hoc subjects first, then assign them. */
+  for (const name of ['Web Engineering', 'Artificial Intelligence']) {
+    assert.equal((await req('POST', '/api/subjects', { token: tokens.admin, body: { name, department: 'Information Technology' } })).status, 200);
+  }
   const assignments = t101.assignments.map((a) => (a.department === 'Information Technology' && a.session === '2023-2027' && a.shift === 'Evening')
     ? { ...a, subjects: [...new Set([...(a.subjects || []), 'Web Engineering', 'Artificial Intelligence'])] }
     : a);
@@ -2261,17 +2272,15 @@ test('phase6 add-ons: cascading rules, class promotion, subject teachers, grid d
   assert.equal(progs['BS-IT'], 'Information Technology');
   assert.equal(progs['ADP-IT'], 'Information Technology');
   assert.equal(progs['BS-CS'], 'Computer Science');
-  assert.equal(progs['BS-SE'], 'Software Engineering', 'Phase 7 (S25): the Software Engineering department exists in the seed, so BS-SE belongs to it (was Computer Science under the old first-match inference)');
+  assert.equal(progs['BS-SE'], 'Software Engineering', 'S25: BS-SE corrected to Software Engineering');
   assert.equal(progs['BS English'], 'English');
   assert.equal(progs['BS Mathematics'], 'Mathematics');
-  /* Phase 7 (S25) supersedes the two assertions that stood here:
-     ADP Commerce / BBA are no longer department-null — seedAcademic
-     creates the 'Commerce' department and the strict seeding assigns
-     them to it (null used to mean "appears under all", the owner's
-     live defect). The full strict mapping is asserted in the
-     'phase7 cascade strict' group below. */
-  assert.equal(progs['ADP Commerce'], 'Commerce');
-  assert.equal(progs['BBA'], 'Commerce');
+  /* Phase 7 (S25) supersedes the Phase 6 expectation below: commerce
+     programmes are NO longer left null ("appears under all") — the
+     Commerce department is created and both programmes live there. */
+  assert.equal(progs['ADP Commerce'], 'Commerce', 'S25: ADP Commerce is assigned to the created Commerce department');
+  assert.equal(progs['BBA'], 'Commerce', 'S25: BBA is assigned to the created Commerce department');
+  assert.equal(progs['BS-SE'], 'Software Engineering', 'S25: BS-SE belongs to Software Engineering');
 
   /* --- Cascade: server validation on student create --- */
   const mismatch = await req('POST', '/api/students', { ...ADM, body: stu({ department: 'Computer Science', program: 'BS-IT' }) });
@@ -2387,6 +2396,536 @@ test('phase6 add-ons: cascading rules, class promotion, subject teachers, grid d
   await resetAll();
 });
 
+/* ============================ Phase 7 ============================= */
+/* Server-side Phase 7: safety (G-11/G-17), cascade strictness (S25),
+   relationship integrity (S26), reassignment (G-02/G-03), teacher
+   flags, holidays (G-01), room conflicts (G-21), semester snapshot
+   (G-12), method+markedAt (G-10), nine export types (G-18), rename
+   cascade (G-26), leave withdraw (G-16), filters + histories. */
+
+test('phase7 safety: teacher DELETE route gone (404); announce + subject-create audited', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const del = await req('DELETE', '/api/teachers/T-103', ADM);
+  assert.equal(del.status, 404, 'DELETE /api/teachers/:id must not exist');
+  const list = await req('GET', '/api/admin/teachers', ADM);
+  assert.ok(list.json.teachers.some((t) => t.teacherId === 'T-103'), 'the teacher record survives the DELETE attempt');
+  // Announcement is audited with audience + recipient count
+  const ann = await req('POST', '/api/notifications/announce', { ...ADM, body: { audience: 'teachers', message: 'Phase 7 audit probe' } });
+  assert.equal(ann.status, 200);
+  assert.ok(ann.json.sent >= 3);
+  // Subject creation via the Register path (/api/subjects) is audited
+  const sub = await req('POST', '/api/subjects', { ...ADM, body: { name: 'Audit Probe Subject', department: SCOPE.department } });
+  assert.equal(sub.status, 200, JSON.stringify(sub.json));
+  const audit = await req('GET', '/api/audit', ADM);
+  const annEntry = audit.json.audit.find((a) => a.type === 'announcement');
+  assert.ok(annEntry, 'announcement audit entry missing');
+  assert.equal(annEntry.count, ann.json.sent);
+  assert.ok(audit.json.audit.some((a) => a.type === 'subject-create' && /Audit Probe Subject/.test(a.reason || '')), 'subject-create audit entry missing');
+});
+
+test('phase7 cascade strict: S25 mapping + one-time migration + S26 relationship validation', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  /* --- Final mapping for the 9 known programmes (S25) --- */
+  const acad = await req('GET', '/api/academic', ADM);
+  assert.equal(acad.status, 200);
+  const progs = Object.fromEntries(acad.json.programmes.map((p) => [p.name, p.department]));
+  assert.deepEqual(
+    Object.fromEntries(['BS-IT', 'ADP-IT', 'BS-CS', 'ADP-CS', 'BS-SE', 'BS English', 'BS Mathematics', 'BBA', 'ADP Commerce'].map((k) => [k, progs[k]])),
+    {
+      'BS-IT': 'Information Technology', 'ADP-IT': 'Information Technology',
+      'BS-CS': 'Computer Science', 'ADP-CS': 'Computer Science',
+      'BS-SE': 'Software Engineering', 'BS English': 'English', 'BS Mathematics': 'Mathematics',
+      BBA: 'Commerce', 'ADP Commerce': 'Commerce',
+    },
+    'every known programme has exactly its S25 department',
+  );
+  assert.ok(acad.json.departments.some((d) => d.name === 'Commerce' && d.active !== false), 'an active Commerce department exists');
+  assert.ok(acad.json.programmes.every((p) => p.department), 'zero programmes remain department-null after load');
+
+  /* --- One-time stamped migration over a production-mirroring fixture --- */
+  const store = require('../src/store');
+  const seed = require('../src/seed');
+  const doc = seed.buildSeed();
+  const seededAcad = store.migrate(doc); // build the academic records the way load does
+  assert.ok(seededAcad !== undefined);
+  const fx = seed.buildSeed();
+  // Mirror production: BS-SE under Computer Science, commerce programmes null, no Commerce dept
+  fx.academic = seed.seedAcademic(fx).academic;
+  fx.academic.departments = fx.academic.departments.filter((d) => d.name !== 'Commerce');
+  fx.academic.programmes.forEach((p) => {
+    if (p.name === 'BS-SE') p.department = 'Computer Science';
+    if (p.name === 'BBA' || p.name === 'ADP Commerce') p.department = null;
+  });
+  delete fx.migrations;
+  store.migrate(fx);
+  const fxProgs = Object.fromEntries(fx.academic.programmes.map((p) => [p.name, p.department]));
+  assert.equal(fxProgs['BS-SE'], 'Software Engineering', 'migration corrects BS-SE');
+  assert.equal(fxProgs.BBA, 'Commerce');
+  assert.equal(fxProgs['ADP Commerce'], 'Commerce');
+  assert.ok(fx.academic.departments.some((d) => d.name === 'Commerce'), 'migration creates the Commerce department');
+  assert.ok(fx.migrations && fx.migrations.cascadeStrictV7, 'migration is stamped');
+  // One-time only: an Admin change made afterwards is never fought
+  fx.academic.programmes.find((p) => p.name === 'BS-SE').department = 'Computer Science';
+  store.migrate(fx);
+  assert.equal(fx.academic.programmes.find((p) => p.name === 'BS-SE').department, 'Computer Science', 'stamped migration does not re-apply');
+
+  /* --- Strict validation: null-department programme cannot be used --- */
+  const noDept = await req('POST', '/api/academic/programmes', { ...ADM, body: { name: 'BS Unassigned Probe', department: '' } });
+  assert.equal(noDept.status, 200, JSON.stringify(noDept.json));
+  assert.equal(noDept.json.record.department, null, 'explicit empty department stays representable via Academic Structure');
+  const stuBase = { name: 'Strict Probe', collegeRoll: '249001', gcRoll: '129001', phone: '0300-0001001', session: SCOPE.session, shift: SCOPE.shift, semester: '3rd' };
+  const useNull = await req('POST', '/api/students', { ...ADM, body: { ...stuBase, department: 'Commerce', program: 'BS Unassigned Probe' } });
+  assert.equal(useNull.status, 400);
+  assert.match(useNull.json.error, /has no department assigned/);
+  // ADP Commerce belongs to Commerce ONLY (the owner's live defect)
+  const wrongDept = await req('POST', '/api/students', { ...ADM, body: { ...stuBase, department: 'Software Engineering', program: 'ADP Commerce' } });
+  assert.equal(wrongDept.status, 400);
+  assert.match(wrongDept.json.error, /belongs to the Commerce department/);
+  const rightDept = await req('POST', '/api/students', { ...ADM, body: { ...stuBase, department: 'Commerce', program: 'ADP Commerce' } });
+  assert.equal(rightDept.status, 200, JSON.stringify(rightDept.json));
+
+  /* --- S26 relationship validation --- */
+  const ghostProg = await req('POST', '/api/academic/programmes', { ...ADM, body: { name: 'BS Ghost', department: 'Nowhere Department' } });
+  assert.equal(ghostProg.status, 400, 'programme with a non-existent department is refused');
+  assert.match(ghostProg.json.error, /Department/);
+  const english = acad.json.departments.find((d) => d.name === 'English');
+  assert.equal((await req('POST', `/api/academic/departments/${english.id}/deactivate`, ADM)).status, 200);
+  const deactStu = await req('POST', '/api/students', { ...ADM, body: { ...stuBase, collegeRoll: '249002', gcRoll: '129002', department: 'English', program: 'BS English' } });
+  assert.equal(deactStu.status, 400, 'student create pointing at a deactivated department is refused');
+  assert.match(deactStu.json.error, /Department/);
+  const badSession = await req('POST', '/api/timetable', { ...ADM, body: { ...TT_BASE(), session: '1999-2003' } });
+  assert.equal(badSession.status, 400, 'timetable entry with an unknown session is refused');
+  assert.match(badSession.json.error, /Session/);
+  const badAssign = await req('POST', '/api/teachers', {
+    ...ADM,
+    body: {
+      name: 'Assign Probe', teacherId: 'T-499', department: SCOPE.department, shift: 'Evening', password: 'Assign#499',
+      assignments: [{ department: 'No Such Department', session: SCOPE.session, shift: SCOPE.shift, subjects: [] }],
+    },
+  });
+  assert.equal(badAssign.status, 400, 'assignment naming an unknown department is refused');
+  assert.match(badAssign.json.error, /department/i);
+  await resetAll();
+});
+
+test('phase7 reassign: single + bulk + future-counts; ineligible refused; history untouched', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const mkT = await req('POST', '/api/teachers', {
+    ...ADM,
+    body: {
+      name: 'Reassign Target', teacherId: 'T-400', department: SCOPE.department, shift: SCOPE.shift, password: 'Target#400',
+      assignments: [{ ...SCOPE, subjects: [SUBJ] }],
+    },
+  });
+  assert.equal(mkT.status, 200, JSON.stringify(mkT.json));
+  const entry = await req('POST', '/api/timetable', { ...ADM, body: TT_BASE() });
+  assert.equal(entry.status, 200, JSON.stringify(entry.json));
+  const counts = await req('GET', '/api/teachers/T-101/future-counts', ADM);
+  assert.equal(counts.status, 200);
+  assert.ok(counts.json.lectures >= 1, 'T-101 has future Scheduled lectures');
+  assert.equal(counts.json.timetableEntries, 1);
+  assert.equal((await req('GET', '/api/teachers/T-999/future-counts', ADM)).status, 404);
+  // Single reassign: Scheduled lecture T-101 -> T-400 (covers the scope)
+  const mine = await req('GET', '/api/lectures/mine?teacherId=T-101', ADM);
+  const lec = mine.json.lectures.find((l) => l.status === 'Scheduled');
+  assert.ok(lec);
+  const one = await req('POST', `/api/lectures/${lec.id}/reassign`, { ...ADM, body: { teacherId: 'T-400' } });
+  assert.equal(one.status, 200, JSON.stringify(one.json));
+  assert.equal(one.json.lecture.teacherId, 'T-400');
+  assert.equal(one.json.lecture.teacherName, 'Reassign Target');
+  // Ineligible: T-102 is not assigned to this scope/subject
+  const lec2 = mine.json.lectures.find((l) => l.status === 'Scheduled' && l.id !== lec.id);
+  const bad = await req('POST', `/api/lectures/${lec2.id}/reassign`, { ...ADM, body: { teacherId: 'T-102' } });
+  assert.equal(bad.status, 400);
+  assert.match(bad.json.error, /not assigned/);
+  // Unknown lecture 404; a Closed (historical) lecture cannot move (409)
+  assert.equal((await req('POST', '/api/lectures/LEC-99999/reassign', { ...ADM, body: { teacherId: 'T-400' } })).status, 404);
+  const closed = await req('GET', '/api/lectures/mine?all=1&status=Closed&teacherId=T-101', ADM);
+  assert.ok(closed.json.lectures.length > 0);
+  assert.equal((await req('POST', `/api/lectures/${closed.json.lectures[0].id}/reassign`, { ...ADM, body: { teacherId: 'T-400' } })).status, 409);
+  // Bulk: remaining future Scheduled lectures + the timetable entry move
+  const bulk = await req('POST', '/api/teachers/T-101/reassign-future', { ...ADM, body: { toTeacherId: 'T-400' } });
+  assert.equal(bulk.status, 200, JSON.stringify(bulk.json));
+  assert.ok(bulk.json.movedLectures >= 1, 'bulk moved the remaining future lectures');
+  assert.equal(bulk.json.movedEntries, 1);
+  assert.equal(bulk.json.skippedLectures, 0);
+  // History untouched: T-101's Closed lectures still carry T-101
+  const closedAfter = await req('GET', '/api/lectures/mine?all=1&status=Closed&teacherId=T-101', ADM);
+  assert.equal(closedAfter.json.lectures.length, closed.json.lectures.length, 'historical lectures were not moved');
+  // Deactivated target refused
+  await req('PUT', '/api/teachers/T-400', { ...ADM, body: { active: false } });
+  const toInactive = await req('POST', '/api/teachers/T-103/reassign-future', { ...ADM, body: { toTeacherId: 'T-400' } });
+  assert.equal(toInactive.status, 400);
+  const audit = await req('GET', '/api/audit', ADM);
+  assert.ok(audit.json.audit.some((a) => a.type === 'lecture-reassign'), 'lecture-reassign audited');
+  assert.ok(audit.json.audit.some((a) => a.type === 'teacher-reassign-future'), 'teacher-reassign-future audited');
+  await resetAll();
+});
+
+test('phase7 teacher flags: canExportReports migration + export 403; mustChangePassword lifecycle', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  /* Migration unit: canExportReports follows the stored canViewReports */
+  const store = require('../src/store');
+  const seed = require('../src/seed');
+  const docA = seed.buildSeed();
+  docA.teachers[0].permissions = { canViewReports: true };
+  store.migrate(docA);
+  assert.equal(docA.teachers[0].permissions.canExportReports, true, 'view=true migrates export=true');
+  const docB = seed.buildSeed();
+  docB.teachers[0].permissions = { canViewReports: false };
+  store.migrate(docB);
+  assert.equal(docB.teachers[0].permissions.canExportReports, false, 'view=false migrates export=false');
+  assert.equal(docB.teachers[0].mustChangePassword, false, 'existing teachers are NOT force-flagged');
+
+  /* New teacher: export toggle defaults false; mustChangePassword set */
+  const mk = await req('POST', '/api/teachers', { ...ADM, body: { name: 'Flag Teacher', teacherId: 'T-401', department: SCOPE.department, shift: 'Evening', password: 'Teach#401' } });
+  assert.equal(mk.status, 200, JSON.stringify(mk.json));
+  assert.equal(mk.json.teacher.permissions.canExportReports, false, 'new teacher export toggle defaults false');
+  assert.equal(mk.json.teacher.mustChangePassword, true, 'create sets mustChangePassword');
+  const login = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-401', password: 'Teach#401' } });
+  assert.equal(login.status, 200);
+  assert.equal(login.json.teacher.mustChangePassword, true, 'login payload carries the flag');
+  const t401 = login.json.token;
+  // Guard: everything except change-password / logout / bootstrap is 403
+  const blocked = await req('GET', '/api/leaves', { token: t401 });
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.json.mustChangePassword, true);
+  assert.equal((await req('GET', '/api/bootstrap', { token: t401 })).status, 200, 'bootstrap stays reachable');
+  const changed = await req('POST', '/api/auth/change-password', { token: t401, body: { currentPassword: 'Teach#401', newPassword: 'Teach#401-new' } });
+  assert.equal(changed.status, 200, JSON.stringify(changed.json));
+  assert.equal((await req('GET', '/api/leaves', { token: t401 })).status, 200, 'guard clears after the password change');
+  // Export gate: canViewReports on (default) but canExportReports off -> 403
+  const prev = await req('GET', '/api/exports/preview?type=summary', { token: t401 });
+  assert.equal(prev.status, 403);
+  assert.match(prev.json.error, /Exporting reports is disabled/);
+  assert.equal((await req('PUT', '/api/teachers/T-401', { ...ADM, body: { permissions: { canExportReports: true } } })).status, 200);
+  assert.equal((await req('GET', '/api/exports/preview?type=summary', { token: t401 })).status, 200, 'export allowed once the toggle is on');
+  /* Admin reset sets the flag again */
+  assert.equal((await req('POST', '/api/teachers/T-101/reset-password', { ...ADM, body: { password: 'Reset#101' } })).status, 200);
+  const relogin = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'Reset#101' } });
+  assert.equal(relogin.json.teacher.mustChangePassword, true, 'Admin reset sets mustChangePassword');
+  await resetAll();
+});
+
+test('phase7 holidays: generation skip + auto-cancel + totals unchanged', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const entry = await req('POST', '/api/timetable', { ...ADM, body: TT_BASE() });
+  assert.equal(entry.status, 200, JSON.stringify(entry.json));
+  const totalsBefore = (await req('GET', '/api/reports/query', ADM)).json.totals;
+  const mine = await req('GET', '/api/lectures/mine?teacherId=T-101', ADM);
+  const future = mine.json.lectures.filter((l) => l.status === 'Scheduled' && l.date > p4today());
+  assert.ok(future.length > 0);
+  const D = future[future.length - 1].date;
+  const hol = await req('POST', '/api/holidays', { ...ADM, body: { date: D, name: 'Phase 7 Test Holiday' } });
+  assert.equal(hol.status, 200, JSON.stringify(hol.json));
+  assert.ok(hol.json.autoCancelled >= 1, 'untouched Scheduled lectures on the holiday were auto-cancelled');
+  const after = await req('GET', `/api/lectures/mine?all=1&status=Cancelled&teacherId=T-101`, ADM);
+  assert.ok(after.json.lectures.some((l) => l.date === D && l.cancelReason === 'Holiday'), 'auto-cancelled lecture carries the Holiday reason');
+  const totalsAfter = (await req('GET', '/api/reports/query', ADM)).json.totals;
+  assert.deepEqual(totalsAfter, totalsBefore, 'attendance totals unchanged by the holiday auto-cancel');
+  const dup = await req('POST', '/api/holidays', { ...ADM, body: { date: D, name: 'Duplicate Holiday' } });
+  assert.equal(dup.status, 409, 'duplicate active holiday date refused');
+  assert.equal((await req('POST', '/api/holidays', { ...ADM, body: { date: 'not-a-date', name: 'X' } })).status, 400);
+  // Generation skips the holiday date for a fresh entry spanning it
+  const dayName = new Date(`${D}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
+  const e2 = await req('POST', '/api/timetable', {
+    ...ADM,
+    body: { ...TT_BASE(), subject: 'Database Systems', day: dayName, startTime: '12:00', endTime: '13:00', room: 'Lab 9', effectiveFrom: D, effectiveTo: p4plus(40) },
+  });
+  assert.equal(e2.status, 200, JSON.stringify(e2.json));
+  assert.ok(e2.json.generation.skippedHolidays >= 1, 'generation reported the skipped holiday');
+  const mine2 = await req('GET', '/api/lectures/mine?all=1&status=Scheduled,Open,Closed,Cancelled&teacherId=T-101', ADM);
+  assert.ok(!mine2.json.lectures.some((l) => l.date === D && l.subject === 'Database Systems'), 'no lecture was generated on the holiday');
+  // Teachers see active holidays; students cannot read the list
+  const tList = await req('GET', '/api/holidays', { token: tokens.t101 });
+  assert.equal(tList.status, 200);
+  assert.ok(tList.json.holidays.some((h) => h.date === D));
+  assert.equal((await req('GET', '/api/holidays', { token: tokens.student })).status, 403);
+  const audit = await req('GET', '/api/audit', ADM);
+  assert.ok(audit.json.audit.some((a) => a.type === 'holiday-create'), 'holiday-create audited');
+  assert.ok(audit.json.audit.some((a) => a.type === 'lecture-cancel' && a.reason === 'Holiday'), 'auto-cancels audited as lecture-cancel/Holiday');
+  await resetAll();
+});
+
+test('phase7 room conflict: same room + day + overlapping time is a 409 naming the entry', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const e1 = await req('POST', '/api/timetable', { ...ADM, body: { ...TT_BASE(), day: 'Monday', startTime: '09:00', endTime: '10:00', room: 'Room X' } });
+  assert.equal(e1.status, 200, JSON.stringify(e1.json));
+  const clash = await req('POST', '/api/timetable', {
+    ...ADM,
+    body: {
+      department: 'Computer Science', programme: 'BS-CS', session: '2022-2026', semester: '7th', shift: 'Morning',
+      subject: 'Data Structures', teacherId: 'T-102', day: 'Monday', startTime: '09:30', endTime: '10:30', room: 'Room X',
+      effectiveFrom: p4today(), effectiveTo: p4plus(20),
+    },
+  });
+  assert.equal(clash.status, 409, JSON.stringify(clash.json));
+  assert.match(clash.json.error, /Room conflict/);
+  assert.match(clash.json.error, /Programming Fundamentals/, 'the message names the conflicting entry');
+  const okOtherRoom = await req('POST', '/api/timetable', {
+    ...ADM,
+    body: {
+      department: 'Computer Science', programme: 'BS-CS', session: '2022-2026', semester: '7th', shift: 'Morning',
+      subject: 'Data Structures', teacherId: 'T-102', day: 'Monday', startTime: '09:30', endTime: '10:30', room: 'Room Y',
+      effectiveFrom: p4today(), effectiveTo: p4plus(20),
+    },
+  });
+  assert.equal(okOtherRoom.status, 200, 'a different room at the same time is fine');
+  await resetAll();
+});
+
+test('phase7 semester snapshot: reports attribute rows to the LECTURE semester after promotion', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const stu = await req('POST', '/api/students', {
+    ...ADM,
+    body: { name: 'Semester Probe', collegeRoll: '249101', gcRoll: '129101', phone: '0300-0001101', ...SCOPE, program: 'BS-IT', semester: '3rd' },
+  });
+  assert.equal(stu.status, 200, JSON.stringify(stu.json));
+  const sid = stu.json.student.id;
+  const entry = await req('POST', '/api/timetable', {
+    ...ADM,
+    body: { ...TT_BASE(), semester: '3rd', effectiveFrom: p4today(), effectiveTo: p4today() },
+  });
+  assert.equal(entry.status, 200, JSON.stringify(entry.json));
+  const mine = await req('GET', '/api/lectures/mine?teacherId=T-101', ADM);
+  const lec = mine.json.lectures.find((l) => l.semester === '3rd' && l.date === p4today());
+  assert.ok(lec, 'the 3rd-semester lecture was generated');
+  assert.equal((await req('POST', `/api/lectures/${lec.id}/open`, ADM)).status, 200);
+  const mark = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { lectureId: lec.id, studentId: sid, status: 'Present' } });
+  assert.equal(mark.status, 200, JSON.stringify(mark.json));
+  // Promote the student (edit) to 4th — the lecture's row must stay 3rd
+  const edit = await req('PUT', `/api/students/${sid}`, { ...ADM, body: { semester: '4th' } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.json));
+  const q = await req('GET', '/api/reports/query?collegeRoll=249101', ADM);
+  const sem3 = (q.json.semesterWise || []).find((x) => x.semester === '3rd');
+  assert.ok(sem3, 'semesterWise carries a 3rd-semester aggregate');
+  assert.equal(sem3.eligible, 1, 'the row is attributed to the lecture semester (3rd), not the student\u2019s new one');
+  const filtered = await req('GET', '/api/reports/query?collegeRoll=249101&semester=3rd', ADM);
+  assert.equal(filtered.json.lectures.length, 1);
+  assert.equal(filtered.json.lectures[0].lectureId, lec.id);
+  const filteredOut = await req('GET', '/api/reports/query?collegeRoll=249101&semester=3rd&status=Absent', ADM);
+  assert.equal(filteredOut.json.lectures.length, 0);
+  await resetAll();
+});
+
+test('phase7 method: scan/mark records carry method + markedAt; legacy records read Unknown', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const mkStu = async (roll, gc) => {
+    const r = await req('POST', '/api/students', { ...ADM, body: { name: `Method ${roll}`, collegeRoll: roll, gcRoll: gc, phone: '0300-0001200', ...SCOPE, program: 'BS-IT', semester: '7th' } });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.student;
+  };
+  const a = await mkStu('249201', '129201');
+  const b = await mkStu('249202', '129202');
+  const c = await mkStu('249203', '129203');
+  const date = '2026-05-05';
+  const manual = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, studentId: a.id, status: 'Present' } });
+  assert.equal(manual.status, 200, JSON.stringify(manual.json));
+  assert.equal(manual.json.record.method, 'Manual');
+  assert.ok(manual.json.record.markedAt, 'manual mark carries markedAt');
+  const scan = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: b.collegeRoll } });
+  assert.equal(scan.status, 200, JSON.stringify(scan.json));
+  assert.equal(scan.json.record.method, 'QR', 'a plain scan is method QR');
+  const photo = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: c.collegeRoll, method: 'Photo' } });
+  assert.equal(photo.status, 200, JSON.stringify(photo.json));
+  assert.equal(photo.json.record.method, 'Photo', 'a client-declared photo scan is method Photo');
+  // Detailed report rows carry method + markedAt too
+  const q = await req('GET', `/api/reports/query?collegeRoll=249202&from=${date}&to=${date}`, ADM);
+  assert.equal(q.json.lectures.length, 1);
+  assert.equal(q.json.lectures[0].method, 'QR');
+  assert.ok(q.json.lectures[0].markedAt);
+  // Legacy record (no method/markedAt in storage) reads Unknown/null and is NOT rewritten
+  const records = require('../src/records');
+  const closedMine = await req('GET', '/api/lectures/mine?all=1&status=Closed&teacherId=T-101', ADM);
+  const seedLec = closedMine.json.lectures.find((l) => l.department === SCOPE.department && l.session === SCOPE.session && l.shift === SCOPE.shift);
+  await records.insertAttendance({ id: 'ATT-LEGACY-P7', lectureId: seedLec.id, studentId: a.id, status: 'Present' });
+  const listed = (await records.attendanceForStudent(a.id)).find((x) => x.id === 'ATT-LEGACY-P7');
+  assert.equal(listed.method, 'Unknown', 'missing method reads as Unknown');
+  assert.equal(listed.markedAt, null, 'missing markedAt reads as null');
+  const raw = (await records._docBackend.list('attendance')).find((x) => x.id === 'ATT-LEGACY-P7');
+  assert.equal(raw.method, undefined, 'the stored legacy record was not rewritten');
+  await resetAll();
+});
+
+test('phase7 exports: all nine types preview; unknown type still 400', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  for (const type of ['daily', 'detailed', 'summary', 'subjectwise', 'departmentwise', 'teacherwise', 'monthly', 'semester', 'defaulters']) {
+    const p = await req('GET', `/api/exports/preview?type=${type}`, ADM);
+    assert.equal(p.status, 200, `preview ${type}: ${JSON.stringify(p.json)}`);
+    assert.equal(typeof p.json.count, 'number');
+    assert.ok(Array.isArray(p.json.headers) && p.json.headers.length > 0);
+  }
+  const sem = await req('GET', '/api/exports/preview?type=semester', ADM);
+  assert.ok(sem.json.count >= 1, 'semester export has rows from the seed data');
+  const dl = await req('GET', '/api/exports/download?type=subjectwise&format=csv', ADM);
+  assert.equal(dl.status, 200);
+  assert.ok(dl.text.includes('Subject'), 'subjectwise CSV downloads with its headers');
+  assert.equal((await req('GET', '/api/exports/preview?type=bogus', ADM)).status, 400, 'unknown type still 400');
+  await resetAll();
+});
+
+test('phase7 rename cascade: subject rename moves lectures; totals unchanged; counts reported', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const totalsBefore = (await req('GET', '/api/reports/query', ADM)).json.totals;
+  const acad = await req('GET', '/api/academic', ADM);
+  const subj = acad.json.subjects.find((s) => s.name === 'Web Development');
+  const deps = await req('GET', `/api/academic/subjects/${subj.id}/dependencies`, ADM);
+  assert.equal(deps.status, 200, 'dependencies endpoint answers');
+  assert.equal(deps.json.name, 'Web Development');
+  assert.ok(deps.json.dependencies.lectures > 0, 'dependency counts include lectures');
+  assert.equal((await req('GET', '/api/academic/subjects/SUB-9999/dependencies', ADM)).status, 404);
+  const ren = await req('PUT', `/api/academic/subjects/${subj.id}`, { ...ADM, body: { name: 'Web Development Advanced' } });
+  assert.equal(ren.status, 200, JSON.stringify(ren.json));
+  assert.ok(ren.json.cascade, 'rename response carries cascade counts');
+  assert.equal(ren.json.cascade.lectures, deps.json.dependencies.lectures, 'every lecture carrying the old name moved');
+  const q = await req('GET', '/api/reports/query?subject=Web%20Development%20Advanced', ADM);
+  assert.ok(q.json.lectures.length > 0, 'reports join on the new name');
+  const totalsAfter = (await req('GET', '/api/reports/query', ADM)).json.totals;
+  assert.deepEqual(totalsAfter, totalsBefore, 'attendance totals are unaffected by a rename');
+  const audit = await req('GET', '/api/audit', ADM);
+  assert.ok(audit.json.audit.some((a) => a.type === 'academic-rename'), 'academic-rename audited');
+  await resetAll();
+});
+
+test('phase7 leave withdraw: own Pending only; overlap freed; staff notified + audited', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const other = await loginStudent('232839', '113537');
+  const applied = await req('POST', '/api/leaves', {
+    token: tokens.student,
+    body: { fromDate: '2027-02-01', toDate: '2027-02-02', leaveType: 'Casual Leave', reason: 'Family Function' },
+  });
+  assert.equal(applied.status, 200, JSON.stringify(applied.json));
+  const leaveId = applied.json.leave.id;
+  assert.equal(applied.json.leave.decisionReason, '', 'student leave payload carries decisionReason');
+  assert.ok(Array.isArray(applied.json.leave.decisionHistory), 'student leave payload carries decisionHistory');
+  const notOwn = await req('POST', `/api/leaves/${leaveId}/withdraw`, { token: other.token, body: {} });
+  assert.equal(notOwn.status, 404, 'another student cannot withdraw (or even see) the leave');
+  assert.equal((await req('POST', `/api/leaves/${leaveId}/withdraw`, { ...ADM, body: {} })).status, 403, 'staff cannot withdraw a student leave');
+  const wd = await req('POST', `/api/leaves/${leaveId}/withdraw`, { token: tokens.student, body: {} });
+  assert.equal(wd.status, 200, JSON.stringify(wd.json));
+  assert.equal(wd.json.leave.status, 'Withdrawn');
+  assert.ok(wd.json.leave.withdrawnAt);
+  assert.equal((await req('POST', `/api/leaves/${leaveId}/withdraw`, { token: tokens.student, body: {} })).status, 409, 'a withdrawn leave cannot be withdrawn again');
+  const reapplied = await req('POST', '/api/leaves', {
+    token: tokens.student,
+    body: { fromDate: '2027-02-01', toDate: '2027-02-02', leaveType: 'Casual Leave', reason: 'Family Function' },
+  });
+  assert.equal(reapplied.status, 200, 'the withdrawn application no longer blocks the same dates');
+  const audit = await req('GET', '/api/audit', ADM);
+  assert.ok(audit.json.audit.some((a) => a.type === 'leave-withdraw' && a.leaveId === leaveId), 'leave-withdraw audited');
+  const notifs = await req('GET', '/api/notifications?limit=100', ADM);
+  assert.ok(notifs.json.notifications.some((n) => n.type === 'leave-withdrawn'), 'Admin was notified of the withdrawal');
+  await resetAll();
+});
+
+test('phase7 filters: leaves/students/audit/lectures/summary + phase6 grid filter params', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  // Leaves: status filter
+  const pending = await req('GET', '/api/leaves?status=Pending', ADM);
+  assert.ok(pending.json.leaves.length >= 1);
+  assert.ok(pending.json.leaves.every((l) => l.status === 'Pending'));
+  const approved = await req('GET', '/api/leaves?status=Approved', ADM);
+  assert.ok(approved.json.leaves.every((l) => l.status === 'Approved'));
+  // Students endpoint: search + department + status; teacher view is gcRoll-free
+  const found = await req('GET', '/api/students?search=Abdullah&department=Information%20Technology', ADM);
+  assert.ok(found.json.students.some((s) => s.id === 'ST-1'));
+  const tFound = await req('GET', '/api/students?department=Information%20Technology', { token: tokens.t101 });
+  assert.equal(tFound.status, 200);
+  assert.ok(tFound.json.students.length > 0);
+  assert.ok(tFound.json.students.every((s) => s.gcRoll === undefined), 'teacher student list strips GC Rolls');
+  const inactive = await req('GET', '/api/students?status=inactive', ADM);
+  assert.ok(inactive.json.students.every((s) => s.active === false));
+  assert.equal((await req('GET', '/api/students', { token: tokens.student })).status, 403, 'students cannot list students');
+  // Audit: actor filter + limit/offset + total
+  const byActor = await req('GET', '/api/audit?actor=admin&limit=5', ADM);
+  assert.equal(byActor.status, 200);
+  assert.ok(byActor.json.audit.length <= 5);
+  assert.ok(typeof byActor.json.total === 'number' && byActor.json.total >= byActor.json.audit.length);
+  assert.ok(byActor.json.audit.every((e) => e.actorId === 'admin' || /admin/i.test(e.actorName || '')), 'actor filter matches id or name');
+  // Lectures mine: date filter
+  const todayLecs = await req('GET', `/api/lectures/mine?date=${p4today()}&all=1&status=Scheduled,Open,Closed,Cancelled`, ADM);
+  assert.ok(todayLecs.json.lectures.every((l) => l.date === p4today()));
+  // Summary: threshold present + history subject filter applies to history only
+  const sum = await req('GET', `/api/student/ST-1/summary?subject=${encodeURIComponent('Database Systems')}`, ADM);
+  assert.equal(sum.status, 200);
+  assert.equal(sum.json.threshold, 75, 'summary carries the configured threshold');
+  assert.ok(sum.json.history.every((h) => h.subject === 'Database Systems'), 'history filtered by subject');
+  assert.ok(sum.json.subjects.length > 1, 'subjectWise is NOT filtered by the history filter');
+  // Phase 6 add-ons coverage (S4): timetable GET filter params beyond teacherId
+  const entry = await req('POST', '/api/timetable', { ...ADM, body: TT_BASE() });
+  assert.equal(entry.status, 200, JSON.stringify(entry.json));
+  for (const [param, value] of [['department', SCOPE.department], ['session', SCOPE.session], ['shift', SCOPE.shift], ['semester', '7th'], ['programme', 'BS-IT']]) {
+    const g = await req('GET', `/api/timetable?${param}=${encodeURIComponent(value)}`, ADM);
+    assert.ok(g.json.timetable.some((e) => e.id === entry.json.entry.id), `timetable filter ${param} finds the entry`);
+    const none = await req('GET', `/api/timetable?${param}=NoSuchValue`, ADM);
+    assert.equal(none.json.timetable.length, 0, `timetable filter ${param} excludes non-matches`);
+  }
+  await resetAll();
+});
+
+test('phase7 enrollment + card history: register, edit, promotion, reissue reason', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const mk = async (roll, over = {}) => {
+    const r = await req('POST', '/api/students', { ...ADM, body: { name: `History ${roll}`, collegeRoll: roll, gcRoll: `13${roll}`, phone: '0300-0001300', ...SCOPE, program: 'BS-IT', semester: '7th', ...over } });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.student;
+  };
+  const s1 = await mk('249301');
+  assert.equal(s1.enrollmentHistory.length, 1);
+  assert.equal(s1.enrollmentHistory[0].source, 'register');
+  assert.equal(s1.enrollmentHistory[0].from, null);
+  assert.equal(s1.cardHistory.length, 1);
+  assert.deepEqual([s1.cardHistory[0].kind, s1.cardHistory[0].version, s1.cardHistory[0].reason], ['issue', 1, 'Initial issue']);
+  // Edit moving a scope field appends an 'edit' entry
+  const edited = await req('PUT', `/api/students/${s1.id}`, { ...ADM, body: { shift: 'Morning' } });
+  assert.equal(edited.status, 200, JSON.stringify(edited.json));
+  assert.equal(edited.json.student.enrollmentHistory.length, 2);
+  const editEntry = edited.json.student.enrollmentHistory[1];
+  assert.equal(editEntry.source, 'edit');
+  assert.equal(editEntry.from.shift, 'Evening');
+  assert.equal(editEntry.to.shift, 'Morning');
+  // Reissue with a supplied reason lands in the card history
+  const re = await req('POST', `/api/students/${s1.id}/reissue-card`, { ...ADM, body: { reason: 'Lost card' } });
+  assert.equal(re.status, 200);
+  const lastCard = re.json.student.cardHistory[re.json.student.cardHistory.length - 1];
+  assert.equal(lastCard.kind, 'reissue');
+  assert.equal(lastCard.version, 2);
+  assert.equal(lastCard.reason, 'Lost card');
+  // Promotion appends a 'promotion' entry per promoted student
+  const p1 = await mk('249302', { shift: 'Morning', semester: '1st' });
+  const promo = await req('POST', '/api/classes/promote-semester', { ...ADM, body: { department: SCOPE.department, programme: 'BS-IT', session: SCOPE.session, shift: 'Morning', fromSemester: '1st' } });
+  assert.equal(promo.status, 200, JSON.stringify(promo.json));
+  assert.ok(promo.json.promotedCount >= 1);
+  const after = await req('GET', '/api/students?search=249302', ADM);
+  const p1After = after.json.students.find((s) => s.id === p1.id);
+  const promoEntry = p1After.enrollmentHistory[p1After.enrollmentHistory.length - 1];
+  assert.equal(promoEntry.source, 'promotion');
+  assert.equal(promoEntry.from.semester, '1st');
+  assert.equal(promoEntry.to.semester, '2nd');
+  await resetAll();
+});
+
+test('phase7 timezone: the server "today" is the Asia/Karachi calendar date', async () => {
+  const expected = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  assert.equal(app.todayStr(), expected, 'todayStr() is the Karachi date, not the UTC date');
+  assert.match(app.todayStr(), /^\d{4}-\d{2}-\d{2}$/);
+  const health = await req('GET', '/api/health');
+  assert.equal(health.json.date, expected, 'health reports the Karachi date');
+});
+
 test('phase7 cascade strict + relationships: complete seeding, unassigned programmes unusable, references must resolve', async () => {
   await resetAll();
   const ADM = { token: tokens.admin };
@@ -2449,5 +2988,28 @@ test('phase7 cascade strict + relationships: complete seeding, unassigned progra
   const childOfInactive = await req('POST', '/api/students', { ...ADM, body: stu({ collegeRoll: '239973', gcRoll: '119973', department: 'Temp Dept Probe', program: 'BS Temp Probe' }) });
   assert.equal(childOfInactive.status, 400, 'a student cannot be saved under a deactivated department');
   assert.match(childOfInactive.json.error, /not an existing active department/);
+  await resetAll();
+});
+
+test('phase7 student profile: phone self-edit validated + audited; staff refused; academic fields untouched', async () => {
+  await resetAll();
+  const stuLogin = await loginStudent('232838', '113536');
+  const STU = { token: stuLogin.token };
+  const before = (await req('GET', '/api/bootstrap', STU)).json.students[0];
+  const upd = await req('PUT', '/api/student/profile', { ...STU, body: { phone: '0300-7771234' } });
+  assert.equal(upd.status, 200, JSON.stringify(upd.json));
+  assert.equal(upd.json.student.phone, '0300-7771234');
+  assert.equal(upd.json.student.program, before.program, 'academic fields are read-only for students — programme unchanged');
+  assert.equal(upd.json.student.department, before.department);
+  const bad = await req('PUT', '/api/student/profile', { ...STU, body: { phone: 'abc' } });
+  assert.equal(bad.status, 400, 'an invalid phone is refused');
+  const empty = await req('PUT', '/api/student/profile', { ...STU, body: { phone: '  ' } });
+  assert.equal(empty.status, 400);
+  const staffTry = await req('PUT', '/api/student/profile', { token: tokens.t101, body: { phone: '0300-0000000' } });
+  assert.equal(staffTry.status, 403, 'a teacher cannot use the student profile endpoint');
+  const audit = await req('GET', '/api/audit?type=student-profile-update', { token: tokens.admin });
+  assert.ok(audit.json.audit.some((a) => a.type === 'student-profile-update' && a.changes && a.changes[0].to === '0300-7771234'), 'the phone change is audited with from/to');
+  const after = (await req('GET', '/api/bootstrap', STU)).json.students[0];
+  assert.equal(after.phone, '0300-7771234', 'the new phone persists');
   await resetAll();
 });
