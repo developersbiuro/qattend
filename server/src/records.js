@@ -456,13 +456,29 @@ async function verifyAgainst(source) {
     const mapped = key && lecIds.get(key) ? lecIds.get(key) : a.lectureId;
     return pairOf(mapped, a.studentId);
   }));
+  const auditIds = new Set((source.audit || []).map((a) => a.id));
   const expected = {
     lectures: uniqLectures,
     attendance: pairs.size,
-    audit: new Set((source.audit || []).map((a) => a.id)).size,
+    audit: auditIds.size,
   };
   const actual = await counts();
-  const match = expected.lectures === actual.lectures && expected.attendance === actual.attendance && expected.audit === actual.audit;
+  /* Phase 6 correction: "verified" means every record the document
+     holds is PRESENT in the collections (subset), not exact count
+     equality. Post-migration records — new lectures, marks and audit
+     entries such as the Phase 6 login events — live ONLY in the
+     collections, so exact equality could never hold again after
+     go-live and the stamp reported verified:false forever despite a
+     sound migration (observed live 2026-12-09 once audit entries
+     began accumulating in the collection). */
+  const [colLectures, colAttendance, colAudit] = await Promise.all([b.list('lectures'), b.list('attendance'), b.list('audit')]);
+  const colLectureKeys = new Set((colLectures || []).map(lectureKeyOf));
+  const colPairs = new Set((colAttendance || []).map((a) => pairOf(a.lectureId, a.studentId)));
+  const colAuditIds = new Set((colAudit || []).map((a) => a.id));
+  const match =
+    [...new Set((source.lectures || []).map(lectureKeyOf))].every((k) => colLectureKeys.has(k)) &&
+    [...pairs].every((p) => colPairs.has(p)) &&
+    [...auditIds].every((id) => colAuditIds.has(id));
   return { match, expected, actual };
 }
 

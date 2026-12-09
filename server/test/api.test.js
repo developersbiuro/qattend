@@ -2212,3 +2212,33 @@ test('phase6 urdu pdf: embedded Naskh font, shaping roundtrips exactly, mixed na
   assert.ok(pdf.startsWith('%PDF'), 'a real PDF is produced');
   assert.ok(pdf.includes('NotoNaskhArabic'), 'the Naskh font is embedded in the PDF');
 });
+
+test('phase6 storage verify: post-migration growth still verifies (subset semantics); a missing record fails', async () => {
+  await resetAll();
+  const store = require('../src/store');
+  const recordsLayer = require('../src/records');
+  const data = store.getDB();
+  const source = {
+    lectures: data.lectures.map((l) => ({ ...l })),
+    attendance: data.attendance.map((a) => ({ ...a })),
+    audit: data.audit.map((a) => ({ ...a })),
+  };
+  recordsLayer._setBackendForTest(makeFakeRecordsBackend());
+  try {
+    await recordsLayer.migrateFrom(source);
+    const v1 = await recordsLayer.verifyAgainst(source);
+    assert.equal(v1.match, true, 'freshly migrated state verifies');
+    // Post-migration growth: a new audit entry exists ONLY in the collection.
+    await recordsLayer.appendAudit({ id: 'AUDIT-P6-EXTRA', at: new Date().toISOString(), type: 'login-success', actorRole: 'admin', actorId: 'admin', actorName: 'Super Admin', reason: 'post-migration growth' });
+    const v2 = await recordsLayer.verifyAgainst(source);
+    assert.equal(v2.match, true, 'collection growth beyond the document must still verify (subset, not equality)');
+    assert.equal(v2.actual.audit, v2.expected.audit + 1);
+    // A document record missing from the collections must FAIL verification.
+    const missing = { ...source, audit: [...source.audit, { id: 'AUDIT-P6-MISSING', type: 'login-success' }] };
+    const v3 = await recordsLayer.verifyAgainst(missing);
+    assert.equal(v3.match, false, 'a document record absent from the collections fails verification');
+  } finally {
+    recordsLayer._setBackendForTest(null);
+  }
+  await resetAll();
+});
