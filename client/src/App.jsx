@@ -17,7 +17,7 @@ const NAV = {
     { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
     { id: 'scanner', tab: 'scanner', label: 'Mark Attendance', icon: 'check' },
     { id: 'teachers', tab: 'teachers', label: 'Teachers', icon: 'users' },
-    { id: 'students', tab: 'register', kind: 'student', label: 'Students', icon: 'userPlus' },
+    { id: 'students', tab: 'register', kind: 'student', label: 'Register', icon: 'userPlus' },
     { id: 'subjects', tab: 'register', kind: 'subject', label: 'Subjects', icon: 'book' },
     { id: 'lectures', tab: 'lectures', label: 'Lectures', icon: 'clock' },
     { id: 'timetable', tab: 'timetable', label: 'Timetable', icon: 'calendar' },
