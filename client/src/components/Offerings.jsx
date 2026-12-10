@@ -360,7 +360,7 @@ export function OfferingsSection({ data, refresh, goTo }) {
                           <button type="button" className="btn small ghost" disabled={busy} onClick={() => toggleActive(o)}>
                             {o.active === false ? 'Reactivate' : 'Deactivate'}
                           </button>
-                          <button type="button" className="btn small" onClick={() => goTo && goTo('teachers')}>
+                          <button type="button" className="btn small" onClick={() => goTo && goTo('teaching', { offeringId: o.id })}>
                             Assign Teacher →
                           </button>
                         </span>

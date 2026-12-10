@@ -69,7 +69,10 @@ h1, h2, h3 { margin: 0 0 8px; color: var(--navy); }
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
 }
 .topbar .brand { font-size: 20px; font-weight: 800; letter-spacing: .3px; }
-.topbar .brand span { color: var(--gold); }
+.topbar-brand { display: inline-flex; align-items: center; gap: 8px; font-size: 19px; font-weight: 800; letter-spacing: .6px; line-height: 1; }
+.topbar-brand img { height: 36px; width: auto; display: block; }
+.topbar-brand .tb-roll { color: #0b2a4a; }
+.topbar-brand .tb-sync { color: #0e9db5; margin-left: -8px; }
 .topbar .sub { font-size: 12px; color: #cbd5e1; }
 .container { max-width: 1180px; margin: 0 auto; padding: 18px 16px 48px; }
 

@@ -13,6 +13,7 @@ const stats = require('./stats');
 const whatsapp = require('./whatsapp');
 const exportLib = require('./exports');
 const { inferProgrammeDepartment } = require('./seed');
+const { DEMO_TIMETABLE_ROWS } = require('./demoTimetableData');
 
 const app = express();
 
@@ -610,13 +611,47 @@ function teacherPermissions(t) {
 function teacherAssignments(t) {
   return t && Array.isArray(t.assignments) ? t.assignments : [];
 }
-function scopeAssigned(t, { department, session, shift, subject } = {}) {
-  return teacherAssignments(t).some((a) =>
+/* Phase 10C DUAL SCOPE: a teacher's effective scope is the UNION of
+   (1) legacy checkbox assignments embedded on the teacher record and
+   (2) active Teaching Assignments (teacher x subject offering) whose
+   date range covers today. Legacy scopes keep their historic broad
+   meaning (department+session+shift, optional subject list); teaching
+   assignments are exact (programme/semester/group/subject must match
+   whenever the checked scope names them). Nobody loses access in the
+   transition — equivalence is suite-tested. Callers that need the
+   union preload `teachingAssignments` from the records layer. */
+function teachingAssignmentCovers(t, a, scope = {}) {
+  if (!t || !a || a.active === false || a.teacherId !== t.teacherId) return false;
+  const today = scope.date || todayStr();
+  if (a.startDate && today < a.startDate) return false;
+  if (a.endDate && today > a.endDate) return false;
+  const eq = (x, y) => !y || String(x || '').toLowerCase() === String(y).toLowerCase();
+  return eq(a.department, scope.department) && eq(a.session, scope.session)
+    && eq(a.shift, scope.shift) && eq(a.programme, scope.programme || scope.program)
+    && eq(a.semester, scope.semester)
+    && (!scope.groupId || (a.groupId || null) === scope.groupId)
+    && (!scope.subject || a.subjectName === scope.subject || a.subjectCode === scope.subject)
+    && (!scope.subjectId || a.subjectId === scope.subjectId)
+    && (!scope.offeringId || a.offeringId === scope.offeringId);
+}
+function scopeAssigned(t, scope = {}, teachingAssignments = []) {
+  const { department, session, shift, subject } = scope;
+  const legacy = teacherAssignments(t).some((a) =>
     a.department === department && a.session === session && a.shift === shift &&
     (!subject || !Array.isArray(a.subjects) || a.subjects.length === 0 || a.subjects.includes(subject)));
+  if (legacy) return true;
+  return (teachingAssignments || []).some((a) => teachingAssignmentCovers(t, a, scope));
 }
-function studentScopeAssigned(t, student) {
-  return !!student && scopeAssigned(t, { department: student.department, session: student.session, shift: student.shift });
+function studentScopeAssigned(t, student, teachingAssignments = []) {
+  return !!student && scopeAssigned(t, {
+    department: student.department, programme: student.program, session: student.session,
+    semester: student.semester, shift: student.shift, groupId: student.groupId || null,
+  }, teachingAssignments);
+}
+async function loadTeachingAssignments() {
+  const [assignments, offerings] = await Promise.all([records.listTeachingAssignments(), records.listOfferings()]);
+  const activeOfferings = new Set(offerings.filter((o) => o.active !== false).map((o) => o.id));
+  return assignments.filter((a) => a.active !== false && activeOfferings.has(a.offeringId));
 }
 /* Toggle check for the acting user: the Super Admin is never toggled
    off; a teacher needs the toggle explicitly not-false. */
@@ -629,9 +664,11 @@ function actorCan(req, toggle) {
    his assigned scopes. Returns true when allowed; otherwise the 403
    has been sent. The Super Admin is unbound (he marks on behalf of a
    chosen teacher, as before). */
-function requireTeacherScope(req, res, scope) {
+async function requireTeacherScope(req, res, scope) {
   if (req.actor.role !== 'teacher') return true;
-  if (scopeAssigned(req.actor.record, scope)) return true;
+  const tas = req.teachingAssignments || await loadTeachingAssignments();
+  req.teachingAssignments = tas;
+  if (scopeAssigned(req.actor.record, scope, tas)) return true;
   res.status(403).json({ ok: false, error: 'This class is not in your assigned classes — ask the Super Admin to update your assignments.' });
   return false;
 }
@@ -885,9 +922,10 @@ function notifyStudent(student, payload) {
 }
 /* The teachers Admin has assigned to this student's class scope —
    the same assignment rule that scopes their leave lists. */
-function notifyAssignedTeachers(student, payload) {
+async function notifyAssignedTeachers(student, payload) {
   if (!student) return;
-  (db().teachers || []).filter((t) => t.active !== false && studentScopeAssigned(t, student))
+  const tas = await loadTeachingAssignments();
+  (db().teachers || []).filter((t) => t.active !== false && studentScopeAssigned(t, student, tas))
     .forEach((t) => notify({ ...payload, userId: t.teacherId, userRole: 'teacher' }));
 }
 
@@ -1356,7 +1394,7 @@ app.post('/api/auth/change-password', async (req, res) => {
    proof, so it is never broadcast); the Super Admin sees all.
    Password hashes / reset-code material are stripped for every role
    (safeStudent). */
-app.get('/api/bootstrap', (req, res) => {
+app.get('/api/bootstrap', ah(async (req, res) => {
   const { teachers, subjects, students } = db();
   const a = req.actor;
   /* Phase 3 (GAP-016): dropdown consumers read the database-managed
@@ -1368,10 +1406,11 @@ app.get('/api/bootstrap', (req, res) => {
     return res.json({ teachers: teachers.map(({ password, ...t }) => t), subjects, students: students.map((s) => safeStudent(s)), academic });
   }
   if (a.role === 'teacher') {
+    const tas = await loadTeachingAssignments();
     return res.json({
       teachers: teachers.map((t) => ({ id: t.id, teacherId: t.teacherId, name: t.name, department: t.department, shift: t.shift })),
       subjects: subjects.filter((x) => x.active !== false),
-      students: students.filter((x) => studentScopeAssigned(a.record, x)).map((x) => safeStudent(x, { gcRoll: false })),
+      students: students.filter((x) => studentScopeAssigned(a.record, x, tas)).map((x) => safeStudent(x, { gcRoll: false })),
       academic,
     });
   }
@@ -1381,7 +1420,7 @@ app.get('/api/bootstrap', (req, res) => {
     students: students.filter((x) => x.id === a.id).map((x) => safeStudent(x)),
     academic,
   });
-});
+}));
 
 /* --------------------------- Registration --------------------------- */
 
@@ -1391,11 +1430,11 @@ app.get('/api/bootstrap', (req, res) => {
    records, matching the register table). Teacher callers are
    scope-filtered and never receive GC Rolls, exactly like their
    bootstrap view. */
-app.get('/api/students', (req, res) => {
+app.get('/api/students', ah(async (req, res) => {
   if (!requireStaff(req, res)) return;
   const q = req.query || {};
   let list = db().students;
-  if (req.actor.role === 'teacher') list = list.filter((s) => studentScopeAssigned(req.actor.record, s));
+  if (req.actor.role === 'teacher') { const tas = await loadTeachingAssignments(); list = list.filter((s) => studentScopeAssigned(req.actor.record, s, tas)); }
   if (q.search) {
     const needle = String(q.search).toLowerCase();
     list = list.filter((s) => String(s.name || '').toLowerCase().includes(needle) || String(s.collegeRoll || '').toLowerCase().includes(needle));
@@ -1407,7 +1446,7 @@ app.get('/api/students', (req, res) => {
   else if (q.status === 'inactive') list = list.filter((s) => s.active === false);
   const forTeacher = req.actor.role === 'teacher';
   res.json({ ok: true, students: list.map((s) => safeStudent(s, { gcRoll: !forTeacher })) });
-});
+}));
 
 app.post('/api/students', async (req, res) => {
   if (!requireStaff(req, res)) return;
@@ -1418,7 +1457,7 @@ app.post('/api/students', async (req, res) => {
     if (!actorCan(req, 'canRegisterStudents')) {
       return res.status(403).json({ ok: false, error: 'Student registration is disabled for your account — contact the Super Admin.' });
     }
-    if (!scopeAssigned(req.actor.record, { department: String(b.department || '').trim(), session: String(b.session || '').trim(), shift: String(b.shift || '').trim() })) {
+    if (!scopeAssigned(req.actor.record, { department: String(b.department || '').trim(), programme: String(b.program || b.programme || '').trim(), session: String(b.session || '').trim(), semester: String(b.semester || '').trim(), shift: String(b.shift || '').trim(), groupId: String(b.groupId || '').trim() || null }, await loadTeachingAssignments())) {
       return res.status(403).json({ ok: false, error: 'You can only register students in your assigned classes.' });
     }
   }
@@ -1495,6 +1534,7 @@ app.post('/api/students/bulk', async (req, res) => {
   const rows = Array.isArray(req.body && req.body.students) ? req.body.students : [];
   const required = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
   const seen = new Set(db().students.map((s) => s.collegeRoll));
+  const bulkTeachingAssignments = req.actor.role === 'teacher' ? await loadTeachingAssignments() : [];
   const results = [];
   let imported = 0;
   rows.forEach((b, i) => {
@@ -1510,8 +1550,10 @@ app.post('/api/students/bulk', async (req, res) => {
       return;
     }
     if (req.actor.role === 'teacher' && !scopeAssigned(req.actor.record, {
-      department: String(b.department).trim(), session: String(b.session).trim(), shift: String(b.shift).trim(),
-    })) {
+      department: String(b.department).trim(), programme: String(b.program || b.programme || '').trim(),
+      session: String(b.session).trim(), semester: String(b.semester || '').trim(), shift: String(b.shift).trim(),
+      groupId: String(b.groupId || '').trim() || null,
+    }, bulkTeachingAssignments)) {
       results.push({ row, collegeRoll: roll, ok: false, error: 'Outside your assigned classes — skipped' });
       return;
     }
@@ -1612,7 +1654,7 @@ app.post('/api/classes/promote-semester', ah(async (req, res) => {
   /* A teacher promotes only a class inside his assignments
      (department + session + shift — assignments carry no programme,
      so the programme is the caller's selection within that scope). */
-  if (req.actor.role === 'teacher' && !scopeAssigned(req.actor.record, { department, session, shift })) {
+  if (req.actor.role === 'teacher' && !scopeAssigned(req.actor.record, { department, programme, session, semester: fromSemester, shift }, await loadTeachingAssignments())) {
     return res.status(403).json({ ok: false, error: 'You can only promote classes assigned to you.' });
   }
   const targets = db().students.filter((s) => s.active !== false &&
@@ -1740,7 +1782,7 @@ app.post('/api/students/:id/reissue-card', ah(async (req, res) => {
     if (!actorCan(req, 'canReissueCards')) {
       return res.status(403).json({ ok: false, error: 'Card reissue is disabled for your account — contact the Super Admin.' });
     }
-    if (!studentScopeAssigned(req.actor.record, st)) {
+    if (!studentScopeAssigned(req.actor.record, st, await loadTeachingAssignments())) {
       return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
     }
   }
@@ -1771,7 +1813,7 @@ app.post('/api/students/:id/issue-reset-code', async (req, res) => {
   if (!requireStaff(req, res)) return;
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
-  if (req.actor.role === 'teacher' && !studentScopeAssigned(req.actor.record, st)) {
+  if (req.actor.role === 'teacher' && !studentScopeAssigned(req.actor.record, st, await loadTeachingAssignments())) {
     return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
   }
   if (!isActive(st)) return res.status(400).json({ ok: false, error: 'This student is deactivated — reactivate the account before issuing a reset code.' });
@@ -2183,7 +2225,7 @@ app.post('/api/teachers/:id/reset-password', async (req, res) => {
 /* Scope coverage for reassignment uses the SAME rule as marking:
    an assignment matching department+session+shift, whose subjects[]
    (when non-empty) includes the lecture/entry subject. */
-const teacherCoversScope = (t, scope) => !!t && scopeAssigned(t, scope);
+const teacherCoversScope = (t, scope, tas = []) => !!t && scopeAssigned(t, scope, tas);
 const findTeacher = (id) => db().teachers.find((x) => x.id === id || x.teacherId === id);
 
 app.get('/api/teachers/:id/future-counts', ah(async (req, res) => {
@@ -2208,10 +2250,11 @@ app.post('/api/teachers/:id/reassign-future', ah(async (req, res) => {
   if (to.active === false) return res.status(400).json({ ok: false, error: `Teacher ${to.name} (${to.teacherId}) is deactivated and cannot receive lectures.` });
   if (to.teacherId === from.teacherId) return res.status(400).json({ ok: false, error: 'Target teacher is the same teacher.' });
   const today = todayStr();
+  const reassignTeachingAssignments = await loadTeachingAssignments();
   let movedLectures = 0; let skippedLectures = 0;
   for (const l of await records.listLectures()) {
     if (l.teacherId !== from.teacherId || lectureStatus(l) !== 'Scheduled' || l.date < today) continue;
-    if (!teacherCoversScope(to, { department: l.department, session: l.session, shift: l.shift, subject: l.subject })) { skippedLectures++; continue; }
+    if (!teacherCoversScope(to, { department: l.department, programme: l.programme, session: l.session, semester: l.semester, shift: l.shift, groupId: l.groupId || null, subject: l.subject, offeringId: l.offeringId || null }, reassignTeachingAssignments)) { skippedLectures++; continue; }
     try {
       await records.updateLecture(l.id, { teacherId: to.teacherId, teacherName: to.name });
       movedLectures++;
@@ -2223,7 +2266,7 @@ app.post('/api/teachers/:id/reassign-future', ah(async (req, res) => {
   let movedEntries = 0; let skippedEntries = 0;
   for (const e of timetableList()) {
     if (e.teacherId !== from.teacherId || e.active === false || (e.effectiveTo && e.effectiveTo < today)) continue;
-    if (!teacherCoversScope(to, { department: e.department, session: e.session, shift: e.shift, subject: e.subject })) { skippedEntries++; continue; }
+    if (!teacherCoversScope(to, { department: e.department, programme: e.programme, session: e.session, semester: e.semester, shift: e.shift, groupId: e.groupId || null, subject: e.subject, offeringId: e.offeringId || null }, reassignTeachingAssignments)) { skippedEntries++; continue; }
     e.teacherId = to.teacherId; e.teacherName = to.name;
     movedEntries++;
   }
@@ -2246,7 +2289,7 @@ app.post('/api/admin/reset-demo', async (req, res) => {
   store.reset();
   /* Phase 3: the record collections are reset to the seed's records
      too (a no-op in document mode, where the arrays ARE the store). */
-  await records.replaceAll({ lectures: db().lectures, attendance: db().attendance, audit: db().audit, offerings: db().offerings || [] });
+  await records.replaceAll({ lectures: db().lectures, attendance: db().attendance, audit: db().audit, offerings: db().offerings || [], teachingAssignments: db().teachingAssignments || [] });
   /* Phase 7 sweep (G-17): the demo reset itself is a sensitive
      write — it leaves one audit entry in the fresh data saying so. */
   await addAudit({
@@ -2334,6 +2377,7 @@ function settingsView() {
     defaulterThreshold: defaulterThreshold(),
     lateCountsAsAttended: policy.lateCountsAsAttended,
     excludeApprovedLeave: policy.excludeApprovedLeave,
+    workloadWarningAssignments: Number.isFinite(Number((db().settings || {}).workloadWarningAssignments)) ? Number(db().settings.workloadWarningAssignments) : 6,
     ...whatsappSettingsView(),
   };
 }
@@ -2357,8 +2401,9 @@ app.post('/api/settings', ah(async (req, res) => {
   const hasWaKey = b.whatsappZapclawApiKey !== undefined;
   const hasWaShortage = b.whatsappShortageTemplate !== undefined;
   const hasWaWarning = b.whatsappWarningTemplate !== undefined;
-  if (!hasThreshold && !hasLate && !hasLeave && !hasWaEnabled && !hasWaKey && !hasWaShortage && !hasWaWarning) {
-    return res.status(400).json({ ok: false, error: 'Nothing to update — send defaulterThreshold, lateCountsAsAttended, excludeApprovedLeave and/or the WhatsApp alert fields.' });
+  const hasWorkload = b.workloadWarningAssignments !== undefined;
+  if (!hasThreshold && !hasLate && !hasLeave && !hasWaEnabled && !hasWaKey && !hasWaShortage && !hasWaWarning && !hasWorkload) {
+    return res.status(400).json({ ok: false, error: 'Nothing to update — send defaulterThreshold, lateCountsAsAttended, excludeApprovedLeave, workloadWarningAssignments and/or the WhatsApp alert fields.' });
   }
   if (!db().settings) db().settings = {};
   const changes = [];
@@ -2401,6 +2446,12 @@ app.post('/api/settings', ah(async (req, res) => {
     if (name !== db().settings[key]) changes.push(`${key}: ${db().settings[key] || '(default)'} → ${name}`);
     db().settings[key] = name;
   }
+  if (hasWorkload) {
+    const n = Number(b.workloadWarningAssignments);
+    if (!Number.isInteger(n) || n < 1 || n > 100) return res.status(400).json({ ok: false, error: 'Workload warning threshold must be a whole number between 1 and 100 active teaching assignments.' });
+    if (n !== settingsView().workloadWarningAssignments) changes.push(`workloadWarningAssignments: ${settingsView().workloadWarningAssignments} → ${n}`);
+    db().settings.workloadWarningAssignments = n;
+  }
   if (changes.length) {
     await addAudit({ type: 'settings-change', ...auditActor(req), reason: `Settings changed — ${changes.join('; ')}` });
   }
@@ -2441,7 +2492,24 @@ function timetableList() {
    effective range order, teacher exists and is active, subject exists
    and is active, and — among ACTIVE entries whose effective ranges
    overlap — duplicate, teacher-conflict and class-conflict checks. */
-function validateTimetable(b, selfId) {
+/* Phase 10C group partitions: the college timetable runs disjoint
+   groups (1-3 beside 4-6, or 1 beside 2-3 beside 4-6) in parallel.
+   Two grouped entries conflict only when their groups overlap; a
+   whole-class entry overlaps every group. Numeric ranges are parsed;
+   differently-named non-numeric groups are distinct student sets. */
+function groupRange(name) {
+  const m = /^(\d+)\s*-\s*(\d+)$/.exec(String(name || '').trim());
+  if (m) { const a = Number(m[1]); const b = Number(m[2]); return [Math.min(a, b), Math.max(a, b)]; }
+  const one = /^(\d+)$/.exec(String(name || '').trim());
+  return one ? [Number(one[1]), Number(one[1])] : null;
+}
+function groupsDisjoint(a, b) {
+  if (!a.groupId || !b.groupId || a.groupId === b.groupId) return false;
+  const ra = groupRange(a.groupName); const rb = groupRange(b.groupName);
+  if (ra && rb) return ra[1] < rb[0] || rb[1] < ra[0];
+  return true;
+}
+async function validateTimetable(b, selfId) {
   const entry = {
     department: String(b.department || '').trim(),
     programme: String(b.programme || b.program || '').trim(),
@@ -2454,6 +2522,12 @@ function validateTimetable(b, selfId) {
     startTime: String(b.startTime || '').trim(),
     endTime: String(b.endTime || '').trim(),
     room: String(b.room || '').trim(),
+    groupId: String(b.groupId || '').trim() || null,
+    groupName: String(b.groupName || '').trim(),
+    offeringId: String(b.offeringId || '').trim() || null,
+    teachingAssignmentId: String(b.teachingAssignmentId || '').trim() || null,
+    subjectId: String(b.subjectId || '').trim() || null,
+    subjectCode: String(b.subjectCode || '').trim(),
     effectiveFrom: String(b.effectiveFrom || '').trim(),
     effectiveTo: String(b.effectiveTo || '').trim(),
   };
@@ -2469,6 +2543,7 @@ function validateTimetable(b, selfId) {
      semester must exist in the programme — except when an EDIT leaves
      a pre-existing entry's combination exactly as it was. */
   const selfEntry = selfId ? timetableList().find((e) => e.id === selfId) : null;
+  if (selfEntry && selfEntry.demoData) { entry.demoData = true; entry.demoSource = selfEntry.demoSource || 'college-timetable-2026'; }
   const comboUnchanged = selfEntry && selfEntry.department === entry.department &&
     selfEntry.programme === entry.programme && selfEntry.semester === entry.semester;
   if (!comboUnchanged) {
@@ -2492,20 +2567,68 @@ function validateTimetable(b, selfId) {
   if (!teacher) return { status: 400, error: `Teacher "${entry.teacherId}" does not exist.` };
   if (teacher.active === false) return { status: 400, error: `Teacher ${teacher.name} (${teacher.teacherId}) is deactivated and cannot be assigned timetable entries.` };
   entry.teacherName = teacher.name;
-  const subject = db().subjects.find((x) => x.name === entry.subject);
+  const subject = (entry.subjectId ? db().subjects.find((x) => x.id === entry.subjectId) : null)
+    || db().subjects.find((x) => x.name === entry.subject && x.department === entry.department)
+    || db().subjects.find((x) => x.name === entry.subject);
   if (!subject) return { status: 400, error: `Subject "${entry.subject}" does not exist — add it under Subjects / Academic Structure first.` };
   if (subject.active === false) return { status: 400, error: `Subject "${entry.subject}" is deactivated and cannot be scheduled.` };
+  entry.subjectId = subject.id;
+  entry.subjectCode = subject.code || entry.subjectCode || '';
+  /* Phase 10C: optional exact group / offering / teaching assignment.
+     When supplied they must all agree with the entry scope — a
+     timetable entry can never point at another class's offering. */
+  if (entry.groupId) {
+    const group = academicList('groups').find((g) => g.id === entry.groupId) || null;
+    if (!group) return { status: 400, error: `Class group "${entry.groupId}" does not exist — add it in Academic Structure (Groups) first.` };
+    if (group.active === false && (!selfEntry || selfEntry.groupId !== group.id)) {
+      return { status: 400, error: `Class group "${group.name}" is deactivated and cannot be scheduled.` };
+    }
+    const mismatch = (label, gv, sv) => gv && String(gv).toLowerCase() !== String(sv).toLowerCase()
+      ? `Class group "${group.name}" is for ${label} "${gv}", not "${sv}".` : null;
+    const gErr = mismatch('department', group.department, entry.department)
+      || mismatch('programme', group.programme, entry.programme)
+      || mismatch('session', group.session, entry.session)
+      || mismatch('semester', group.semester, entry.semester)
+      || mismatch('shift', group.shift, entry.shift);
+    if (gErr) return { status: 400, error: gErr };
+    entry.groupName = group.name;
+  } else entry.groupName = '';
+  if (entry.offeringId) {
+    const offering = await records.getOfferingById(entry.offeringId);
+    if (!offering) return { status: 400, error: 'That subject offering does not exist.' };
+    if (offering.active === false && (!selfEntry || selfEntry.offeringId !== offering.id)) {
+      return { status: 400, error: `Offering "${offering.subjectName}" is inactive and cannot be scheduled.` };
+    }
+    const same = (x, y) => String(x || '').toLowerCase() === String(y || '').toLowerCase();
+    if (!same(offering.department, entry.department) || !same(offering.programme, entry.programme)
+      || !same(offering.session, entry.session) || !same(offering.semester, entry.semester)
+      || !same(offering.shift, entry.shift) || (offering.groupId || null) !== (entry.groupId || null)
+      || offering.subjectId !== entry.subjectId) {
+      return { status: 400, error: 'This timetable entry does not match the selected subject offering (subject + exact class scope + group must agree).' };
+    }
+  }
+  if (entry.teachingAssignmentId) {
+    const assignment = await records.getTeachingAssignmentById(entry.teachingAssignmentId);
+    if (!assignment) return { status: 400, error: 'That teaching assignment does not exist.' };
+    if (assignment.active === false && (!selfEntry || selfEntry.teachingAssignmentId !== assignment.id)) {
+      return { status: 400, error: 'That teaching assignment is inactive and cannot be scheduled.' };
+    }
+    if (assignment.teacherId !== entry.teacherId || (entry.offeringId && assignment.offeringId !== entry.offeringId)) {
+      return { status: 400, error: 'This timetable entry does not match the selected teaching assignment (teacher + offering must agree).' };
+    }
+    if (!entry.offeringId) entry.offeringId = assignment.offeringId;
+  }
   const overlapping = timetableList().filter((e) => e.id !== selfId && e.active !== false &&
     e.day === entry.day &&
     e.effectiveFrom <= entry.effectiveTo && entry.effectiveFrom <= e.effectiveTo &&
     e.startTime < entry.endTime && entry.startTime < e.endTime);
-  const dup = overlapping.find((e) => e.department === entry.department && e.session === entry.session && e.shift === entry.shift &&
-    e.semester === entry.semester && e.subject === entry.subject && e.teacherId === entry.teacherId &&
+  const dup = overlapping.find((e) => e.department === entry.department && e.programme === entry.programme && e.session === entry.session && e.shift === entry.shift &&
+    e.semester === entry.semester && (e.groupId || null) === (entry.groupId || null) && e.subject === entry.subject && e.teacherId === entry.teacherId &&
     e.startTime === entry.startTime && e.endTime === entry.endTime);
   if (dup) return { status: 409, error: 'Duplicate timetable entry — this class, subject, teacher, day and time already exists.' };
-  const tClash = overlapping.find((e) => e.teacherId === entry.teacherId);
+  const tClash = overlapping.find((e) => e.teacherId === entry.teacherId && !groupsDisjoint(e, entry));
   if (tClash) return { status: 409, error: `Teacher conflict — ${entry.teacherName} already has "${tClash.subject}" on ${entry.day} ${tClash.startTime}–${tClash.endTime} within that period.` };
-  const cClash = overlapping.find((e) => e.department === entry.department && e.session === entry.session && e.shift === entry.shift && e.semester === entry.semester);
+  const cClash = overlapping.find((e) => e.department === entry.department && e.programme === entry.programme && e.session === entry.session && e.shift === entry.shift && e.semester === entry.semester && !groupsDisjoint(e, entry));
   if (cClash) return { status: 409, error: `Class conflict — this class already has "${cClash.subject}" on ${entry.day} ${cClash.startTime}–${cClash.endTime} within that period.` };
   /* Phase 7 (G-21): room conflicts — the same non-empty room cannot
      host two entries at the same time on the same day within
@@ -2513,7 +2636,7 @@ function validateTimetable(b, selfId) {
      already exactly that intersection). Entries with no room never
      conflict on room. */
   if (entry.room) {
-    const rClash = overlapping.find((e) => String(e.room || '').trim().toLowerCase() === entry.room.toLowerCase());
+    const rClash = overlapping.find((e) => String(e.room || '').trim().toLowerCase() === entry.room.toLowerCase() && !groupsDisjoint(e, entry));
     if (rClash) {
       const rTeacher = db().teachers.find((t) => t.teacherId === rClash.teacherId);
       return { status: 409, error: `Room conflict — Room ${entry.room} is already booked on ${entry.day} ${rClash.startTime}–${rClash.endTime} for "${rClash.subject}" (${rClash.department} / ${rClash.session} / ${rClash.shift}, teacher ${rTeacher ? rTeacher.name : rClash.teacherId}) within that period.` };
@@ -2539,17 +2662,17 @@ function holidaysList() {
 }
 const activeHolidayDates = () => new Set(holidaysList().filter((h) => h.active !== false).map((h) => h.date));
 
-async function generateLecturesForEntry(entry) {
+async function generateLecturesForEntry(entry, shared = null) {
   const result = { created: 0, updated: 0, removed: 0, skipped: 0, existing: 0, createdTomorrow: 0, skippedHolidays: 0 };
   const today = todayStr();
   const holidayDates = activeHolidayDates();
-  const all = await records.listLectures();
-  const attendance = await records.listAttendance();
-  const attCount = new Map();
-  attendance.forEach((a) => attCount.set(a.lectureId, (attCount.get(a.lectureId) || 0) + 1));
+  const all = shared ? shared.all : await records.listLectures();
+  const attendance = shared ? shared.attendance : await records.listAttendance();
+  const attCount = shared ? shared.attCount : new Map();
+  if (!shared) attendance.forEach((a) => attCount.set(a.lectureId, (attCount.get(a.lectureId) || 0) + 1));
   const hasAttendance = (id) => (attCount.get(id) || 0) > 0;
   const byEntryDate = new Map(all.filter((l) => l.timetableId === entry.id).map((l) => [l.date, l]));
-  const byKey = new Map(all.map((l) => [records.lectureKeyOf(l), l]));
+  const byKey = shared ? shared.byKey : new Map(all.map((l) => [records.lectureKeyOf(l), l]));
 
   if (entry.active !== false) {
     const from = entry.effectiveFrom > today ? entry.effectiveFrom : today;
@@ -2571,8 +2694,12 @@ async function generateLecturesForEntry(entry) {
         const fields = {
           department: entry.department, session: entry.session, shift: entry.shift,
           programme: entry.programme, semester: entry.semester, subject: entry.subject,
+          subjectId: entry.subjectId || null, subjectCode: entry.subjectCode || '',
+          groupId: entry.groupId || null, groupName: entry.groupName || '',
+          offeringId: entry.offeringId || null, teachingAssignmentId: entry.teachingAssignmentId || null,
           teacherId: entry.teacherId, teacherName: entry.teacherName,
           startTime: entry.startTime, endTime: entry.endTime, room: entry.room || null,
+          ...(entry.demoData ? { demoData: true, demoSource: entry.demoSource || 'college-timetable-2026' } : {}),
         };
         for (const [k, v] of Object.entries(fields)) if (String(mine[k] ?? '') !== String(v ?? '')) patch[k] = v;
         if (!Object.keys(patch).length) { result.existing++; continue; }
@@ -2585,13 +2712,17 @@ async function generateLecturesForEntry(entry) {
         }
         continue;
       }
-      const keyFields = { date, department: entry.department, session: entry.session, shift: entry.shift, subject: entry.subject, teacherId: entry.teacherId };
+      const keyFields = { date, department: entry.department, session: entry.session, shift: entry.shift, subject: entry.subject, teacherId: entry.teacherId, groupId: entry.groupId || null };
       if (byKey.has(records.lectureKeyOf(keyFields))) { result.existing++; continue; }
       const doc = {
         id: `LEC-${++db().counters.lecture}`,
         ...keyFields,
         teacherName: entry.teacherName,
         programme: entry.programme, semester: entry.semester,
+        subjectId: entry.subjectId || null, subjectCode: entry.subjectCode || '',
+        groupId: entry.groupId || null, groupName: entry.groupName || '',
+        offeringId: entry.offeringId || null, teachingAssignmentId: entry.teachingAssignmentId || null,
+        ...(entry.demoData ? { demoData: true, demoSource: entry.demoSource || 'college-timetable-2026' } : {}),
         timetableId: entry.id, startTime: entry.startTime, endTime: entry.endTime, room: entry.room || null,
         status: 'Scheduled',
         openedBy: null, openedAt: null, closedBy: null, closedAt: null,
@@ -2599,6 +2730,7 @@ async function generateLecturesForEntry(entry) {
       };
       const { lecture, created } = await records.createLecture(doc);
       if (created) {
+        if (shared) shared.all.push(lecture);
         result.created++;
         if (date === addDays(today, 1)) result.createdTomorrow++;
         byKey.set(records.lectureKeyOf(lecture), lecture);
@@ -2619,6 +2751,11 @@ async function generateLecturesForEntry(entry) {
       l.date >= entry.effectiveFrom && l.date <= entry.effectiveTo && dayNameOf(l.date) === entry.day;
     if (!stillValid) {
       await records.removeLecture(l.id);
+      if (shared) {
+        const ix = shared.all.findIndex((x) => x.id === l.id);
+        if (ix >= 0) shared.all.splice(ix, 1);
+        shared.byKey.delete(records.lectureKeyOf(l));
+      }
       result.removed++;
     }
   }
@@ -2627,12 +2764,12 @@ async function generateLecturesForEntry(entry) {
 
 /* Generation runs are audit-logged as one summary entry (not one per
    lecture) whenever they changed anything. */
-async function runGeneration(req, entry) {
-  const g = await generateLecturesForEntry(entry);
+async function runGeneration(req, entry, shared = null, opts = {}) {
+  const g = await generateLecturesForEntry(entry, shared);
   /* Phase 5: when this run scheduled lectures for TOMORROW, the
      assigned teacher gets one summary notification (a count, never
      one per lecture). */
-  if (g.createdTomorrow > 0) {
+  if (g.createdTomorrow > 0 && opts.notify !== false) {
     const tomorrow = addDays(todayStr(), 1);
     notify({
       userId: entry.teacherId, userRole: 'teacher', type: 'lecture-generated',
@@ -2641,7 +2778,7 @@ async function runGeneration(req, entry) {
       relatedId: entry.id,
     });
   }
-  if (g.created || g.updated || g.removed) {
+  if ((g.created || g.updated || g.removed) && opts.audit !== false) {
     await addAudit({
       type: 'lecture-generate', ...auditActor(req),
       reason: `Lectures generated from timetable entry ${entry.id} (${entry.subject} — ${entry.day} ${entry.startTime}–${entry.endTime}): ${g.created} created, ${g.updated} updated, ${g.removed} removed, ${g.skipped} left untouched`,
@@ -2662,10 +2799,28 @@ async function runGeneration(req, entry) {
 async function extendGenerationHorizon(req) {
   try {
     const horizon = addDays(todayStr(), GENERATION_HORIZON_DAYS);
-    for (const entry of timetableList()) {
-      if (entry.active === false) continue;
-      if (entry.generatedUntil && entry.generatedUntil >= horizon) continue;
-      await runGeneration(req, entry);
+    const stale = timetableList().filter((entry) => entry.active !== false
+      && !(entry.generatedUntil && entry.generatedUntil >= horizon));
+    if (!stale.length) return;
+    /* Batch top-up with ONE shared lecture/attendance preload and one
+       summary audit — with the full college timetable loaded this is
+       hundreds of entries, and per-entry full scans/audits would make
+       the read path unusable. */
+    const [all, attendance] = await Promise.all([records.listLectures(), records.listAttendance()]);
+    const attCount = new Map();
+    attendance.forEach((a) => attCount.set(a.lectureId, (attCount.get(a.lectureId) || 0) + 1));
+    const shared = { all, attendance, attCount, byKey: new Map(all.map((l) => [records.lectureKeyOf(l), l])) };
+    const totals = { created: 0, updated: 0, removed: 0 };
+    for (const entry of stale) {
+      const g = await runGeneration(req, entry, shared, { audit: false, notify: false });
+      totals.created += g.created; totals.updated += g.updated; totals.removed += g.removed;
+    }
+    if (totals.created || totals.updated || totals.removed) {
+      await addAudit({
+        type: 'lecture-generate', ...auditActor(req),
+        reason: `Lectures generated (horizon extension for ${stale.length} timetable entr${stale.length === 1 ? 'y' : 'ies'}): ${totals.created} created, ${totals.updated} updated, ${totals.removed} removed`,
+      });
+      store.persist();
     }
   } catch (err) {
     console.warn(`[RollSync] generation-on-read extension failed (${err.message}).`);
@@ -2687,7 +2842,7 @@ app.get('/api/timetable', ah(async (req, res) => {
 
 app.post('/api/timetable', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
-  const v = validateTimetable(req.body || {}, null);
+  const v = await validateTimetable(req.body || {}, null);
   if (v.error) return res.status(v.status).json({ ok: false, error: v.error });
   if (!db().counters) db().counters = {};
   db().counters.timetable = (db().counters.timetable || 0) + 1;
@@ -2706,10 +2861,10 @@ app.put('/api/timetable/:id', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const entry = timetableList().find((e) => e.id === req.params.id);
   if (!entry) return res.status(404).json({ ok: false, error: 'Timetable entry not found' });
-  const v = validateTimetable(req.body || {}, entry.id);
+  const v = await validateTimetable(req.body || {}, entry.id);
   if (v.error) return res.status(v.status).json({ ok: false, error: v.error });
   const changed = [];
-  for (const f of ['department', 'programme', 'session', 'semester', 'shift', 'subject', 'teacherId', 'teacherName', 'day', 'startTime', 'endTime', 'room', 'effectiveFrom', 'effectiveTo']) {
+  for (const f of ['department', 'programme', 'session', 'semester', 'shift', 'subject', 'subjectId', 'subjectCode', 'groupId', 'groupName', 'offeringId', 'teachingAssignmentId', 'teacherId', 'teacherName', 'day', 'startTime', 'endTime', 'room', 'effectiveFrom', 'effectiveTo']) {
     if (String(entry[f] ?? '') !== String(v.entry[f] ?? '')) changed.push(f);
   }
   Object.assign(entry, v.entry);
@@ -2854,7 +3009,7 @@ app.get('/api/lectures/mine', ah(async (req, res) => {
   const out = [];
   for (const l of lectures) {
     const recs = await records.attendanceForLecture(l.id);
-    const total = db().students.filter((s) => s.department === l.department && s.session === l.session && s.shift === l.shift).length;
+    const total = db().students.filter((s) => stats.sameScope(l, s)).length;
     out.push({ ...l, status: lectureStatus(l), marked: recs.length, total });
   }
   res.json({ ok: true, lectures: out });
@@ -2871,7 +3026,7 @@ async function loadLectureForAction(req, res) {
       res.status(403).json({ ok: false, error: 'This lecture is not assigned to you.' });
       return null;
     }
-    if (!scopeAssigned(req.actor.record, { department: lecture.department, session: lecture.session, shift: lecture.shift, subject: lecture.subject })) {
+    if (!scopeAssigned(req.actor.record, { department: lecture.department, programme: lecture.programme, session: lecture.session, semester: lecture.semester, shift: lecture.shift, groupId: lecture.groupId || null, subject: lecture.subject, offeringId: lecture.offeringId || null, date: lecture.date }, await loadTeachingAssignments())) {
       res.status(403).json({ ok: false, error: 'This class is not in your assigned classes — ask the Super Admin to update your assignments.' });
       return null;
     }
@@ -3023,7 +3178,7 @@ app.post('/api/lectures/:id/reassign', ah(async (req, res) => {
   const to = db().teachers.find((x) => x.teacherId === toId);
   if (!to) return res.status(400).json({ ok: false, error: `Teacher "${toId}" does not exist.` });
   if (to.active === false) return res.status(400).json({ ok: false, error: `Teacher ${to.name} (${to.teacherId}) is deactivated and cannot be assigned lectures.` });
-  if (!teacherCoversScope(to, { department: lecture.department, session: lecture.session, shift: lecture.shift, subject: lecture.subject })) {
+  if (!teacherCoversScope(to, { department: lecture.department, programme: lecture.programme, session: lecture.session, semester: lecture.semester, shift: lecture.shift, groupId: lecture.groupId || null, subject: lecture.subject, offeringId: lecture.offeringId || null, date: lecture.date }, await loadTeachingAssignments())) {
     return res.status(400).json({ ok: false, error: `Teacher ${to.name} (${to.teacherId}) is not assigned to this class (${lecture.department}, ${lecture.session}, ${lecture.shift}${lecture.subject ? `, ${lecture.subject}` : ''}) — update his assignments first, or choose another teacher.` });
   }
   const oldName = lecture.teacherName || lecture.teacherId;
@@ -3077,13 +3232,17 @@ async function backfillLeaveForLecture(lecture) {
    (date + department + session + shift + subject + teacherId) is the
    lecture's identity, backed by a unique index in Mongo mode, so two
    simultaneous first-marks converge on ONE lecture record. */
-async function findOrCreateLecture({ date, department, session, shift, subject, teacherId }) {
-  const existing = await records.findLectureByKey({ date, department, session, shift, subject, teacherId });
+async function findOrCreateLecture(fields) {
+  const { date, department, session, shift, subject, teacherId } = fields;
+  const existing = await records.findLectureByKey({ date, department, session, shift, subject, teacherId, groupId: fields.groupId || null });
   if (existing) return existing;
   const t = db().teachers.find((x) => x.teacherId === teacherId);
   const doc = {
     id: `LEC-${++db().counters.lecture}`,
     date, department, session, shift, subject,
+    programme: fields.programme || null, semester: fields.semester || null,
+    groupId: fields.groupId || null, groupName: fields.groupName || '',
+    offeringId: fields.offeringId || null, teachingAssignmentId: fields.teachingAssignmentId || null,
     teacherId, teacherName: t ? t.name : '',
     /* Phase 4: an ad-hoc ("instant") lecture — created already Open by
        the marking flow itself, with no timetable origin. */
@@ -3100,7 +3259,7 @@ async function rosterFor(lecture) {
   const recs = await records.attendanceForLecture(lecture.id);
   const byStudent = new Map(recs.map((a) => [a.studentId, a]));
   return db().students
-    .filter((x) => x.department === lecture.department && x.session === lecture.session && x.shift === lecture.shift)
+    .filter((x) => stats.sameScope(lecture, x) || byStudent.has(x.id))
     .map((x) => {
       const rec = byStudent.get(x.id);
       return { ...x, status: rec ? rec.status : null };
@@ -3122,12 +3281,13 @@ async function findMarkingLecture(req, res, b, teacherId) {
       res.status(403).json({ ok: false, error: 'This lecture belongs to another teacher.' });
       return { failed: true };
     }
-    if (!requireTeacherScope(req, res, { department: lecture.department, session: lecture.session, shift: lecture.shift, subject: lecture.subject })) return { failed: true };
+    if (!(await requireTeacherScope(req, res, { department: lecture.department, programme: lecture.programme, session: lecture.session, semester: lecture.semester, shift: lecture.shift, groupId: lecture.groupId || null, subject: lecture.subject, offeringId: lecture.offeringId || null, date: lecture.date }))) return { failed: true };
     return { lecture };
   }
-  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return { failed: true };
+  if (!(await requireTeacherScope(req, res, { department: b.department, programme: b.programme || b.program, session: b.session, semester: b.semester, shift: b.shift, groupId: b.groupId || null, subject: b.subject, offeringId: b.offeringId || null, date: b.date }))) return { failed: true };
   const lecture = await records.findLectureByKey({
     date: b.date || todayStr(), department: b.department, session: b.session, shift: b.shift, subject: b.subject, teacherId,
+    groupId: b.groupId || null,
   });
   return { lecture: lecture || null };
 }
@@ -3143,6 +3303,9 @@ async function createInstantLecture(req, res, b, teacherId) {
   }
   return findOrCreateLecture({
     date: b.date || todayStr(), department: b.department, session: b.session, shift: b.shift, subject: b.subject, teacherId,
+    programme: b.programme || b.program || null, semester: b.semester || null,
+    groupId: b.groupId || null, groupName: b.groupName || '',
+    offeringId: b.offeringId || null, teachingAssignmentId: b.teachingAssignmentId || null,
   });
 }
 
@@ -3179,18 +3342,19 @@ app.post('/api/lectures/roster', ah(async (req, res) => {
     if (!lecture) return res.status(404).json({ ok: false, error: 'Lecture not found' });
     if (req.actor.role === 'teacher' && lecture.teacherId !== req.actor.id)
       return res.status(403).json({ ok: false, error: 'This lecture belongs to another teacher.' });
-    if (!requireTeacherScope(req, res, { department: lecture.department, session: lecture.session, shift: lecture.shift, subject: lecture.subject })) return;
+    if (!(await requireTeacherScope(req, res, { department: lecture.department, programme: lecture.programme, session: lecture.session, semester: lecture.semester, shift: lecture.shift, groupId: lecture.groupId || null, subject: lecture.subject, offeringId: lecture.offeringId || null, date: lecture.date }))) return;
     return res.json({ ok: true, lecture, roster: await scopeRosterForActor(lecture, req.actor.role) });
   }
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
   /* GAP-006: a teacher opens only lectures in his assigned scopes. */
-  if (!requireTeacherScope(req, res, { department: b.department, session: b.session, shift: b.shift, subject: b.subject })) return;
+  if (!(await requireTeacherScope(req, res, { department: b.department, programme: b.programme || b.program, session: b.session, semester: b.semester, shift: b.shift, groupId: b.groupId || null, subject: b.subject, offeringId: b.offeringId || null, date: b.date }))) return;
   const date = b.date || todayStr();
-  const existing = await records.findLectureByKey({ date, department: b.department, session: b.session, shift: b.shift, subject: b.subject, teacherId });
-  const scopeStudents = db().students.filter(
-    (x) => x.department === b.department && x.session === b.session && x.shift === b.shift
-  );
+  const existing = await records.findLectureByKey({ date, department: b.department, session: b.session, shift: b.shift, subject: b.subject, teacherId, groupId: b.groupId || null });
+  const scopeStudents = db().students.filter((x) => stats.sameScope({
+    department: b.department, programme: b.programme || b.program || null,
+    session: b.session, semester: b.semester || null, shift: b.shift, groupId: b.groupId || null,
+  }, x));
   if (!existing) {
     const roster = scopeStudents.map((x) => ({ ...x, status: null }));
     return res.json({ ok: true, lecture: null, roster: req.actor.role === 'teacher' ? roster.map((x) => safeStudent(x, { gcRoll: false })) : roster.map((x) => safeStudent(x)) });
@@ -3213,8 +3377,8 @@ app.post('/api/attendance/mark', ah(async (req, res) => {
   if (!student) return res.status(404).json({ ok: false, error: 'Student not found' });
   if (!isActive(student))
     return res.status(400).json({ ok: false, error: `${student.name} is deactivated and cannot be marked. Ask the Super Admin to reactivate the student first.` });
-  const scopeOf = lecture || b;
-  if (student.department !== scopeOf.department || student.session !== scopeOf.session || student.shift !== scopeOf.shift)
+  const scopeOf = lecture || { ...b, programme: b.programme || b.program || null, semester: b.semester || null, groupId: b.groupId || null };
+  if (!stats.sameScope(scopeOf, student))
     return res.status(400).json({ ok: false, error: 'This student is not in the selected class (Department + Session + Shift)' });
   const newStatus = b.status || 'Present';
   if (!MARK_STATUSES.includes(newStatus))
@@ -3307,8 +3471,8 @@ app.post('/api/attendance/scan', ah(async (req, res) => {
     return res.status(404).json({ ok: false, error: `QR code not recognised — no student with College Roll No. "${roll || '?'}" is registered. Attendance not marked.` });
   if (!isActive(student))
     return res.status(400).json({ ok: false, error: `${student.name} (College Roll ${student.collegeRoll}) is deactivated — attendance cannot be marked for this student.` });
-  const scopeOf = lecture || b;
-  if (student.department !== scopeOf.department || student.session !== scopeOf.session || student.shift !== scopeOf.shift)
+  const scopeOf = lecture || { ...b, programme: b.programme || b.program || null, semester: b.semester || null, groupId: b.groupId || null };
+  if (!stats.sameScope(scopeOf, student))
     return res.status(400).json({ ok: false, error: `${student.name} is not in the selected class (Department + Session + Shift) — scan refused.` });
   if (!lecture) {
     lecture = await createInstantLecture(req, res, b, teacherId);
@@ -3510,11 +3674,12 @@ app.get('/api/dashboard/class-attendance', ah(async (req, res) => {
   if (!requireStaff(req, res)) return;
   const data = await dataView();
   const teacher = req.actor.role === 'teacher' ? req.actor.record : null;
+  const dashboardTeachingAssignments = teacher ? await loadTeachingAssignments() : [];
   const result = stats.classWiseAttendance(data, {
     threshold: defaulterThreshold(),
-    studentVisible: teacher ? (s) => studentScopeAssigned(teacher, s) : null,
+    studentVisible: teacher ? (s) => studentScopeAssigned(teacher, s, dashboardTeachingAssignments) : null,
     subjectVisible: teacher
-      ? (s, subject) => scopeAssigned(teacher, { department: s.department, session: s.session, shift: s.shift, subject })
+      ? (s, subject) => scopeAssigned(teacher, { department: s.department, programme: s.program, session: s.session, semester: s.semester, shift: s.shift, groupId: s.groupId || null, subject }, dashboardTeachingAssignments)
       : null,
   });
   const teacherWise = stats.teacherWiseAttendance(data, {
@@ -3806,14 +3971,15 @@ app.get('/api/student/:id/summary', ah(async (req, res) => {
      assigned classes. GAP-008: the response to a teacher must not
      carry the student's GC Roll (an activation identity proof) or
      any password material — the leak this endpoint used to have. */
-  if (req.actor.role === 'teacher' && !studentScopeAssigned(req.actor.record, s)) {
+  if (req.actor.role === 'teacher' && !studentScopeAssigned(req.actor.record, s, await loadTeachingAssignments())) {
     return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
   }
   const forTeacher = req.actor.role === 'teacher';
   const data = await dataView();
   const idx = stats.buildIndex(data);
+  const attendedLectureIds = new Set(data.attendance.filter((a) => a.studentId === s.id).map((a) => a.lectureId));
   const lectures = data.lectures
-    .filter((l) => l.department === s.department && l.session === s.session && l.shift === s.shift)
+    .filter((l) => stats.sameScope(l, s) || attendedLectureIds.has(l.id))
     .sort((a, b) => (a.date < b.date ? 1 : -1));
   const recMap = new Map();
   data.attendance.forEach((a) => { if (a.studentId === s.id) recMap.set(a.lectureId, a); });
@@ -3880,7 +4046,7 @@ app.get('/api/student/:id/summary', ah(async (req, res) => {
 
 /* ------------------------------- Leaves ----------------------------- */
 
-app.get('/api/leaves', (req, res) => {
+app.get('/api/leaves', ah(async (req, res) => {
   /* Phase 7 filters (status / from / to / studentId) apply AFTER
      the role scoping below — a caller can only ever narrow his own
      view. `from`/`to` match leaves whose range overlaps the window. */
@@ -3897,11 +4063,12 @@ app.get('/api/leaves', (req, res) => {
      in his assigned classes (and without their GC Rolls); the Super
      Admin sees all. */
   if (req.actor.role === 'teacher') {
-    const mine = db().leaves.filter((l) => studentScopeAssigned(req.actor.record, studentById(l.studentId)));
+    const tas = await loadTeachingAssignments();
+    const mine = db().leaves.filter((l) => studentScopeAssigned(req.actor.record, studentById(l.studentId), tas));
     return res.json({ ok: true, leaves: applyFilters(mine).map((l) => (({ gcRoll, ...rest }) => rest)(l)) });
   }
   res.json({ ok: true, leaves: applyFilters(db().leaves) });
-});
+}));
 
 /* Phase 7 (G-16): a student may WITHDRAW his own still-Pending
    application. It leaves the blocking set ({Pending, Approved}) the
@@ -3929,7 +4096,7 @@ app.post('/api/leaves/:id/withdraw', ah(async (req, res) => {
     relatedId: leave.id,
   };
   notifyAdmins(payload);
-  notifyAssignedTeachers(studentById(leave.studentId), payload);
+  await notifyAssignedTeachers(studentById(leave.studentId), payload);
   store.persist();
   res.json({ ok: true, leave });
 }));
@@ -3945,7 +4112,7 @@ const semesterLabelOf = (s) => {
   return /semester/i.test(sem) ? sem : `${sem} Semester`;
 };
 
-app.post('/api/leaves', (req, res) => {
+app.post('/api/leaves', ah(async (req, res) => {
   // Only a student can apply, and only for himself — the record comes
   // from the session token, never from the request body.
   if (req.actor.role !== 'student') return res.status(403).json({ ok: false, error: 'Only students can submit leave applications.' });
@@ -4005,15 +4172,15 @@ app.post('/api/leaves', (req, res) => {
     relatedId: leave.id,
   };
   notifyAdmins(submittedMsg);
-  notifyAssignedTeachers(s, submittedMsg);
+  await notifyAssignedTeachers(s, submittedMsg);
   res.json({ ok: true, leave });
-});
+}));
 
 /* Lectures a leave decision can touch: the student's own class scope,
    inside the leave's date range, never Cancelled (a cancelled lecture
    is not an attendance session). */
 async function leaveLecturesFor(st, leave) {
-  return (await records.listLectures()).filter((l) => l.department === st.department && l.session === st.session && l.shift === st.shift &&
+  return (await records.listLectures()).filter((l) => stats.sameScope(l, st) &&
     l.date >= leave.fromDate && l.date <= leave.toDate && lectureStatus(l) !== 'Cancelled');
 }
 
@@ -4090,7 +4257,7 @@ app.post('/api/leaves/:id/decision', ah(async (req, res) => {
     if (!actorCan(req, 'canApproveLeaves')) {
       return res.status(403).json({ ok: false, error: 'Leave approval is disabled for your account — contact the Super Admin.' });
     }
-    if (!studentScopeAssigned(req.actor.record, studentById(leave.studentId))) {
+    if (!studentScopeAssigned(req.actor.record, studentById(leave.studentId), await loadTeachingAssignments())) {
       return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
     }
   }
@@ -4548,7 +4715,7 @@ app.post('/api/disputes/:id/decision', ah(async (req, res) => {
     if (dispute.teacherId !== req.actor.id) {
       return res.status(403).json({ ok: false, error: 'This request belongs to another teacher\u2019s lecture.' });
     }
-    if (!scopeAssigned(req.actor.record, { department: dispute.department, session: dispute.session, shift: dispute.shift, subject: dispute.subject })) {
+    if (!scopeAssigned(req.actor.record, { department: dispute.department, session: dispute.session, shift: dispute.shift, subject: dispute.subject }, await loadTeachingAssignments())) {
       return res.status(403).json({ ok: false, error: 'This class is not in your assigned classes.' });
     }
   }
@@ -4878,13 +5045,14 @@ const offeringDuplicateError = (fields) => ({
 /* Who may read which offerings: Admin/HOD everything; a teacher the
    active offerings inside his assigned scopes; a student the active
    offerings of his own class (whole-class or his group). */
-function offeringVisibleTo(req, o) {
+function offeringVisibleTo(req, o, teachingAssignments = []) {
   if (req.actor.role === 'admin') return true;
   if (o.active === false) return false;
   if (req.actor.role === 'teacher') {
     return scopeAssigned(req.actor.record, {
-      department: o.department, session: o.session, shift: o.shift, subject: o.subjectName,
-    });
+      department: o.department, programme: o.programme, session: o.session, semester: o.semester,
+      shift: o.shift, groupId: o.groupId || null, subject: o.subjectName, subjectId: o.subjectId, offeringId: o.id,
+    }, teachingAssignments);
   }
   const st = req.actor.record;
   return st.department === o.department && st.program === o.programme
@@ -4894,7 +5062,8 @@ function offeringVisibleTo(req, o) {
 
 app.get('/api/offerings', ah(async (req, res) => {
   const q = req.query || {};
-  let list = (await records.listOfferings()).filter((o) => offeringVisibleTo(req, o));
+  const offeringTeachingAssignments = req.actor.role === 'teacher' ? await loadTeachingAssignments() : [];
+  let list = (await records.listOfferings()).filter((o) => offeringVisibleTo(req, o, offeringTeachingAssignments));
   const eq = (v, f) => !f || String(v || '').toLowerCase() === String(f).toLowerCase();
   list = list.filter((o) =>
     eq(o.department, q.department) && eq(o.programme, q.programme || q.program)
@@ -5055,6 +5224,705 @@ for (const action of ['deactivate', 'reactivate']) {
   }));
 }
 
+
+/* ================= Phase 10C: Teaching Assignments ================= */
+/* Teacher -> Subject Offering -> dates -> Save. The offering already
+   carries subject + exact class scope, so the assignment derives
+   department/programme/session/semester/shift/group from it and can
+   never disagree with the offering. Legacy checkbox scopes remain a
+   parallel grant (dual operation); effective scope is the union. */
+
+function teachingAssignmentView(a) {
+  const teacher = (db().teachers || []).find((t) => t.teacherId === a.teacherId) || null;
+  const grp = a.groupId ? academicList('groups').find((g) => g.id === a.groupId) : null;
+  const view = {
+    ...a,
+    teacherName: teacher ? teacher.name : (a.teacherName || ''),
+    groupName: grp ? grp.name : (a.groupName || ''),
+  };
+  view.classLabel = offeringClassLabel(view);
+  view.subjectLabel = view.subjectCode && view.subjectCode !== view.subjectName
+    ? `${view.subjectCode} — ${view.subjectName}` : view.subjectName;
+  return view;
+}
+
+async function teachingAssignmentFields(b, base) {
+  const cur = base || {};
+  const teacherId = b.teacherId !== undefined ? String(b.teacherId ?? '').trim() : (cur.teacherId || '');
+  const offeringId = b.offeringId !== undefined ? String(b.offeringId ?? '').trim() : (cur.offeringId || '');
+  if (!teacherId) return { error: 'Choose a teacher first.' };
+  if (!offeringId) return { error: 'Choose a subject offering (subject + class) first.' };
+  const teacher = (db().teachers || []).find((t) => t.teacherId === teacherId || t.id === teacherId) || null;
+  if (!teacher) return { error: `Teacher "${teacherId}" does not exist.` };
+  if (teacher.active === false && teacher.teacherId !== cur.teacherId) {
+    return { error: `Teacher ${teacher.name} (${teacher.teacherId}) is deactivated and cannot be assigned.` };
+  }
+  const offering = await records.getOfferingById(offeringId);
+  if (!offering) return { error: 'That subject offering does not exist — add it under Subject Offerings first.' };
+  if (offering.active === false && offering.id !== cur.offeringId) {
+    return { error: `Offering "${offering.subjectName}" for ${offeringClassLabel(offering)} is inactive and cannot take a new teacher assignment.` };
+  }
+  const memberships = [...new Set([teacher.department, ...(teacher.departmentMemberships || [])].filter(Boolean))];
+  if (!memberships.some((d) => d.toLowerCase() === String(offering.department).toLowerCase())) {
+    return { error: `${teacher.name} is not a member of the ${offering.department} department (memberships: ${memberships.join(', ') || 'none'}) — add the department membership in Teachers first, or choose another teacher.` };
+  }
+  const startDate = b.startDate !== undefined ? (String(b.startDate ?? '').trim() || null) : (cur.startDate || null);
+  const endDate = b.endDate !== undefined ? (String(b.endDate ?? '').trim() || null) : (cur.endDate || null);
+  if (startDate && !isDateStr(startDate)) return { error: 'Start date must be a valid date (YYYY-MM-DD).' };
+  if (endDate && !isDateStr(endDate)) return { error: 'End date must be a valid date (YYYY-MM-DD).' };
+  if (startDate && endDate && endDate < startDate) return { error: 'End date cannot be before the start date.' };
+  let status = cur.status || 'Active';
+  if (b.status !== undefined) status = String(b.status || '').trim();
+  else if (b.active !== undefined) status = b.active === false ? 'Inactive' : 'Active';
+  if (!['Active', 'Inactive'].includes(status)) return { error: 'Teaching assignment status must be Active or Inactive.' };
+  const ov = offeringView(offering);
+  return {
+    teacher, offering,
+    fields: {
+      teacherId: teacher.teacherId, teacherName: teacher.name,
+      offeringId: offering.id,
+      subjectId: offering.subjectId, subjectName: ov.subjectName,
+      subjectCode: ov.subjectCode || '', subjectType: ov.subjectType || 'Theory',
+      department: offering.department, programme: offering.programme,
+      session: offering.session, semester: offering.semester, shift: offering.shift,
+      groupId: offering.groupId || null, groupName: ov.groupName || '',
+      startDate, endDate, status, active: status === 'Active',
+    },
+  };
+}
+
+const periodsOverlap = (a, b) => (!a.startDate || !b.endDate || a.startDate <= b.endDate)
+  && (!b.startDate || !a.endDate || b.startDate <= a.endDate);
+
+async function teachingAssignmentDuplicate(fields, selfId) {
+  if (fields.active === false) return null;
+  const all = await records.listTeachingAssignments();
+  return all.find((a) => a.id !== selfId && a.active !== false
+    && a.teacherId === fields.teacherId && a.offeringId === fields.offeringId
+    && periodsOverlap(a, fields)) || null;
+}
+
+async function teachingWorkload(fields, selfId) {
+  const threshold = settingsView().workloadWarningAssignments;
+  if (fields.active === false) return { count: 0, threshold, warning: false };
+  const all = await records.listTeachingAssignments();
+  const count = all.filter((a) => a.id !== selfId && a.active !== false
+    && a.teacherId === fields.teacherId && periodsOverlap(a, fields)).length + 1;
+  return { count, threshold, warning: count > threshold };
+}
+
+const teachingDuplicateError = (fields) => ({
+  ok: false,
+  error: `${fields.teacherName} is already assigned to "${fields.subjectName}" for ${offeringClassLabel(fields)} in an overlapping period — edit that assignment instead of adding a duplicate.`,
+});
+
+app.get('/api/teaching-assignments', ah(async (req, res) => {
+  if (req.actor.role === 'student') return res.status(403).json({ ok: false, error: 'Teaching assignments are staff records.' });
+  const q = req.query || {};
+  let list = await records.listTeachingAssignments();
+  if (req.actor.role === 'teacher') list = list.filter((a) => a.teacherId === req.actor.id && a.active !== false);
+  const eq = (v, f) => !f || String(v || '').toLowerCase() === String(f).toLowerCase();
+  list = list.filter((a) =>
+    eq(a.teacherId, q.teacherId) && eq(a.offeringId, q.offeringId)
+    && eq(a.department, q.department) && eq(a.programme, q.programme || q.program)
+    && eq(a.session, q.session) && eq(a.semester, q.semester) && eq(a.shift, q.shift)
+    && eq(a.groupId, q.groupId) && eq(a.subjectId, q.subjectId)
+    && (!q.status || (q.status === 'Inactive' ? a.active === false : a.active !== false)));
+  if (q.search) {
+    const needle = String(q.search).toLowerCase();
+    list = list.filter((a) => `${a.teacherName} ${a.teacherId} ${a.subjectName} ${a.subjectCode || ''} ${offeringClassLabel(a)}`.toLowerCase().includes(needle));
+  }
+  list.sort((a, b) => String(a.teacherName).localeCompare(String(b.teacherName))
+    || offeringClassLabel(a).localeCompare(offeringClassLabel(b))
+    || String(a.subjectName).localeCompare(String(b.subjectName)));
+  res.json({ ok: true, assignments: list.map(teachingAssignmentView), workloadWarningAssignments: settingsView().workloadWarningAssignments });
+}));
+
+app.get('/api/teaching-assignments/mine', ah(async (req, res) => {
+  if (req.actor.role !== 'teacher') return res.status(403).json({ ok: false, error: 'Only a teacher has "my" teaching assignments.' });
+  const list = (await records.listTeachingAssignments())
+    .filter((a) => a.teacherId === req.actor.id && a.active !== false)
+    .map(teachingAssignmentView);
+  res.json({ ok: true, assignments: list });
+}));
+
+app.post('/api/teaching-assignments', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const b = req.body || {};
+  const parsed = await teachingAssignmentFields(b, null);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const dup = await teachingAssignmentDuplicate(parsed.fields, null);
+  if (dup) return res.status(409).json(teachingDuplicateError(parsed.fields));
+  const workload = await teachingWorkload(parsed.fields, null);
+  if (workload.warning && b.workloadOverride !== true) {
+    return res.status(409).json({
+      ok: false, code: 'WORKLOAD_WARNING', workload,
+      error: `Workload warning: this would give ${parsed.fields.teacherName} ${workload.count} active teaching assignments (warning level ${workload.threshold}). Confirm to assign anyway — the override is audit-logged.`,
+    });
+  }
+  if (!db().counters) db().counters = {};
+  db().counters.teachingAssignment = (db().counters.teachingAssignment || 0) + 1;
+  const now = new Date().toISOString();
+  const doc = {
+    id: `TA-${db().counters.teachingAssignment}`, ...parsed.fields,
+    workloadWarning: workload.warning, workloadOverride: workload.warning && b.workloadOverride === true,
+    createdAt: now, updatedAt: now, createdBy: req.actor.id, createdByName: req.actor.name,
+  };
+  const { assignment, created } = await records.createTeachingAssignment(doc);
+  if (!created) return res.status(409).json(teachingDuplicateError(parsed.fields));
+  await addAudit({
+    type: 'teaching-assignment-create', ...auditActor(req),
+    reason: `Teaching assignment created: ${doc.teacherName} (${doc.teacherId}) → ${doc.subjectName}${doc.subjectCode ? ` (${doc.subjectCode})` : ''} — ${offeringClassLabel(doc)}${doc.startDate || doc.endDate ? ` (${doc.startDate || '…'} → ${doc.endDate || '…'})` : ''}${workload.warning ? `; workload warning overridden (${workload.count} active assignments, warning level ${workload.threshold})` : ''}`,
+  });
+  store.persist();
+  res.json({ ok: true, assignment: teachingAssignmentView(assignment), workload });
+}));
+
+app.put('/api/teaching-assignments/:id', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const cur = await records.getTeachingAssignmentById(req.params.id);
+  if (!cur) return res.status(404).json({ ok: false, error: 'Teaching assignment not found.' });
+  const b = req.body || {};
+  const parsed = await teachingAssignmentFields(b, cur);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const dup = await teachingAssignmentDuplicate(parsed.fields, cur.id);
+  if (dup) return res.status(409).json(teachingDuplicateError(parsed.fields));
+  const workload = await teachingWorkload(parsed.fields, cur.id);
+  if (workload.warning && b.workloadOverride !== true && !cur.workloadOverride) {
+    return res.status(409).json({
+      ok: false, code: 'WORKLOAD_WARNING', workload,
+      error: `Workload warning: this would give ${parsed.fields.teacherName} ${workload.count} active teaching assignments (warning level ${workload.threshold}). Confirm to save anyway — the override is audit-logged.`,
+    });
+  }
+  const patch = {
+    ...parsed.fields,
+    workloadWarning: workload.warning,
+    workloadOverride: workload.warning ? (b.workloadOverride === true || !!cur.workloadOverride) : false,
+  };
+  const changes = Object.entries(patch)
+    .filter(([k, v]) => JSON.stringify(v ?? null) !== JSON.stringify(cur[k] ?? null))
+    .map(([k, v]) => `${k}: ${cur[k] ?? ''} → ${v ?? ''}`);
+  if (!changes.length) return res.json({ ok: true, assignment: teachingAssignmentView(cur), changed: false, workload });
+  let updated;
+  try {
+    updated = await records.updateTeachingAssignment(cur.id, { ...patch, updatedAt: new Date().toISOString() });
+  } catch (err) {
+    if (err && err.code === 11000) return res.status(409).json(teachingDuplicateError(parsed.fields));
+    throw err;
+  }
+  await addAudit({
+    type: 'teaching-assignment-update', ...auditActor(req),
+    reason: `Teaching assignment updated: ${updated.teacherName} → ${updated.subjectName} — ${offeringClassLabel(updated)} (${changes.join('; ')})${workload.warning && b.workloadOverride === true ? '; workload warning overridden' : ''}`,
+  });
+  store.persist();
+  res.json({ ok: true, assignment: teachingAssignmentView(updated), changed: true, workload });
+}));
+
+for (const action of ['deactivate', 'reactivate']) {
+  app.post(`/api/teaching-assignments/:id/${action}`, ah(async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const cur = await records.getTeachingAssignmentById(req.params.id);
+    if (!cur) return res.status(404).json({ ok: false, error: 'Teaching assignment not found.' });
+    const targetActive = action === 'reactivate';
+    if ((cur.active !== false) === targetActive) {
+      return res.json({ ok: true, assignment: teachingAssignmentView(cur), changed: false });
+    }
+    if (targetActive) {
+      const parsed = await teachingAssignmentFields({}, { ...cur, status: 'Inactive', active: false });
+      if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+      const dup = await teachingAssignmentDuplicate({ ...cur, active: true }, cur.id);
+      if (dup) return res.status(409).json(teachingDuplicateError(cur));
+    }
+    let updated;
+    try {
+      updated = await records.updateTeachingAssignment(cur.id, {
+        active: targetActive, status: targetActive ? 'Active' : 'Inactive',
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (err && err.code === 11000) return res.status(409).json(teachingDuplicateError(cur));
+      throw err;
+    }
+    await addAudit({
+      type: `teaching-assignment-${action}`, ...auditActor(req),
+      reason: `Teaching assignment ${action}d: ${updated.teacherName} → ${updated.subjectName} — ${offeringClassLabel(updated)} (history preserved)`,
+    });
+    store.persist();
+    res.json({ ok: true, assignment: teachingAssignmentView(updated), changed: true });
+  }));
+}
+
+
+/* ================= Phase 10C: owner-approved demo data ============== */
+/* The owner's college timetable (BS 5th Evening 2024-2028 + BS 7th
+   Evening 2023-2027, periods 7-10) loaded as clearly-marked demo
+   records so every feature can be tested end to end. EVERY demo
+   record carries demoData:true + demoSource, demo teachers use the
+   reserved T-9xx range and demo students the reserved 990xxx rolls.
+   Seeding is idempotent and chunked (phase + offset); removal deletes
+   ONLY demo-marked records (plus attendance/notifications attached to
+   them) and restores the pre-demo counts. Super Admin only, explicit
+   confirmation strings, audit-logged. No past attendance is invented:
+   generated lectures are future Scheduled instances only. */
+
+const DEMO_SOURCE = 'college-timetable-2026';
+const DEMO_EFFECTIVE_FROM = '2026-09-07';
+const DEMO_EFFECTIVE_TO = '2027-02-28';
+const DEMO_ROW_MAP = {
+  'Applied Psycology': { department: 'Applied Psychology', programme: 'BS Applied Psychology' },
+  BBA: { department: 'Commerce', programme: 'BBA' },
+  English: { department: 'English', programme: 'BS English' },
+  'Pol. Sci.': { department: 'Political Science', programme: 'BS Political Science' },
+  Chemistry: { department: 'Chemistry', programme: 'BS Chemistry' },
+  'Comp. Sci': { department: 'Computer Science', programme: 'BS-CS' },
+  'Inf. Tech': { department: 'Information Technology', programme: 'BS-IT' },
+  Islamiat: { department: 'Islamiat', programme: 'BS Islamiat' },
+  Math: { department: 'Mathematics', programme: 'BS Mathematics' },
+  Sociology: { department: 'Sociology', programme: 'BS Sociology' },
+};
+
+function demoPlan() {
+  const cells = DEMO_TIMETABLE_ROWS.map(([semester, row, room, period, startTime, endTime, fridayStartTime, fridayEndTime, subjectCode, group, teacherName]) => {
+    const mapped = DEMO_ROW_MAP[row];
+    return {
+      semester: `${semester}th`,
+      session: semester === 5 ? '2024-2028' : '2023-2027',
+      shift: 'Evening',
+      department: mapped.department, programme: mapped.programme,
+      room: String(room), period, startTime, endTime, fridayStartTime, fridayEndTime,
+      subjectCode, group, teacherName,
+    };
+  });
+  const uniq = (items, keyFn) => {
+    const seen = new Map();
+    items.forEach((x) => { const k = keyFn(x); if (!seen.has(k)) seen.set(k, x); });
+    return [...seen.values()];
+  };
+  const classKey = (c) => [c.department, c.programme, c.session, c.semester, c.shift].join('|');
+  const groupScopes = uniq(cells, (c) => `${classKey(c)}|${c.group}`)
+    .map((c) => ({
+      department: c.department, programme: c.programme, session: c.session,
+      semester: c.semester, shift: c.shift, group: c.group,
+    }))
+    .sort((a, b) => `${a.department}|${a.semester}|${a.group}`.localeCompare(`${b.department}|${b.semester}|${b.group}`, undefined, { numeric: true }));
+  const teachers = uniq(cells, (c) => c.teacherName).map((c, i) => {
+    const departments = [...new Set(cells.filter((x) => x.teacherName === c.teacherName).map((x) => x.department))];
+    return {
+      name: c.teacherName, teacherId: `T-${901 + i}`,
+      department: departments[0], departmentMemberships: departments,
+      password: `Demo#${901 + i}`,
+    };
+  });
+  const teacherByName = new Map(teachers.map((t) => [t.name, t]));
+  const subjects = uniq(cells, (c) => `${c.department}|${c.subjectCode}`)
+    .map((c) => ({
+      department: c.department, programme: c.programme, code: c.subjectCode,
+      typicalSemester: c.semester,
+    }));
+  const offerings = uniq(cells, (c) => `${classKey(c)}|${c.group}|${c.subjectCode}`)
+    .map((c) => ({ ...c }));
+  const assignments = uniq(cells, (c) => `${c.teacherName}|${classKey(c)}|${c.group}|${c.subjectCode}`)
+    .map((c) => ({ ...c, teacherId: teacherByName.get(c.teacherName).teacherId }));
+  const timetable = [];
+  for (const c of cells) {
+    for (const day of ['Monday', 'Tuesday', 'Wednesday', 'Thursday']) {
+      timetable.push({ ...c, day, startTime: c.startTime, endTime: c.endTime, teacherId: teacherByName.get(c.teacherName).teacherId });
+    }
+    timetable.push({ ...c, day: 'Friday', startTime: c.fridayStartTime, endTime: c.fridayEndTime, teacherId: teacherByName.get(c.teacherName).teacherId });
+  }
+  return { cells, groupScopes, teachers, subjects, offerings, assignments, timetable };
+}
+
+const demoKeyOf = {
+  group: (g) => [g.department, g.programme, g.session, g.semester, g.shift, g.group].join('|'),
+  subject: (x) => `${x.department}|${x.code}`,
+  offering: (c) => [c.department, c.programme, c.session, c.semester, c.shift, c.group, c.subjectCode].join('|'),
+  assignment: (c) => `${c.teacherId}|${demoKeyOf.offering(c)}`,
+  timetable: (c) => `${demoKeyOf.offering(c)}|${c.teacherId}|${c.day}|${c.period}`,
+};
+
+async function demoCounts() {
+  const [offerings, assignments, lectures, attendance] = await Promise.all([
+    records.listOfferings(), records.listTeachingAssignments(), records.listLectures(), records.listAttendance(),
+  ]);
+  const demoLectures = lectures.filter((l) => l.demoData);
+  const demoLectureIds = new Set(demoLectures.map((l) => l.id));
+  return {
+    departments: academicList('departments').filter((x) => x.demoData).length,
+    programmes: academicList('programmes').filter((x) => x.demoData).length,
+    rooms: academicList('rooms').filter((x) => x.demoData).length,
+    groups: academicList('groups').filter((x) => x.demoData).length,
+    subjects: (db().subjects || []).filter((x) => x.demoData).length,
+    teachers: (db().teachers || []).filter((x) => x.demoData).length,
+    students: (db().students || []).filter((x) => x.demoData).length,
+    offerings: offerings.filter((x) => x.demoData).length,
+    teachingAssignments: assignments.filter((x) => x.demoData).length,
+    timetableEntries: timetableList().filter((x) => x.demoData).length,
+    lectures: demoLectures.length,
+    attendance: attendance.filter((a) => demoLectureIds.has(a.lectureId)).length,
+  };
+}
+
+async function demoTotals() {
+  const [offerings, assignments, lectures, attendance] = await Promise.all([
+    records.listOfferings(), records.listTeachingAssignments(), records.listLectures(), records.listAttendance(),
+  ]);
+  return {
+    departments: academicList('departments').length,
+    programmes: academicList('programmes').length,
+    rooms: academicList('rooms').length,
+    groups: academicList('groups').length,
+    subjects: (db().subjects || []).length,
+    teachers: (db().teachers || []).length,
+    students: (db().students || []).length,
+    offerings: offerings.length,
+    teachingAssignments: assignments.length,
+    timetableEntries: timetableList().length,
+    lectures: lectures.length,
+    attendance: attendance.length,
+  };
+}
+
+app.get('/api/admin/demo-data/status', ah(async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const demo = await demoCounts();
+  res.json({
+    ok: true, source: DEMO_SOURCE, seeded: demo.timetableEntries > 0,
+    demo, totals: await demoTotals(),
+    effectiveFrom: DEMO_EFFECTIVE_FROM, effectiveTo: DEMO_EFFECTIVE_TO,
+  });
+}));
+
+app.post('/api/admin/demo-data/seed', ah(async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const b = req.body || {};
+  if (b.confirm !== 'SEED DEMO DATA') {
+    return res.status(400).json({ ok: false, error: 'Send confirm: "SEED DEMO DATA" to load the college-timetable demo dataset.' });
+  }
+  const phase = String(b.phase || 'academic');
+  const plan = demoPlan();
+  const created = {}; const existing = {}; const errors = [];
+  const bump = (bag, key, n = 1) => { bag[key] = (bag[key] || 0) + n; };
+  if (!db().counters) db().counters = {};
+  const nextAcademicId = (prefix) => {
+    db().counters.academic = (db().counters.academic || 0) + 1;
+    return `${prefix}-${db().counters.academic}`;
+  };
+
+  if (phase === 'academic') {
+    for (const dept of [...new Set(plan.cells.map((c) => c.department))]) {
+      if (academicRecord('departments', dept)) { bump(existing, 'departments'); continue; }
+      academicList('departments').push({ id: nextAcademicId('DEP'), name: dept, active: true, demoData: true, demoSource: DEMO_SOURCE });
+      bump(created, 'departments');
+    }
+    for (const prog of [...new Map(plan.cells.map((c) => [c.programme, c.department])).entries()]) {
+      const rec = academicRecord('programmes', prog[0]);
+      if (rec) {
+        if (rec.department && rec.department !== prog[1]) errors.push(`Programme ${prog[0]} belongs to ${rec.department}, not ${prog[1]} — left unchanged.`);
+        bump(existing, 'programmes'); continue;
+      }
+      academicList('programmes').push({ id: nextAcademicId('PRG'), name: prog[0], department: prog[1], active: true, demoData: true, demoSource: DEMO_SOURCE });
+      bump(created, 'programmes');
+    }
+    for (const room of [...new Set(plan.cells.map((c) => c.room))]) {
+      if (academicRecord('rooms', room)) { bump(existing, 'rooms'); continue; }
+      academicList('rooms').push({ id: nextAcademicId('ROM'), name: room, type: 'Classroom', active: true, demoData: true, demoSource: DEMO_SOURCE });
+      bump(created, 'rooms');
+    }
+    for (const g of plan.groupScopes) {
+      const found = academicList('groups').find((x) => x.name === g.group && x.department === g.department
+        && x.programme === g.programme && x.session === g.session && x.semester === g.semester && x.shift === g.shift);
+      if (found) { bump(existing, 'groups'); continue; }
+      academicList('groups').push({
+        id: nextAcademicId('GRP'), name: g.group, department: g.department, programme: g.programme,
+        session: g.session, semester: g.semester, shift: g.shift, rollRange: null, active: true,
+        demoData: true, demoSource: DEMO_SOURCE, demoKey: demoKeyOf.group(g),
+      });
+      bump(created, 'groups');
+    }
+    for (const subj of plan.subjects) {
+      const found = (db().subjects || []).find((x) => x.department === subj.department && x.code === subj.code);
+      if (found) { bump(existing, 'subjects'); continue; }
+      db().counters.subject = (db().counters.subject || 0) + 1;
+      db().subjects.push({
+        id: `SUB-${db().counters.subject}`, name: subj.code, department: subj.department,
+        code: subj.code, programme: subj.programme, programmes: [subj.programme],
+        semester: subj.typicalSemester, typicalSemester: subj.typicalSemester, session: '',
+        creditHours: null, theoryHours: null, practicalHours: null, subjectType: 'Theory',
+        teacherId: null, active: true, demoData: true, demoSource: DEMO_SOURCE, demoKey: demoKeyOf.subject(subj),
+      });
+      bump(created, 'subjects');
+    }
+  } else if (phase === 'people') {
+    for (const t of plan.teachers) {
+      const found = (db().teachers || []).find((x) => x.teacherId === t.teacherId);
+      if (found) {
+        if (!found.demoData) errors.push(`Teacher ID ${t.teacherId} already belongs to ${found.name} — demo teacher ${t.name} was not created.`);
+        bump(existing, 'teachers'); continue;
+      }
+      db().teachers.push({
+        id: t.teacherId, teacherId: t.teacherId, name: t.name, department: t.department,
+        shift: 'Evening', employeeId: '', email: '', phone: '', designation: '',
+        qualification: '', employmentStatus: '', departmentMemberships: t.departmentMemberships,
+        password: hashPassword(t.password), active: true, lastLogin: null,
+        mustChangePassword: true, assignments: [],
+        permissions: { ...TEACHER_PERMISSION_DEFAULTS, canExportReports: true },
+        demoData: true, demoSource: DEMO_SOURCE,
+      });
+      bump(created, 'teachers');
+    }
+    const studentPasswordHash = hashPassword('Demo#123');
+    let seq = 0;
+    for (const g of plan.groupScopes) {
+      const group = academicList('groups').find((x) => x.name === g.group && x.department === g.department
+        && x.programme === g.programme && x.session === g.session && x.semester === g.semester && x.shift === g.shift);
+      for (let i = 0; i < 2; i++) {
+        seq++;
+        const roll = String(990000 + seq);
+        if ((db().students || []).some((x) => x.collegeRoll === roll)) { bump(existing, 'students'); continue; }
+        db().counters.student = (db().counters.student || 0) + 1;
+        db().students.push({
+          id: `ST-${db().counters.student}`, name: `Demo Student ${String(seq).padStart(3, '0')}`,
+          collegeRoll: roll, gcRoll: String(991000 + seq), phone: `0300-990${String(seq).padStart(4, '0')}`,
+          department: g.department, program: g.programme, session: g.session,
+          semester: g.semester, shift: g.shift,
+          groupId: group ? group.id : null, groupName: g.group,
+          active: true, cardVersion: 1, enrollmentHistory: [], cardHistory: [],
+          passwordHash: studentPasswordHash, authStatus: 'active',
+          demoData: true, demoSource: DEMO_SOURCE,
+        });
+        bump(created, 'students');
+      }
+    }
+  } else if (phase === 'offerings') {
+    const current = await records.listOfferings();
+    for (const c of plan.offerings) {
+      const key = demoKeyOf.offering(c);
+      if (current.some((o) => o.demoKey === key)) { bump(existing, 'offerings'); continue; }
+      const subject = (db().subjects || []).find((x) => x.department === c.department && x.code === c.subjectCode);
+      const group = academicList('groups').find((x) => x.name === c.group && x.department === c.department
+        && x.programme === c.programme && x.session === c.session && x.semester === c.semester && x.shift === c.shift);
+      if (!subject || !group) { errors.push(`Offering ${key}: subject/group missing — run the academic phase first.`); continue; }
+      const exact = current.find((o) => o.active !== false && o.subjectId === subject.id
+        && o.department === c.department && o.programme === c.programme && o.session === c.session
+        && o.semester === c.semester && o.shift === c.shift && (o.groupId || null) === group.id);
+      if (exact) { bump(existing, 'offerings'); continue; }
+      const parsed = offeringFields({
+        department: c.department, programme: c.programme, session: c.session, semester: c.semester,
+        shift: c.shift, groupId: group.id, subjectId: subject.id, academicYear: '2026-27',
+        effectiveFrom: DEMO_EFFECTIVE_FROM, effectiveTo: DEMO_EFFECTIVE_TO, status: 'Active',
+      }, null);
+      if (parsed.error) { errors.push(`Offering ${key}: ${parsed.error}`); continue; }
+      db().counters.offering = (db().counters.offering || 0) + 1;
+      const now = new Date().toISOString();
+      const doc = {
+        id: `OFF-${db().counters.offering}`, ...parsed.fields,
+        demoData: true, demoSource: DEMO_SOURCE, demoKey: key,
+        createdAt: now, updatedAt: now, createdBy: req.actor.id, createdByName: req.actor.name,
+      };
+      const { created: made } = await records.createOffering(doc);
+      if (made) { current.push(doc); bump(created, 'offerings'); } else bump(existing, 'offerings');
+    }
+  } else if (phase === 'assignments') {
+    const offerings = await records.listOfferings();
+    const current = await records.listTeachingAssignments();
+    for (const c of plan.assignments) {
+      const key = demoKeyOf.assignment(c);
+      if (current.some((a) => a.demoKey === key)) { bump(existing, 'teachingAssignments'); continue; }
+      const offering = offerings.find((o) => o.demoKey === demoKeyOf.offering(c))
+        || offerings.find((o) => o.active !== false && o.department === c.department && o.programme === c.programme
+          && o.session === c.session && o.semester === c.semester && o.shift === c.shift
+          && o.groupName === c.group && o.subjectCode === c.subjectCode);
+      if (!offering) { errors.push(`Assignment ${key}: offering missing — run the offerings phase first.`); continue; }
+      if (current.some((a) => a.active !== false && a.teacherId === c.teacherId && a.offeringId === offering.id)) {
+        bump(existing, 'teachingAssignments'); continue;
+      }
+      const parsed = await teachingAssignmentFields({
+        teacherId: c.teacherId, offeringId: offering.id,
+        startDate: DEMO_EFFECTIVE_FROM, endDate: DEMO_EFFECTIVE_TO, status: 'Active',
+      }, null);
+      if (parsed.error) { errors.push(`Assignment ${key}: ${parsed.error}`); continue; }
+      db().counters.teachingAssignment = (db().counters.teachingAssignment || 0) + 1;
+      const now = new Date().toISOString();
+      const doc = {
+        id: `TA-${db().counters.teachingAssignment}`, ...parsed.fields,
+        workloadWarning: false, workloadOverride: false,
+        demoData: true, demoSource: DEMO_SOURCE, demoKey: key,
+        createdAt: now, updatedAt: now, createdBy: req.actor.id, createdByName: req.actor.name,
+      };
+      const { created: made } = await records.createTeachingAssignment(doc);
+      if (made) { current.push(doc); bump(created, 'teachingAssignments'); } else bump(existing, 'teachingAssignments');
+    }
+  } else if (phase === 'timetable') {
+    const offset = Math.max(0, Number(b.offset) || 0);
+    const limit = Math.min(100, Math.max(1, Number(b.limit) || 50));
+    const slice = plan.timetable.slice(offset, offset + limit);
+    const offerings = await records.listOfferings();
+    const assignments = await records.listTeachingAssignments();
+    const [all, attendance] = await Promise.all([records.listLectures(), records.listAttendance()]);
+    const attCount = new Map();
+    attendance.forEach((a) => attCount.set(a.lectureId, (attCount.get(a.lectureId) || 0) + 1));
+    const shared = { all, attendance, attCount, byKey: new Map(all.map((l) => [records.lectureKeyOf(l), l])) };
+    let lecturesCreated = 0;
+    for (const c of slice) {
+      const key = demoKeyOf.timetable(c);
+      let entry = timetableList().find((e) => e.demoKey === key);
+      if (entry) bump(existing, 'timetableEntries');
+      else {
+        const offering = offerings.find((o) => o.demoKey === demoKeyOf.offering(c));
+        const assignment = assignments.find((a) => a.demoKey === demoKeyOf.assignment(c));
+        const subject = (db().subjects || []).find((x) => x.department === c.department && x.code === c.subjectCode);
+        const group = academicList('groups').find((x) => x.name === c.group && x.department === c.department
+          && x.programme === c.programme && x.session === c.session && x.semester === c.semester && x.shift === c.shift);
+        const v = await validateTimetable({
+          department: c.department, programme: c.programme, session: c.session, semester: c.semester,
+          shift: c.shift, subject: c.subjectCode, subjectId: subject && subject.id,
+          teacherId: c.teacherId, day: c.day, startTime: c.startTime, endTime: c.endTime,
+          room: c.room, groupId: group && group.id, offeringId: offering && offering.id,
+          teachingAssignmentId: assignment && assignment.id,
+          effectiveFrom: DEMO_EFFECTIVE_FROM, effectiveTo: DEMO_EFFECTIVE_TO,
+        }, null);
+        if (v.error) { errors.push(`Timetable ${key}: ${v.error}`); continue; }
+        db().counters.timetable = (db().counters.timetable || 0) + 1;
+        entry = {
+          id: `TT-${db().counters.timetable}`, ...v.entry, active: true,
+          demoData: true, demoSource: DEMO_SOURCE, demoKey: key,
+          createdAt: new Date().toISOString(),
+        };
+        timetableList().push(entry);
+        bump(created, 'timetableEntries');
+      }
+      const g = await runGeneration(req, entry, shared, { audit: false, notify: false });
+      lecturesCreated += g.created;
+    }
+    bump(created, 'lectures', lecturesCreated);
+    const nextOffset = offset + slice.length;
+    await addAudit({
+      type: 'demo-data-seed', ...auditActor(req),
+      reason: `Demo data seed (timetable ${offset + 1}-${nextOffset} of ${plan.timetable.length}): ${created.timetableEntries || 0} entries created, ${existing.timetableEntries || 0} already present, ${lecturesCreated} lectures generated${errors.length ? `, ${errors.length} error(s)` : ''}`,
+    });
+    store.persist();
+    await store.saveNow();
+    return res.json({
+      ok: errors.length === 0, phase, created, existing, errors,
+      nextOffset, total: plan.timetable.length, done: nextOffset >= plan.timetable.length,
+      demo: await demoCounts(),
+    });
+  } else {
+    return res.status(400).json({ ok: false, error: `Unknown demo seed phase "${phase}" — use academic, people, offerings, assignments or timetable.` });
+  }
+
+  await addAudit({
+    type: 'demo-data-seed', ...auditActor(req),
+    reason: `Demo data seed (${phase}): created ${JSON.stringify(created)}, already present ${JSON.stringify(existing)}${errors.length ? `, errors: ${errors.join(' | ')}` : ''}`,
+  });
+  store.persist();
+  await store.saveNow();
+  res.json({ ok: errors.length === 0, phase, created, existing, errors, done: true, demo: await demoCounts() });
+}));
+
+app.post('/api/admin/demo-data/remove', ah(async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const b = req.body || {};
+  if (b.confirm !== 'REMOVE DEMO DATA') {
+    return res.status(400).json({ ok: false, error: 'Send confirm: "REMOVE DEMO DATA" to remove only the demo-marked records.' });
+  }
+  const before = await demoCounts();
+  const [offerings, assignments, lectures, attendance] = await Promise.all([
+    records.listOfferings(), records.listTeachingAssignments(), records.listLectures(), records.listAttendance(),
+  ]);
+  const demoOfferings = offerings.filter((o) => o.demoData);
+  const demoAssignments = assignments.filter((a) => a.demoData);
+  const demoEntries = timetableList().filter((e) => e.demoData);
+  const demoOfferingIds = new Set(demoOfferings.map((o) => o.id));
+  const demoAssignmentIds = new Set(demoAssignments.map((a) => a.id));
+  const demoEntryIds = new Set(demoEntries.map((e) => e.id));
+  const demoLectures = lectures.filter((l) => l.demoData || demoEntryIds.has(l.timetableId)
+    || demoOfferingIds.has(l.offeringId) || demoAssignmentIds.has(l.teachingAssignmentId));
+  const demoLectureIds = new Set(demoLectures.map((l) => l.id));
+  const demoAttendance = attendance.filter((a) => demoLectureIds.has(a.lectureId));
+  const removed = {};
+  removed.attendance = await records.removeRecordsByIds('attendance', demoAttendance.map((a) => a.id));
+  removed.lectures = await records.removeRecordsByIds('lectures', demoLectures.map((l) => l.id));
+  removed.teachingAssignments = await records.removeRecordsByIds('teachingAssignments', demoAssignments.map((a) => a.id));
+  removed.offerings = await records.removeRecordsByIds('offerings', demoOfferings.map((o) => o.id));
+  db().timetable = timetableList().filter((e) => !e.demoData);
+  removed.timetableEntries = demoEntries.length;
+
+  const demoStudents = (db().students || []).filter((x) => x.demoData);
+  const demoTeachers = (db().teachers || []).filter((x) => x.demoData);
+  const demoStudentIds = new Set(demoStudents.map((x) => x.id));
+  const demoTeacherIds = new Set(demoTeachers.map((x) => x.teacherId));
+  const beforeLeaves = (db().leaves || []).length;
+  db().leaves = (db().leaves || []).filter((l) => !demoStudentIds.has(l.studentId));
+  removed.leaves = beforeLeaves - db().leaves.length;
+  const beforeDisputes = (db().disputes || []).length;
+  db().disputes = (db().disputes || []).filter((d) => !demoStudentIds.has(d.studentId) && !demoTeacherIds.has(d.teacherId));
+  removed.disputes = beforeDisputes - db().disputes.length;
+  const beforeNotifs = (db().notifications || []).length;
+  db().notifications = (db().notifications || []).filter((n) => !demoStudentIds.has(n.userId) && !demoTeacherIds.has(n.userId));
+  removed.notifications = beforeNotifs - db().notifications.length;
+  db().students = (db().students || []).filter((x) => !x.demoData);
+  removed.students = demoStudents.length;
+  db().teachers = (db().teachers || []).filter((x) => !x.demoData);
+  removed.teachers = demoTeachers.length;
+  for (const t of demoTeachers) await sessions.removeForUser('teacher', t.teacherId);
+  for (const st of demoStudents) await sessions.removeForUser('student', st.id);
+  const demoSubjects = (db().subjects || []).filter((x) => x.demoData);
+  db().subjects = (db().subjects || []).filter((x) => !x.demoData);
+  removed.subjects = demoSubjects.length;
+
+  /* Academic records the seed created are removed only when nothing
+     non-demo still references them; anything retained is reported. */
+  const retained = [];
+  const [leftOfferings, leftAssignments] = await Promise.all([records.listOfferings(), records.listTeachingAssignments()]);
+  const referenced = (kind, rec) => {
+    if (kind === 'groups') {
+      return (db().students || []).some((x) => x.groupId === rec.id)
+        || leftOfferings.some((o) => o.groupId === rec.id)
+        || leftAssignments.some((a) => a.groupId === rec.id)
+        || timetableList().some((e) => e.groupId === rec.id);
+    }
+    if (kind === 'rooms') return timetableList().some((e) => String(e.room || '').toLowerCase() === rec.name.toLowerCase());
+    if (kind === 'programmes') {
+      return (db().students || []).some((x) => x.program === rec.name)
+        || (db().subjects || []).some((x) => (x.programmes || []).includes(rec.name) || x.programme === rec.name)
+        || academicList('groups').some((g) => g.programme === rec.name)
+        || leftOfferings.some((o) => o.programme === rec.name)
+        || timetableList().some((e) => e.programme === rec.name);
+    }
+    if (kind === 'departments') {
+      return (db().students || []).some((x) => x.department === rec.name)
+        || (db().teachers || []).some((x) => x.department === rec.name || (x.departmentMemberships || []).includes(rec.name))
+        || (db().subjects || []).some((x) => x.department === rec.name)
+        || academicList('programmes').some((x) => x.department === rec.name)
+        || academicList('groups').some((g) => g.department === rec.name)
+        || leftOfferings.some((o) => o.department === rec.name)
+        || timetableList().some((e) => e.department === rec.name);
+    }
+    return false;
+  };
+  for (const kind of ['groups', 'rooms', 'programmes', 'departments']) {
+    const list = academicList(kind);
+    const demoRecs = list.filter((x) => x.demoData);
+    let n = 0;
+    for (const rec of demoRecs) {
+      if (referenced(kind, rec)) { retained.push(`${kind}: ${rec.name}`); continue; }
+      const ix = list.findIndex((x) => x.id === rec.id);
+      if (ix >= 0) { list.splice(ix, 1); n++; }
+    }
+    removed[kind] = n;
+  }
+
+  await addAudit({
+    type: 'demo-data-remove', ...auditActor(req),
+    reason: `Demo data removed (only demo-marked records): ${JSON.stringify(removed)}${retained.length ? `; retained because still referenced: ${retained.join(', ')}` : ''}`,
+  });
+  store.persist();
+  await store.saveNow();
+  res.json({ ok: true, before, removed, retained, demo: await demoCounts(), totals: await demoTotals() });
+}));
+
 /* ---------------- Phase 3: academic structure ---------------------- */
 /* GAP-016: Departments, Programmes, Sessions, Semesters and Subjects
    are database-managed records. The Super Admin creates, edits and
@@ -5111,6 +5979,10 @@ async function academicDependencies(kind, rec) {
     if (kind === 'subjects') deps.offerings = offerings.filter((o) => o.subjectId === rec.id).length;
     else if (kind === 'groups') deps.offerings = offerings.filter((o) => o.groupId === rec.id).length;
     else if (byField[kind]) deps.offerings = offerings.filter((o) => o[byField[kind]] === rec.name).length;
+    const teachingAssignments = await records.listTeachingAssignments();
+    if (kind === 'subjects') deps.teachingAssignments = teachingAssignments.filter((a) => a.subjectId === rec.id).length;
+    else if (kind === 'groups') deps.teachingAssignments = teachingAssignments.filter((a) => a.groupId === rec.id).length;
+    else if (byField[kind]) deps.teachingAssignments = teachingAssignments.filter((a) => a[byField[kind]] === rec.name).length;
   }
   return deps;
 }
@@ -5378,6 +6250,14 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         }
         return n;
       };
+      const renameTeachingAssignments = async (field, idField) => {
+        let n = 0;
+        for (const a of await records.listTeachingAssignments()) {
+          const hit = idField ? a[idField] === rec.id : a[field] === oldName;
+          if (hit) { await records.updateTeachingAssignment(a.id, { [field]: next.name }); n++; }
+        }
+        return n;
+      };
       const renameLectures = async (field) => {
         let n = 0;
         for (const l of lectures) {
@@ -5393,6 +6273,7 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         cascade.teachers = renameIn(db().teachers, 'department');
         cascade.groups = renameIn(academicList('groups'), 'department');
         cascade.offerings = await renameOfferings('department');
+        cascade.teachingAssignments = await renameTeachingAssignments('department');
         let memberships = 0;
         (db().teachers || []).forEach((t) => {
           if (Array.isArray(t.departmentMemberships)) {
@@ -5405,11 +6286,13 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         cascade.timetable = renameIn(timetableList(), 'programme');
         cascade.lectures = await renameLectures('programme');
         cascade.offerings = await renameOfferings('programme');
+        cascade.teachingAssignments = await renameTeachingAssignments('programme');
       } else if (kind === 'sessions') {
         cascade.students = renameIn(db().students, 'session');
         cascade.lectures = await renameLectures('session');
         cascade.timetable = renameIn(timetableList(), 'session');
         cascade.offerings = await renameOfferings('session');
+        cascade.teachingAssignments = await renameTeachingAssignments('session');
       } else if (kind === 'semesters') {
         /* Student semester values are '7th'-style while academic
            names may be '7th Semester' — renameIn only moves values
@@ -5418,6 +6301,7 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         cascade.subjects = renameIn(db().subjects, 'semester');
         cascade.timetable = renameIn(timetableList(), 'semester');
         cascade.offerings = await renameOfferings('semester');
+        cascade.teachingAssignments = await renameTeachingAssignments('semester');
       } else if (kind === 'subjects') {
         cascade.lectures = await renameLectures('subject');
         cascade.timetable = renameIn(timetableList(), 'subject');
@@ -5431,6 +6315,7 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         });
         cascade.teacherAssignments = assignmentEntries;
         cascade.offerings = await renameOfferings('subjectName', 'subjectId');
+        cascade.teachingAssignments = await renameTeachingAssignments('subjectName', 'subjectId');
       } else if (kind === 'shifts') {
         cascade.students = renameIn(db().students, 'shift');
         cascade.teachers = renameIn(db().teachers, 'shift');
@@ -5444,6 +6329,7 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         cascade.groups = renameIn(academicList('groups'), 'shift');
         cascade.periodTemplates = renameIn(academicList('periodTemplates'), 'shift');
         cascade.offerings = await renameOfferings('shift');
+        cascade.teachingAssignments = await renameTeachingAssignments('shift');
       } else if (kind === 'rooms') {
         cascade.timetable = renameIn(timetableList(), 'room');
       } else if (kind === 'groups') {
@@ -5451,6 +6337,8 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         (db().students || []).forEach((x) => { if (x.groupId === rec.id) { x.groupName = next.name; n++; } });
         cascade.students = n;
         cascade.offerings = await renameOfferings('groupName', 'groupId');
+        cascade.teachingAssignments = await renameTeachingAssignments('groupName', 'groupId');
+        cascade.timetable = renameIn(timetableList(), 'groupName');
       }
       await addAudit({
         type: 'academic-rename', ...auditActor(req),
@@ -5501,6 +6389,7 @@ app.get('/api/admin/storage', ah(async (req, res) => {
       attendance: (db().attendance || []).length,
       audit: (db().audit || []).length,
       offerings: (db().offerings || []).length,
+      teachingAssignments: (db().teachingAssignments || []).length,
     },
     collections,
     storageMigration: db().storageMigration || null,

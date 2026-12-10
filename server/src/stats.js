@@ -39,7 +39,16 @@ function pct(attended, eligible) {
 }
 
 const scopeKey = (x) => `${x.department}|${x.session}|${x.shift}`;
-const sameScope = (a, b) => a.department === b.department && a.session === b.session && a.shift === b.shift;
+/* Phase 10C exact class scope: legacy lectures (no programme/semester/
+   group recorded) keep the historic department+session+shift rule, so
+   existing totals cannot move. A lecture that DOES record programme,
+   semester or group (timetable/demo lectures) only counts for students
+   of that exact programme/semester/group — parallel groups in the
+   college timetable must never inflate each other's denominators. */
+const sameScope = (a, b) => a.department === b.department && a.session === b.session && a.shift === b.shift
+  && (!a.programme || !b.program || a.programme === b.program)
+  && (!a.semester || !b.semester || a.semester === b.semester)
+  && (!a.groupId || a.groupId === b.groupId);
 
 /* Every date from `from` to `to` inclusive (YYYY-MM-DD), capped so a
    malformed leave range can never loop forever. */
@@ -103,9 +112,15 @@ function isEligible(idx, student, lecture) {
 function studentRows(idx, student, lectures) {
   const rows = [];
   lectures.forEach((l) => {
-    if (!sameScope(l, student)) return;
-    if (!isEligible(idx, student, l)) return;
     const rec = idx.recMap.get(`${l.id}|${student.id}`);
+    /* A real attendance record is history: it stays eligible even if
+       the student was later promoted / moved group (the lecture's own
+       semester snapshot attributes the row). Exact programme/semester/
+       group matching governs only the no-record "Not Marked" rows, so
+       parallel demo groups never enter each other's denominators. */
+    if (!sameScope(l, student) && !(rec && l.department === student.department
+      && l.session === student.session && l.shift === student.shift)) return;
+    if (!isEligible(idx, student, l)) return;
     rows.push({ lecture: l, status: rec ? rec.status : 'Not Marked', record: rec || null });
   });
   return rows;
@@ -181,7 +196,7 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
        were all excluded by approved leave still appears with 0. With
        a semester filter, "his lectures" means lectures OF that
        semester (per-lecture semester, fallback above). */
-    if (!lectures.some((l) => sameScope(l, s) && (!f.semester || rowSemester(l, s) === f.semester))) return;
+    if (!lectures.some((l) => (sameScope(l, s) || idx.recMap.has(`${l.id}|${s.id}`)) && (!f.semester || rowSemester(l, s) === f.semester))) return;
     const rows = studentRows(idx, s, lectures)
       .filter((r) => !f.semester || rowSemester(r.lecture, s) === f.semester);
     const agg = summarise(rows, policy);

@@ -5,6 +5,7 @@ import { todayLocal } from './Dashboard.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
 import { NewsSection } from './News.jsx';
 import { OfferingsSection } from './Offerings.jsx';
+import { TeachingAssignmentsSection } from './TeachingAssignments.jsx';
 
 /* Super Admin: the audit trail — attendance corrections (with old/new
    status and the required reason), card reissues and student
@@ -698,6 +699,7 @@ function ThresholdSetting() {
   const [value, setValue] = useState('');
   const [lateCounts, setLateCounts] = useState(true);
   const [leaveExcluded, setLeaveExcluded] = useState(true);
+  const [workloadWarn, setWorkloadWarn] = useState('6');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   useEffect(() => {
@@ -705,6 +707,7 @@ function ThresholdSetting() {
       setValue(String(r.defaulterThreshold));
       setLateCounts(r.lateCountsAsAttended !== false);
       setLeaveExcluded(r.excludeApprovedLeave !== false);
+      setWorkloadWarn(String(r.workloadWarningAssignments || 6));
     }).catch(() => {});
   }, []);
   async function save() {
@@ -714,10 +717,12 @@ function ThresholdSetting() {
         defaulterThreshold: Number(value),
         lateCountsAsAttended: lateCounts,
         excludeApprovedLeave: leaveExcluded,
+        workloadWarningAssignments: Number(workloadWarn),
       });
       setValue(String(r.defaulterThreshold));
       setLateCounts(r.lateCountsAsAttended !== false);
       setLeaveExcluded(r.excludeApprovedLeave !== false);
+      setWorkloadWarn(String(r.workloadWarningAssignments || 6));
       setMsg('Attendance policy saved — every dashboard, report, export and student page now uses it.');
     } catch (ex) { setErr(ex.message); }
   }
@@ -732,6 +737,11 @@ function ThresholdSetting() {
           <label>Defaulter Threshold (%)</label>
           <input type="number" min="1" max="100" value={value} onChange={(e) => setValue(e.target.value)} />
         </div>
+        <div style={{ maxWidth: 260 }}>
+          <label>Teacher workload warning (assignments)</label>
+          <input type="number" min="1" max="100" value={workloadWarn} onChange={(e) => setWorkloadWarn(e.target.value)} />
+          <span className="muted" style={{ fontSize: 12.5 }}>Assigning a teacher beyond this many overlapping teaching assignments asks for confirmation first (warning only, never a hard block).</span>
+        </div>
       </div>
       <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 12 }}>
         <input type="checkbox" checked={lateCounts} onChange={(e) => setLateCounts(e.target.checked)} style={{ marginTop: 3 }} />
@@ -743,6 +753,83 @@ function ThresholdSetting() {
       </label>
       <div style={{ marginTop: 14 }}>
         <button className="btn amber" onClick={save}>Save Attendance Policy</button>
+      </div>
+    </div>
+  );
+}
+
+
+/* Phase 10C: owner-approved demo dataset (the college Evening
+   timetable) — Super Admin only; the card hides itself for HODs
+   because the status endpoint refuses them. Seeding is idempotent
+   and runs in phases; removal deletes ONLY demo-marked records. */
+function DemoDataCard({ refresh }) {
+  const [status, setStatus] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [hidden, setHidden] = useState(false);
+  async function load() {
+    try { setStatus(await api.get('/api/admin/demo-data/status')); }
+    catch { setHidden(true); }
+  }
+  useEffect(() => { load(); }, []);
+  if (hidden) return null;
+  async function seed() {
+    if (!window.confirm('Load the demo dataset (college Evening timetable: departments, subjects, teachers, students, offerings, assignments, timetable + coming lectures)?\n\nSafe to run again — it never duplicates. Take a backup first if this is production.')) return;
+    setBusy(true); setErr(''); setMsg('Seeding demo data…');
+    try {
+      for (const phase of ['academic', 'people', 'offerings', 'assignments']) {
+        const r = await api.post('/api/admin/demo-data/seed', { confirm: 'SEED DEMO DATA', phase });
+        if (r.errors && r.errors.length) throw new Error(`${phase}: ${r.errors.slice(0, 3).join(' | ')}`);
+        setMsg(`Demo seed: ${phase} done…`);
+      }
+      let offset = 0;
+      for (;;) {
+        const r = await api.post('/api/admin/demo-data/seed', { confirm: 'SEED DEMO DATA', phase: 'timetable', offset, limit: 50 });
+        if (r.errors && r.errors.length) throw new Error(`timetable: ${r.errors.slice(0, 3).join(' | ')}`);
+        setMsg(`Demo seed: timetable ${r.nextOffset}/${r.total}…`);
+        if (r.done) break;
+        offset = r.nextOffset;
+      }
+      setMsg('Demo dataset loaded. Every demo record is marked and can be removed below.');
+      await load();
+      if (refresh) refresh();
+    } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
+  }
+  async function remove() {
+    if (!window.confirm('Remove ALL demo data?\n\nOnly demo-marked records are deleted (demo teachers/students, offerings, assignments, timetable, generated lectures and their attendance). Real records stay untouched.')) return;
+    setBusy(true); setErr(''); setMsg('');
+    try {
+      const r = await api.post('/api/admin/demo-data/remove', { confirm: 'REMOVE DEMO DATA' });
+      const total = Object.values(r.removed || {}).reduce((a, b) => a + b, 0);
+      setMsg(`Demo data removed (${total} records). Real data untouched.`);
+      await load();
+      if (refresh) refresh();
+    } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
+  }
+  const d = status && status.demo;
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>Demo Dataset — College Evening Timetable</h3>
+      <p className="muted">
+        The BS 5th (2024–28) + BS 7th (2023–27) Evening timetable with demo teachers, demo students,
+        subject offerings, teaching assignments and generated lectures, so every feature can be tested.
+        Demo teachers sign in as T-901… with password Demo#901… (forced change on first login);
+        demo students are rolls 990001… with password Demo#123.
+      </p>
+      {msg && <div className="success">{msg}</div>}
+      {err && <div className="error">{err}</div>}
+      {d && (
+        <p className="muted">
+          {status.seeded ? 'Loaded' : 'Not loaded'} — demo teachers {d.teachers}, students {d.students},
+          subjects {d.subjects}, offerings {d.offerings}, assignments {d.teachingAssignments},
+          timetable entries {d.timetable}, lectures {d.lectures}.
+        </p>
+      )}
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button className="btn" disabled={busy} onClick={seed}>{busy ? 'Working…' : 'Load / top-up demo data'}</button>
+        <button className="btn red" disabled={busy || !(status && status.seeded)} onClick={remove}>Remove demo data</button>
       </div>
     </div>
   );
@@ -1260,6 +1347,7 @@ function Settings({ onReset, msg, data, refresh }) {
       )}
       {msg && <div className="success">{msg}</div>}
       <ThresholdSetting />
+      <DemoDataCard refresh={refresh} />
       <WhatsAppAlertsCard />
       <SystemHealthCard />
       <AnnouncementCard />
@@ -1880,6 +1968,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'timetable' && <TimetableManager data={data} />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
       {tab === 'offerings' && <OfferingsSection data={data} refresh={refresh} goTo={goTo} />}
+      {tab === 'teaching' && <TeachingAssignmentsSection data={data} preset={preset} />}
       {tab === 'news' && <NewsSection isAdmin />}
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName="Super Admin" isAdmin data={data} />}

@@ -6,6 +6,7 @@ import AdminPortal from './components/AdminPortal.jsx';
 import StudentPortal from './components/StudentPortal.jsx';
 import { I } from './components/Dashboard.jsx';
 import { ROLLSYNC_LOGO_LIGHT } from './assets/rollsyncLogoLight.js';
+import { ROLLSYNC_MARK } from './assets/rollsyncMark.js';
 import { COLLEGE_BUILDING } from './assets/collegeBuilding.js';
 
 const KEY = 'qattend_session';
@@ -21,6 +22,7 @@ const NAV = {
     { id: 'students', tab: 'register', kind: 'student', label: 'Register', icon: 'userPlus' },
     { id: 'subjects', tab: 'register', kind: 'subject', label: 'Subjects', icon: 'book' },
     { id: 'offerings', tab: 'offerings', label: 'Subject Offerings', icon: 'list' },
+    { id: 'teaching', tab: 'teaching', label: 'Teaching Assignments', icon: 'users' },
     { id: 'lectures', tab: 'lectures', label: 'Lectures', icon: 'clock' },
     { id: 'timetable', tab: 'timetable', label: 'Timetable', icon: 'calendar' },
     { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
@@ -224,8 +226,12 @@ export default function App() {
                 placeholder="Search students, teachers, or courses…" aria-label="Search students" />
             </form>
           ) : (
-            <div className="brand" style={{ fontWeight: 800, color: 'var(--navy)', fontSize: 18 }}>
-              Roll<span style={{ color: 'var(--gold)' }}>Sync</span>
+            /* Owner (Phase 10C): topbar carries the new logo too —
+               dark mark + ROLLSYNC in the artwork's navy/teal on the
+               light topbar (no old navy/gold wordmark). */
+            <div className="brand topbar-brand" aria-label="RollSync">
+              <img src={ROLLSYNC_MARK} alt="" />
+              <span className="tb-roll">ROLL</span><span className="tb-sync">SYNC</span>
             </div>
           )}
           <div className="top-actions">

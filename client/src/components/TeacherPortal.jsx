@@ -1961,11 +1961,31 @@ const TEACHER_PERMISSION_LABELS = {
 export function MyAssignmentsCard({ teacher }) {
   const assignments = Array.isArray(teacher.assignments) ? teacher.assignments : [];
   const perms = teacher.permissions || {};
+  /* Phase 10C: teaching assignments (offering-based) sit alongside the
+     legacy checkbox scopes — both grant access (union). */
+  const [teaching, setTeaching] = useState([]);
+  useEffect(() => {
+    api.get('/api/teaching-assignments/mine')
+      .then((r) => setTeaching(r.assignments || []))
+      .catch(() => setTeaching([]));
+  }, []);
   return (
     <div className="card" style={{ marginTop: 16 }}>
       <h3>My Assignments &amp; Permissions</h3>
       <p className="muted">The classes the Super Admin has assigned to you, and what your account is allowed to do. Only the Super Admin can change these.</p>
-      {assignments.length === 0 && <p className="muted">No classes are assigned to you yet.</p>}
+      {assignments.length === 0 && teaching.length === 0 && <p className="muted">No classes are assigned to you yet.</p>}
+      {teaching.length > 0 && (
+        <div className="tbl-wrap" style={{ marginBottom: 12 }}>
+          <table><thead><tr><th>Teaching assignment (subject)</th><th>Class</th><th>Period</th></tr></thead>
+            <tbody>{teaching.map((a) => (
+              <tr key={a.id}>
+                <td><b>{a.subjectLabel}</b></td>
+                <td>{a.department} · {a.classLabel}</td>
+                <td>{a.startDate || a.endDate ? `${a.startDate || '…'} → ${a.endDate || '…'}` : '—'}</td>
+              </tr>
+            ))}</tbody></table>
+        </div>
+      )}
       {assignments.length > 0 && (
         <div className="tbl-wrap">
           <table><thead><tr><th>Department</th><th>Session</th><th>Shift</th><th>Subjects</th></tr></thead>
@@ -2014,9 +2034,13 @@ export function MyAccount({ teacher, onPasswordChanged = null }) {
    appears in an assignment's subjects[] or its teacherId is him. */
 export function MySubjects({ teacher, data }) {
   const [lectures, setLectures] = useState(null);
+  const [teaching, setTeaching] = useState([]);
   const [err, setErr] = useState('');
   useEffect(() => {
     api.get('/api/lectures/mine?all=1').then((r) => setLectures(r.lectures || [])).catch((ex) => { setErr(ex.message); setLectures([]); });
+    /* Phase 10C: offering-based teaching assignments also make a
+       subject "mine", with its exact class (programme/semester/group). */
+    api.get('/api/teaching-assignments/mine').then((r) => setTeaching(r.assignments || [])).catch(() => setTeaching([]));
   }, []);
   const subjects = data.subjects || [];
   const subjectByName = (name) => subjects.find((s) => s.name === name) || null;
@@ -2029,7 +2053,7 @@ export function MySubjects({ teacher, data }) {
      already covers. */
   const groups = new Map();
   const addToGroup = (scope, subjName) => {
-    const key = `${scope.department}|${scope.session || ''}|${scope.shift || ''}`;
+    const key = `${scope.department}|${scope.programme || ''}|${scope.session || ''}|${scope.semester || ''}|${scope.shift || ''}|${scope.groupName || ''}`;
     if (!groups.has(key)) groups.set(key, { ...scope, subjects: [] });
     const g = groups.get(key);
     if (!g.subjects.some((x) => x.name === subjName)) g.subjects.push(subjectByName(subjName) || { name: subjName });
@@ -2037,6 +2061,7 @@ export function MySubjects({ teacher, data }) {
   (teacher.assignments || []).forEach((a) => {
     (a.subjects || []).forEach((name) => addToGroup(a, name));
   });
+  teaching.forEach((a) => addToGroup(a, a.subjectName));
   subjects.filter((s) => s.teacherId === teacher.teacherId).forEach((s) => {
     const covered = [...groups.values()].some((g) => g.subjects.some((x) => x.name === s.name));
     if (!covered) addToGroup({ department: s.department || teacher.department || '', session: s.session || '', shift: teacher.shift || '' }, s.name);
@@ -2049,10 +2074,10 @@ export function MySubjects({ teacher, data }) {
       <p className="muted">The subjects assigned to you, grouped by class. Lecture counts and recent lectures come from your own lectures.</p>
       {err && <div className="error">{err}</div>}
       {lectures === null && <p className="muted">Loading…</p>}
-      {lectures !== null && !hasAny && <p className="muted">No subjects are assigned to you yet — the Super Admin assigns subjects in Teachers → Classes &amp; Permissions, or on the subject itself.</p>}
+      {lectures !== null && !hasAny && <p className="muted">No subjects are assigned to you yet — the Super Admin assigns subjects in Teaching Assignments, Teachers → Classes &amp; Permissions, or on the subject itself.</p>}
       {lectures !== null && groupList.map((g, gi) => (
         <div key={gi} style={{ borderTop: gi ? '1px dashed var(--line, #dde3ec)' : 'none', padding: '10px 0' }}>
-          <b>{g.department}</b>{g.session ? <span className="muted"> • {g.session}</span> : null}{g.shift ? <span className="muted"> • {g.shift}</span> : null}
+          <b>{g.department}</b>{g.programme ? <span className="muted"> • {g.programme}</span> : null}{g.session ? <span className="muted"> • {g.session}</span> : null}{g.semester ? <span className="muted"> • {g.semester} Sem</span> : null}{g.shift ? <span className="muted"> • {g.shift}</span> : null}{g.groupName ? <span className="muted"> • Group {g.groupName}</span> : null}
           {g.subjects.map((s) => {
             const mine = (lectures || []).filter((l) => l.subject === s.name && l.teacherId === teacher.teacherId)
               .slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));

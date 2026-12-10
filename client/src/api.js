@@ -64,6 +64,7 @@ async function call(path, options = {}) {
   if (!res.ok) {
     const err = new Error(data.error || `Request failed (${res.status})`);
     err.status = res.status; // callers may branch on the status
+    err.code = data.code || null; // e.g. WORKLOAD_WARNING (Phase 10C)
     throw err;
   }
   return data;

@@ -1122,8 +1122,9 @@ function makeFakeRecordsBackend() {
   const pairs = new Map();
   const audit = new Map();
   const offerings = new Map();
+  const teachingAssignments = new Map();
   const dup = () => { const e = new Error('duplicate key (fake backend)'); e.code = 11000; return e; };
-  const storeFor = (kind) => (kind === 'lectures' ? lectures : kind === 'attendance' ? attendance : kind === 'offerings' ? offerings : audit);
+  const storeFor = (kind) => (kind === 'lectures' ? lectures : kind === 'attendance' ? attendance : kind === 'offerings' ? offerings : kind === 'teachingAssignments' ? teachingAssignments : audit);
   return {
     name: 'mongo',
     async list(kind) { return [...storeFor(kind).values()]; },
@@ -1159,11 +1160,33 @@ function makeFakeRecordsBackend() {
       Object.assign(r, patch);
       return r;
     },
+    async getTeachingAssignmentById(id) { return teachingAssignments.get(id) || null; },
+    async insertTeachingAssignment(doc) {
+      if (teachingAssignments.has(doc.id)) throw dup();
+      if (doc.active !== false && [...teachingAssignments.values()].some((a) => a.active !== false && recordsLayer.teachingAssignmentKeyOf(a) === recordsLayer.teachingAssignmentKeyOf(doc))) throw dup();
+      teachingAssignments.set(doc.id, doc);
+      return doc;
+    },
+    async updateTeachingAssignmentById(id, patch) {
+      const r = teachingAssignments.get(id);
+      if (!r) return null;
+      const next = { ...r, ...patch };
+      if (next.active !== false && [...teachingAssignments.values()].some((a) => a.id !== id && a.active !== false && recordsLayer.teachingAssignmentKeyOf(a) === recordsLayer.teachingAssignmentKeyOf(next))) throw dup();
+      Object.assign(r, patch);
+      return r;
+    },
+    async removeByIds(kind, ids) {
+      const m = storeFor(kind);
+      let n = 0;
+      (ids || []).forEach((id) => { if (m.delete(id)) n += 1; });
+      return n;
+    },
     async count(kind) { return storeFor(kind).size; },
     async clear(kind) {
       if (kind === 'lectures') { lectures.clear(); lectureKeys.clear(); }
       else if (kind === 'attendance') { attendance.clear(); pairs.clear(); }
       else if (kind === 'offerings') offerings.clear();
+      else if (kind === 'teachingAssignments') teachingAssignments.clear();
       else audit.clear();
     },
   };
@@ -4248,5 +4271,423 @@ test('phase10b migration dry-run creates nothing; backup carries offerings', asy
   } finally {
     recordsLayer._setBackendForTest(null);
   }
+  await resetAll();
+});
+
+/* ---------------- Phase 10C: Teaching Assignments ----------------- */
+/* Teacher + offering + dates. Dual operation with legacy checkbox
+   scopes: effective scope is the UNION, proven below — legacy-only
+   teachers keep every access they had, assignment-only teachers gain
+   exactly their offering's class, teachers with neither stay denied. */
+
+async function mkOffering(ADM, over = {}) {
+  const r = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, ...over } });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  return r.json.offering;
+}
+
+test('phase10c assignments: CRUD, permissions, validation, duplicate, workload warn, audit, backup', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const off = await mkOffering(ADM);
+  const off2 = await mkOffering(ADM, { subjectId: 'SUB-2' });
+
+  const empty = await req('GET', '/api/teaching-assignments', ADM);
+  assert.deepEqual(empty.json.assignments, [], 'assignments start empty');
+  assert.equal(empty.json.workloadWarningAssignments, 6, 'default workload warning threshold');
+
+  /* Admin assigns T-101 (IT member) to the offering. */
+  const made = await req('POST', '/api/teaching-assignments', {
+    ...ADM, body: { teacherId: 'T-101', offeringId: off.id, startDate: '2026-09-01', endDate: '2027-01-31' },
+  });
+  assert.equal(made.status, 200, JSON.stringify(made.json));
+  const aId = made.json.assignment.id;
+  assert.equal(made.json.assignment.subjectName, 'Programming Fundamentals');
+  assert.equal(made.json.assignment.programme, 'BS-IT', 'class scope derived from offering');
+  assert.match(made.json.assignment.classLabel, /BS-IT/);
+
+  /* Duplicate active same teacher+offering overlapping → 409. */
+  const dup = await req('POST', '/api/teaching-assignments', {
+    ...ADM, body: { teacherId: 'T-101', offeringId: off.id, startDate: '2026-10-01' },
+  });
+  assert.equal(dup.status, 409, 'duplicate overlapping assignment refused');
+  /* Disjoint period allowed. */
+  const disjoint = await req('POST', '/api/teaching-assignments', {
+    ...ADM, body: { teacherId: 'T-101', offeringId: off.id, startDate: '2027-02-01', endDate: '2027-06-30' },
+  });
+  assert.equal(disjoint.status, 200, 'disjoint period allowed');
+  /* A second teacher on the same offering is allowed (groups/co-teaching).
+     (Bilal Ahmed T-102 is a Computer Science member, so the membership
+     rule correctly refuses him an IT offering — use an IT teacher.) */
+  const mk303 = await req('POST', '/api/teachers', {
+    ...ADM, body: { name: 'Second IT Teacher', teacherId: 'T-303', department: 'Information Technology', shift: 'Evening', password: 'Second#303' },
+  });
+  assert.equal(mk303.status, 200, JSON.stringify(mk303.json));
+  const second = await req('POST', '/api/teaching-assignments', {
+    ...ADM, body: { teacherId: 'T-303', offeringId: off.id },
+  });
+  assert.equal(second.status, 200, JSON.stringify(second.json));
+
+  /* Validations: unknown/inactive teacher, unknown/inactive offering,
+     department membership, bad dates. */
+  assert.equal((await req('POST', '/api/teaching-assignments', { ...ADM, body: { teacherId: 'T-999', offeringId: off2.id } })).status, 400);
+  assert.equal((await req('POST', '/api/teaching-assignments', { ...ADM, body: { teacherId: 'T-101', offeringId: 'OFF-999' } })).status, 400);
+  const engTeacher = await req('POST', '/api/teachers', {
+    ...ADM, body: { name: 'English Only', teacherId: 'T-301', department: 'English', shift: 'Morning', password: 'English#301' },
+  });
+  assert.equal(engTeacher.status, 200, JSON.stringify(engTeacher.json));
+  const notMember = await req('POST', '/api/teaching-assignments', { ...ADM, body: { teacherId: 'T-301', offeringId: off2.id } });
+  assert.equal(notMember.status, 400, 'teacher outside the department refused');
+  assert.match(notMember.json.error, /not a member of the Information Technology department/);
+  assert.equal((await req('POST', '/api/teaching-assignments', {
+    ...ADM, body: { teacherId: 'T-101', offeringId: off2.id, startDate: '2027-02-01', endDate: '2027-01-01' },
+  })).status, 400, 'end before start refused');
+  await req('POST', `/api/offerings/${off2.id}/deactivate`, { ...ADM, body: {} });
+  assert.equal((await req('POST', '/api/teaching-assignments', { ...ADM, body: { teacherId: 'T-101', offeringId: off2.id } })).status, 400, 'inactive offering refused');
+  await req('POST', `/api/offerings/${off2.id}/reactivate`, { ...ADM, body: {} });
+
+  /* Permissions: teacher/student cannot write; teacher reads own only. */
+  assert.equal((await req('POST', '/api/teaching-assignments', { token: tokens.t101, body: { teacherId: 'T-101', offeringId: off2.id } })).status, 403);
+  assert.equal((await req('GET', '/api/teaching-assignments', { token: tokens.student })).status, 403);
+  const mine = await req('GET', '/api/teaching-assignments/mine', { token: tokens.t101 });
+  assert.equal(mine.status, 200);
+  assert.ok(mine.json.assignments.length >= 2 && mine.json.assignments.every((a) => a.teacherId === 'T-101'), 'teacher sees own assignments only');
+  const tList = await req('GET', '/api/teaching-assignments?teacherId=T-303', ADM);
+  assert.ok(tList.json.assignments.length >= 1 && tList.json.assignments.every((a) => a.teacherId === 'T-303'), 'teacher filter works');
+
+  /* Edit + deactivate/reactivate + audit. */
+  const edited = await req('PUT', `/api/teaching-assignments/${aId}`, { ...ADM, body: { endDate: '2027-01-20' } });
+  assert.equal(edited.status, 200, JSON.stringify(edited.json));
+  assert.equal(edited.json.assignment.endDate, '2027-01-20');
+  assert.equal((await req('POST', `/api/teaching-assignments/${aId}/deactivate`, { ...ADM, body: {} })).status, 200);
+  const mineAfter = await req('GET', '/api/teaching-assignments/mine', { token: tokens.t101 });
+  assert.ok(!mineAfter.json.assignments.some((a) => a.id === aId), 'inactive assignment leaves My Subjects scope');
+  assert.equal((await req('POST', `/api/teaching-assignments/${aId}/reactivate`, { ...ADM, body: {} })).status, 200);
+  const audit = await req('GET', '/api/audit?limit=200', ADM);
+  ['teaching-assignment-create', 'teaching-assignment-update', 'teaching-assignment-deactivate', 'teaching-assignment-reactivate']
+    .forEach((t) => assert.ok(audit.json.audit.some((x) => x.type === t), `audit carries ${t}`));
+
+  /* Workload warn-only: threshold 1 → second overlapping assignment
+     warns (409 WORKLOAD_WARNING), override succeeds and is audited. */
+  const setW = await req('POST', '/api/settings', { ...ADM, body: { workloadWarningAssignments: 1 } });
+  assert.equal(setW.status, 200, JSON.stringify(setW.json));
+  assert.equal(setW.json.workloadWarningAssignments, 1);
+  const warn = await req('POST', '/api/teaching-assignments', { ...ADM, body: { teacherId: 'T-303', offeringId: off2.id } });
+  assert.equal(warn.status, 409, 'workload warning blocks until confirmed');
+  assert.equal(warn.json.code, 'WORKLOAD_WARNING');
+  const overridden = await req('POST', '/api/teaching-assignments', {
+    ...ADM, body: { teacherId: 'T-303', offeringId: off2.id, workloadOverride: true },
+  });
+  assert.equal(overridden.status, 200, 'Admin override assigns anyway');
+  assert.equal(overridden.json.assignment.workloadOverride, true);
+  await req('POST', '/api/settings', { ...ADM, body: { workloadWarningAssignments: 6 } });
+
+  /* Backup carries teaching assignments exactly (store + API). */
+  const snap = backupLib.buildSnapshot({ method: 'test', source: 'store-layer', data: store.getDB() });
+  assert.ok(snap.counts.teachingAssignments >= 4, 'snapshot counts teaching assignments');
+  const apiSnap = await backupLib.snapshotFromApi(base, 'admin', 'Admin#123');
+  assert.equal(apiSnap.counts.teachingAssignments, snap.counts.teachingAssignments, 'API backup counts assignments');
+  assert.ok(apiSnap.data.teachingAssignments.some((a) => a.id === aId), 'API backup carries the exact assignment');
+  recordsLayer._setBackendForTest(makeFakeRecordsBackend());
+  try {
+    await recordsLayer.replaceAll({ lectures: [], attendance: [], audit: [], offerings: [], teachingAssignments: apiSnap.data.teachingAssignments });
+    assert.equal((await recordsLayer.listTeachingAssignments()).length, snap.counts.teachingAssignments);
+    const dupTry = await recordsLayer.createTeachingAssignment({ ...apiSnap.data.teachingAssignments.find((a) => a.active !== false), id: 'TA-DUP' });
+    assert.equal(dupTry.created, false, 'unique active assignment key resolves to existing');
+  } finally { recordsLayer._setBackendForTest(null); }
+  await resetAll();
+});
+
+test('phase10c dual scope: legacy intact, assignment-only teacher gains exact class, neither denied', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+
+  /* Legacy-only baseline: T-101/T-102 bootstrap scope before 10C data. */
+  const bootBefore = await req('GET', '/api/bootstrap', { token: tokens.t101 });
+  const studentsBefore = bootBefore.json.students.map((s) => s.id).sort();
+
+  /* Assignment-only teacher: no legacy checkbox scopes at all. */
+  const mk = await req('POST', '/api/teachers', {
+    ...ADM,
+    body: { name: 'Assignment Only', teacherId: 'T-302', department: 'Information Technology', shift: 'Evening', password: 'Assign#302' },
+  });
+  assert.equal(mk.status, 200, JSON.stringify(mk.json));
+  const t302 = await loginTeacher('T-302', 'Assign#302');
+  assert.equal((await req('POST', '/api/auth/change-password', {
+    token: t302, body: { currentPassword: 'Assign#302', newPassword: 'AssignChanged#302' },
+  })).status, 200, 'forced password change clears the gate');
+  const bootNone = await req('GET', '/api/bootstrap', { token: t302 });
+  assert.equal(bootNone.json.students.length, 0, 'no scope → no students');
+
+  const off = await mkOffering(ADM);
+  const assign = await req('POST', '/api/teaching-assignments', { ...ADM, body: { teacherId: 'T-302', offeringId: off.id } });
+  assert.equal(assign.status, 200, JSON.stringify(assign.json));
+
+  const bootAfter = await req('GET', '/api/bootstrap', { token: t302 });
+  assert.ok(bootAfter.json.students.length > 0, 'assignment grants the class students');
+  assert.ok(bootAfter.json.students.every((s) => s.department === 'Information Technology'
+    && s.program === 'BS-IT' && s.semester === '7th' && s.session === '2023-2027' && s.shift === 'Evening'),
+  'assignment scope is the exact offering class, nothing wider');
+  const offs = await req('GET', '/api/offerings', { token: t302 });
+  assert.ok(offs.json.offerings.some((o) => o.id === off.id), 'assignment teacher sees his offering');
+  const dash = await req('GET', '/api/dashboard/class-attendance', { token: t302 });
+  assert.equal(dash.status, 200);
+  assert.ok(dash.json.classes.length >= 1, 'dashboard shows his class');
+  assert.ok(dash.json.classes.every((c) => c.department === 'Information Technology'), 'dashboard scoped to assignment');
+
+  /* Timetable lecture for the assignment teacher: roster + marking work. */
+  const entry = await req('POST', '/api/timetable', {
+    ...ADM,
+    body: {
+      ...TT_BASE(), teacherId: 'T-302', offeringId: off.id,
+      teachingAssignmentId: assign.json.assignment.id, subjectId: 'SUB-1',
+      effectiveFrom: p4today(), effectiveTo: p4today(),
+    },
+  });
+  assert.equal(entry.status, 200, JSON.stringify(entry.json));
+  const mine = await req('GET', '/api/lectures/mine?teacherId=T-302', ADM);
+  const lec = mine.json.lectures.find((l) => l.date === p4today() && l.teacherId === 'T-302');
+  assert.ok(lec, 'lecture generated for assignment teacher');
+  assert.equal(lec.offeringId, off.id);
+  assert.equal((await req('POST', `/api/lectures/${lec.id}/open`, { token: t302 })).status, 200, 'assignment teacher opens his lecture');
+  const roster = await req('POST', '/api/lectures/roster', { ...({ token: t302 }), body: { lectureId: lec.id } });
+  assert.equal(roster.status, 200, JSON.stringify(roster.json));
+  assert.ok(roster.json.roster.length > 0);
+  const mark = await req('POST', '/api/attendance/mark', {
+    token: t302, body: { lectureId: lec.id, studentId: roster.json.roster[0].id, status: 'Present' },
+  });
+  assert.equal(mark.status, 200, JSON.stringify(mark.json));
+
+  /* A teacher with neither scope for this class is still denied. */
+  const denied = await req('POST', '/api/lectures/roster', { ...({ token: tokens.t102 }), body: { lectureId: lec.id } });
+  assert.ok([403, 404].includes(denied.status), `unassigned teacher denied roster (${denied.status})`);
+
+  /* Legacy scopes untouched: T-101 sees exactly what he saw before. */
+  const bootLegacy = await req('GET', '/api/bootstrap', { token: tokens.t101 });
+  assert.deepEqual(bootLegacy.json.students.map((s) => s.id).sort(), studentsBefore,
+    'legacy teacher scope unchanged by 10C (equivalence)');
+  const adminBoot = await req('GET', '/api/bootstrap', ADM);
+  const t101rec = adminBoot.json.teachers.find((t) => t.teacherId === 'T-101');
+  assert.ok(Array.isArray(t101rec.assignments) && t101rec.assignments.length > 0, 'legacy checkbox scopes preserved');
+  await resetAll();
+});
+
+test('phase10c timetable groups: disjoint groups parallel, overlapping group conflicts, exact roster', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const mkGroup = async (name) => {
+    const r = await req('POST', '/api/academic/groups', {
+      ...ADM,
+      body: { name, department: 'Information Technology', programme: 'BS-IT', session: '2023-2027', semester: '7th', shift: 'Evening' },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.record;
+  };
+  const g13 = await mkGroup('1-3');
+  const g46 = await mkGroup('4-6');
+  const g25 = await mkGroup('2-5');
+  const mkStu = async (roll, groupId) => {
+    const r = await req('POST', '/api/students', {
+      ...ADM,
+      body: {
+        name: `Group ${roll}`, collegeRoll: roll, gcRoll: `12${roll}`, phone: '0300-0001300',
+        ...SCOPE, program: 'BS-IT', semester: '7th', groupId,
+      },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.student;
+  };
+  const stuA = await mkStu('249201', g13.id);
+  const stuB = await mkStu('249202', g46.id);
+
+  const baseEntry = { ...TT_BASE(), effectiveFrom: p4today(), effectiveTo: p4today() };
+  const e1 = await req('POST', '/api/timetable', { ...ADM, body: { ...baseEntry, groupId: g13.id } });
+  assert.equal(e1.status, 200, JSON.stringify(e1.json));
+  /* Same teacher, same time, same room — disjoint group 4-6: allowed
+     (the paper timetable itself runs groups in parallel). */
+  const e2 = await req('POST', '/api/timetable', { ...ADM, body: { ...baseEntry, groupId: g46.id } });
+  assert.equal(e2.status, 200, `disjoint groups may run in parallel: ${JSON.stringify(e2.json)}`);
+  /* Overlapping group 2-5 at the same time: conflict. */
+  const e3 = await req('POST', '/api/timetable', { ...ADM, body: { ...baseEntry, groupId: g25.id, room: 'Lab 2' } });
+  assert.equal(e3.status, 409, 'overlapping group conflicts');
+  /* Whole-class entry overlaps every group. */
+  const e4 = await req('POST', '/api/timetable', { ...ADM, body: { ...baseEntry, room: 'Lab 3' } });
+  assert.equal(e4.status, 409, 'whole-class entry conflicts with group entries');
+
+  /* Two distinct lectures, exact group rosters. */
+  const mine = await req('GET', '/api/lectures/mine?teacherId=T-101', ADM);
+  const todays = mine.json.lectures.filter((l) => l.date === p4today() && l.subject === SUBJ);
+  const lecA = todays.find((l) => l.groupId === g13.id);
+  const lecB = todays.find((l) => l.groupId === g46.id);
+  assert.ok(lecA && lecB && lecA.id !== lecB.id, 'parallel group lectures are distinct records');
+  const rosterA = await req('POST', '/api/lectures/roster', { ...(ADM), body: { lectureId: lecA.id } });
+  const idsA = rosterA.json.roster.map((r) => r.id);
+  assert.ok(idsA.includes(stuA.id) && !idsA.includes(stuB.id), 'roster A holds group 1-3 only');
+  const rosterB = await req('POST', '/api/lectures/roster', { ...(ADM), body: { lectureId: lecB.id } });
+  const idsB = rosterB.json.roster.map((r) => r.id);
+  assert.ok(idsB.includes(stuB.id) && !idsB.includes(stuA.id), 'roster B holds group 4-6 only');
+  await resetAll();
+});
+
+async function seedDemoAll(ADM) {
+  const results = {};
+  for (const phase of ['academic', 'people', 'offerings', 'assignments']) {
+    const r = await req('POST', '/api/admin/demo-data/seed', { ...ADM, body: { confirm: 'SEED DEMO DATA', phase } });
+    assert.equal(r.status, 200, `${phase}: ${JSON.stringify(r.json)}`);
+    assert.deepEqual(r.json.errors, [], `${phase} errors`);
+    results[phase] = r.json;
+  }
+  let offset = 0;
+  for (;;) {
+    const r = await req('POST', '/api/admin/demo-data/seed', {
+      ...ADM, body: { confirm: 'SEED DEMO DATA', phase: 'timetable', offset, limit: 50 },
+    });
+    assert.equal(r.status, 200, `timetable@${offset}: ${JSON.stringify(r.json)}`);
+    assert.deepEqual(r.json.errors, [], `timetable@${offset} errors`);
+    if (r.json.done) { results.timetable = r.json; break; }
+    offset = r.json.nextOffset;
+  }
+  return results;
+}
+
+test('phase10c demo seed: college timetable loads, idempotent, demo teacher marks exact group', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const before = await req('GET', '/api/admin/demo-data/status', ADM);
+  assert.equal(before.status, 200);
+  assert.equal(before.json.seeded, false);
+  assert.equal((await req('GET', '/api/admin/demo-data/status', { token: tokens.t101 })).status, 403, 'demo status is Super Admin only');
+  assert.equal((await req('POST', '/api/admin/demo-data/seed', { ...ADM, body: { phase: 'academic' } })).status, 400, 'seed needs explicit confirm');
+
+  await seedDemoAll(ADM);
+  const st = await req('GET', '/api/admin/demo-data/status', ADM);
+  assert.equal(st.json.seeded, true);
+  assert.equal(st.json.demo.teachers, 36, '35 named teachers + Project');
+  assert.equal(st.json.demo.students, 110, '2 demo students x 55 group scopes');
+  assert.equal(st.json.demo.subjects, 93, 'per-department catalogue entries (THQ per department)');
+  assert.equal(st.json.demo.offerings, 99);
+  assert.equal(st.json.demo.teachingAssignments, 99);
+  assert.equal(st.json.demo.timetableEntries, 500, '100 cells x Mon-Fri');
+  assert.ok(st.json.demo.lectures > 0, 'coming lectures generated');
+  assert.equal(st.json.demo.attendance, 0, 'no fabricated attendance history');
+
+  /* Spot-check the sheet: CIT-650 in Inf. Tech 7th, THQ-611 across departments. */
+  const cit = await req('GET', '/api/teaching-assignments?search=CIT-650', ADM);
+  assert.ok(cit.json.assignments.some((a) => a.department === 'Information Technology' && a.semester === '7th'),
+    'CIT-650 assignment exists in IT 7th');
+  const thq = await req('GET', '/api/offerings?search=THQ-611', ADM);
+  assert.ok(thq.json.offerings.length >= 10, 'THQ-611 offered per department, rule not relaxed');
+
+  /* Idempotent: a full re-run creates nothing new. */
+  const again = await seedDemoAll(ADM);
+  ['academic', 'people', 'offerings', 'assignments'].forEach((phase) => {
+    Object.entries(again[phase].created).forEach(([k, v]) => assert.equal(v, 0, `re-run ${phase}.${k} creates nothing`));
+  });
+  const st2 = await req('GET', '/api/admin/demo-data/status', ADM);
+  assert.deepEqual(st2.json.demo, st.json.demo, 'counts identical after re-seed');
+
+  /* Demo teacher login (mustChangePassword) + open/mark own lecture.
+     First demo teacher T-901 teaches Applied Psychology; use whichever
+     demo teacher has a lecture today/soonest via admin lecture list. */
+  const boot = await req('GET', '/api/bootstrap', ADM);
+  const demoTeacher = boot.json.teachers.find((t) => t.teacherId === 'T-901');
+  assert.ok(demoTeacher, 'demo teacher T-901 exists');
+  const login = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-901', password: 'Demo#901' } });
+  assert.equal(login.status, 200, JSON.stringify(login.json));
+  assert.equal(login.json.teacher.mustChangePassword, true, 'demo teacher must change password');
+  /* Change it (forced) then exercise scope. */
+  const changed = await req('POST', '/api/auth/change-password', {
+    token: login.json.token, body: { currentPassword: 'Demo#901', newPassword: 'DemoChanged#901' },
+  });
+  assert.equal(changed.status, 200, JSON.stringify(changed.json));
+  const t901 = login.json.token;
+  const myAssignments = await req('GET', '/api/teaching-assignments/mine', { token: t901 });
+  assert.ok(myAssignments.json.assignments.length >= 1, 'demo teacher sees his teaching assignments');
+  const myBoot = await req('GET', '/api/bootstrap', { token: t901 });
+  assert.ok(myBoot.json.students.length > 0, 'demo teacher sees his class students');
+  assert.ok(myBoot.json.students.every((s) => String(s.collegeRoll).startsWith('990')),
+    'demo teacher scope contains demo students only');
+
+  /* Open + mark one of his generated lectures; roster is exact group. */
+  const lectures = await req('GET', '/api/lectures/mine?teacherId=T-901&all=1', ADM);
+  const upcoming = (lectures.json.lectures || [])
+    .filter((l) => l.status === 'Scheduled')
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)))[0];
+  assert.ok(upcoming, 'demo teacher has a generated Scheduled lecture');
+  assert.equal((await req('POST', `/api/lectures/${upcoming.id}/open`, { token: t901 })).status, 200);
+  const roster = await req('POST', '/api/lectures/roster', { ...({ token: t901 }), body: { lectureId: upcoming.id } });
+  assert.equal(roster.status, 200, JSON.stringify(roster.json));
+  assert.ok(roster.json.roster.length >= 1 && roster.json.roster.length <= 4,
+    `exact group roster is small (${roster.json.roster.length})`);
+  const mark = await req('POST', '/api/attendance/mark', {
+    token: t901, body: { lectureId: upcoming.id, studentId: roster.json.roster[0].id, status: 'Present' },
+  });
+  assert.equal(mark.status, 200, JSON.stringify(mark.json));
+
+  /* Dashboard class-wise now shows the seeded classes. */
+  const dash = await req('GET', '/api/dashboard/class-attendance', ADM);
+  assert.ok(dash.json.classes.length >= 10, `dashboard shows seeded classes (${dash.json.classes.length})`);
+  await resetAll();
+});
+
+test('phase10c demo removal: only demo records go, pre-demo state restored', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const countsOf = async () => {
+    const boot = await req('GET', '/api/bootstrap', ADM);
+    const offs = await req('GET', '/api/offerings', ADM);
+    const tas = await req('GET', '/api/teaching-assignments', ADM);
+    const tt = await req('GET', '/api/timetable', ADM);
+    const acad = await req('GET', '/api/academic', ADM);
+    return {
+      teachers: boot.json.teachers.length,
+      students: boot.json.students.length,
+      subjects: boot.json.subjects.length,
+      offerings: offs.json.offerings.length,
+      assignments: tas.json.assignments.length,
+      timetable: (tt.json.entries || tt.json.timetable || []).length,
+      departments: acad.json.departments.length,
+      programmes: acad.json.programmes.length,
+      groups: acad.json.groups.length,
+      rooms: acad.json.rooms.length,
+    };
+  };
+  const pre = await countsOf();
+  const dashPre = await req('GET', '/api/dashboard/class-attendance', ADM);
+
+  await seedDemoAll(ADM);
+  /* Mark one demo attendance so removal must clean it too. */
+  const lectures = await req('GET', '/api/lectures/mine?teacherId=T-901&all=1', ADM);
+  const upcoming = (lectures.json.lectures || []).filter((l) => l.status === 'Scheduled')
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)))[0];
+  assert.ok(upcoming);
+  assert.equal((await req('POST', `/api/lectures/${upcoming.id}/open`, ADM)).status, 200);
+  const roster = await req('POST', '/api/lectures/roster', { ...(ADM), body: { lectureId: upcoming.id } });
+  assert.equal((await req('POST', '/api/attendance/mark', {
+    ...ADM, body: { lectureId: upcoming.id, teacherId: 'T-901', studentId: roster.json.roster[0].id, status: 'Present' },
+  })).status, 200);
+
+  assert.equal((await req('POST', '/api/admin/demo-data/remove', { ...ADM, body: {} })).status, 400, 'removal needs explicit confirm');
+  assert.equal((await req('POST', '/api/admin/demo-data/remove', { token: tokens.t101, body: { confirm: 'REMOVE DEMO DATA' } })).status, 403, 'removal is Super Admin only');
+  const removed = await req('POST', '/api/admin/demo-data/remove', { ...ADM, body: { confirm: 'REMOVE DEMO DATA' } });
+  assert.equal(removed.status, 200, JSON.stringify(removed.json));
+  assert.equal(removed.json.removed.teachers, 36);
+  assert.equal(removed.json.removed.students, 110);
+  assert.equal(removed.json.removed.offerings, 99);
+  assert.equal(removed.json.removed.teachingAssignments, 99);
+  assert.equal(removed.json.removed.timetableEntries, 500);
+  assert.ok(removed.json.removed.attendance >= 1, 'demo attendance removed with its lecture');
+
+  const post = await countsOf();
+  assert.deepEqual(post, pre, 'counts restored to pre-demo state');
+  const st = await req('GET', '/api/admin/demo-data/status', ADM);
+  assert.equal(st.json.seeded, false);
+  assert.equal(Object.values(st.json.demo).reduce((a, b) => a + b, 0), 0, 'zero demo records remain');
+  const dashPost = await req('GET', '/api/dashboard/class-attendance', ADM);
+  const sum = (d, k) => d.json.classes.reduce((a, c) => a + c[k], 0);
+  assert.equal(sum(dashPost, 'attended'), sum(dashPre, 'attended'), 'attendance totals restored');
+  assert.equal(sum(dashPost, 'eligible'), sum(dashPre, 'eligible'), 'eligible totals restored');
+  /* Real demo logins still work; demo-teacher login is gone. */
+  assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-901', password: 'Demo#901' } })).status, 401);
   await resetAll();
 });

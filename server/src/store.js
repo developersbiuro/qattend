@@ -94,6 +94,19 @@ function migrate(data) {
     changed = true;
   }
   if (!Number.isFinite(Number(data.counters.holiday))) { data.counters.holiday = 0; changed = true; }
+  /* Phase 10C: teaching assignments. Same demo/rollback document
+     array + collection migration pattern as offerings. */
+  if (!Array.isArray(data.teachingAssignments)) { data.teachingAssignments = []; changed = true; }
+  if (!Number.isFinite(Number(data.counters.teachingAssignment))) {
+    data.counters.teachingAssignment = (data.teachingAssignments || []).reduce((m, a) => {
+      const n = Number(String(a.id || '').replace('TA-', ''));
+      return Number.isFinite(n) && n > m ? n : m;
+    }, 0);
+    changed = true;
+  }
+  if (!Number.isFinite(Number(data.settings.workloadWarningAssignments))) {
+    data.settings.workloadWarningAssignments = 6; changed = true;
+  }
   /* Phase 4: lectures that predate the lifecycle gain its fields in
      the document copy too (status Closed — they were held and marked
      under the old flow). The collections get the same treatment from
@@ -295,6 +308,7 @@ async function initRecords(mongoose) {
   }
   try {
     records.bindMongo(mongoose);
+    await records.ensureLectureGroupIndex(mongoose);
     /* Phase 4: every stored lecture gains the lifecycle fields
        (pre-lifecycle lectures become Closed). Idempotent — after the
        first boot there is nothing left to patch. Runs BEFORE the
@@ -303,7 +317,7 @@ async function initRecords(mongoose) {
     if (backfilled) console.log(`[RollSync] lecture lifecycle backfill: ${backfilled} lecture(s) gained lifecycle fields (status Closed).`);
     const stamp = db.storageMigration;
     const have = await records.counts();
-    if (stamp && stamp.lectures === have.lectures && stamp.attendance === have.attendance && stamp.audit === have.audit && stamp.offerings === have.offerings) return;
+    if (stamp && stamp.lectures === have.lectures && stamp.attendance === have.attendance && stamp.audit === have.audit && stamp.offerings === have.offerings && stamp.teachingAssignments === have.teachingAssignments) return;
     const report = await records.migrateFrom(db);
     const verify = await records.verifyAgainst(db);
     db.storageMigration = {
@@ -312,6 +326,7 @@ async function initRecords(mongoose) {
       attendance: verify.actual.attendance,
       audit: verify.actual.audit,
       offerings: verify.actual.offerings,
+      teachingAssignments: verify.actual.teachingAssignments,
       report,
       verified: verify.match,
     };
