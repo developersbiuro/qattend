@@ -6,6 +6,7 @@ import LeaveLetter from './LeaveLetter.jsx';
 import { ChangePassword } from './TeacherPortal.jsx';
 import { I, HeroRow, StatCard, AttendanceChart, QuickActions, RecentActivity } from './Dashboard.jsx';
 import { NewsSection, LatestNews } from './News.jsx';
+import { MyTimetable } from './TimetableBuilder.jsx';
 
 function Calendar({ history }) {
   const [cursor, setCursor] = useState(() => {
@@ -304,6 +305,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
       )}
 
       {tab === 'news' && <NewsSection />}
+      {tab === 'timetable' && <MyTimetable role="student" />}
 
       {tab === 'card' && (
         <div>

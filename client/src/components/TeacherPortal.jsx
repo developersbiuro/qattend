@@ -6,6 +6,7 @@ import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
 import { NewsSection, LatestNews } from './News.jsx';
+import { MyTimetable } from './TimetableBuilder.jsx';
 import {
   I, HeroRow, StatCard, AttendanceChart, QuickActions, TodayLectures, RecentActivity,
   fetchDailySeries, weekDates, monthDates, todayLocal, lectureProgress, relDay,
@@ -2167,6 +2168,7 @@ export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard
       {tab === 'scanner' && <Scanner data={data} teacher={teacher} />}
       {tab === 'lectures' && <LecturesView teacher={teacher} data={data} />}
       {tab === 'subjects' && <MySubjects teacher={teacher} data={data} />}
+      {tab === 'timetable' && <MyTimetable role="teacher" />}
       {tab === 'news' && <NewsSection />}
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName={teacher.name} data={data} />}

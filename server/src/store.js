@@ -324,6 +324,14 @@ let DocModel = null;
 let useMongo = false;
 let saveTimer = null;
 let saveInFlight = null; // promise of the currently running Mongo write, if any
+/* Phase 10D stale-instance guard: every main-document write bumps
+   data.docVersion. An instance whose loaded copy is OLDER than the
+   stored document must never overwrite it (that is exactly how the
+   deleted demo dataset resurrected twice: a stale serverless
+   instance saved its pre-removal document over the removal). Such a
+   write is skipped and the instance reloads the stored document. */
+let loadedVersion = 0;
+const versionOf = (d) => (d && Number.isFinite(Number(d.docVersion)) ? Number(d.docVersion) : 0);
 let readyPromise = Promise.resolve();
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -383,6 +391,7 @@ async function connectAndLoad(uri) {
   const existing = await DocModel.findOne({ key: 'main' }).lean();
   if (existing && existing.data && Array.isArray(existing.data.students)) {
     db = existing.data;
+    loadedVersion = versionOf(db);
     if (!Array.isArray(db.admins)) db.admins = buildSeed().admins; // older data has no Super Admin yet
     if (!Array.isArray(db.audit)) db.audit = []; // older data has no audit log yet
     const migrated = migrate(db);
@@ -451,7 +460,30 @@ function init() {
    instance (the next persist retries with the full document anyway). */
 async function writeNow() {
   try {
-    await DocModel.updateOne({ key: 'main' }, { data: db }, { upsert: true });
+    const existing = await DocModel.findOne({ key: 'main' }).lean();
+    const storedVersion = existing && existing.data ? versionOf(existing.data) : 0;
+    if (existing && existing.data && storedVersion > loadedVersion) {
+      console.warn(`[RollSync] stale instance write refused (stored docVersion ${storedVersion} > loaded ${loadedVersion}); reloading stored document instead of overwriting it.`);
+      db = existing.data;
+      loadedVersion = storedVersion;
+      if (!Array.isArray(db.admins)) db.admins = buildSeed().admins;
+      if (!Array.isArray(db.audit)) db.audit = [];
+      migrate(db);
+      return;
+    }
+    db.docVersion = loadedVersion + 1;
+    const conditional = existing && existing.data && existing.data.docVersion !== undefined;
+    const r = await DocModel.updateOne(
+      conditional ? { key: 'main', 'data.docVersion': storedVersion } : { key: 'main' },
+      { data: db }, { upsert: true });
+    if (r && r.matchedCount === 0 && existing) {
+      /* Another instance wrote between our read and write. */
+      console.warn('[RollSync] concurrent main-document write detected; reloading stored document.');
+      const fresh = await DocModel.findOne({ key: 'main' }).lean();
+      if (fresh && fresh.data) { db = fresh.data; loadedVersion = versionOf(db); migrate(db); }
+      return;
+    }
+    loadedVersion = db.docVersion;
   } catch (err) {
     console.warn('[RollSync] Mongo persist failed: ' + err.message);
   }
@@ -500,6 +532,7 @@ async function reload() {
     const existing = await DocModel.findOne({ key: 'main' }).lean();
     if (existing && existing.data && Array.isArray(existing.data.students)) {
       db = existing.data;
+      loadedVersion = versionOf(db);
       if (!Array.isArray(db.admins)) db.admins = buildSeed().admins; // older data has no Super Admin yet
       if (!Array.isArray(db.audit)) db.audit = []; // older data has no audit log yet
       if (migrate(db)) persist();
@@ -518,6 +551,7 @@ function getDB() {
 /* Super Admin action: wipe everything back to the fresh demo seed. */
 function reset() {
   db = buildSeed();
+  db.docVersion = loadedVersion; // next write bumps past the stored version
   persist();
 }
 

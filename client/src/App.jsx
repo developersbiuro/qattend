@@ -38,6 +38,7 @@ const NAV = {
     { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
     { id: 'lectures', tab: 'lectures', label: 'My Lectures', icon: 'clock' },
     { id: 'subjects', tab: 'subjects', label: 'My Subjects', icon: 'book' },
+    { id: 'timetable', tab: 'timetable', label: 'My Timetable', icon: 'calendar' },
     { id: 'leaves', tab: 'leaves', label: 'Leaves', icon: 'send' },
     { id: 'news', tab: 'news', label: 'News', icon: 'news' },
     { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
@@ -47,6 +48,7 @@ const NAV = {
     { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
     { id: 'card', tab: 'card', label: 'My QR Card', icon: 'idCard' },
     { id: 'attendance', tab: 'attendance', label: 'My Attendance', icon: 'list' },
+    { id: 'timetable', tab: 'timetable', label: 'My Timetable', icon: 'calendar' },
     { id: 'apply', tab: 'apply', label: 'Apply Leave', icon: 'file' },
     { id: 'myleaves', tab: 'leaves', label: 'My Leaves', icon: 'send' },
     { id: 'news', tab: 'news', label: 'News', icon: 'news' },
@@ -218,22 +220,23 @@ export default function App() {
 
       <div className="main">
         <header className="topbar2 no-print">
-          <button className="iconbtn hamb" onClick={() => setDrawer(true)} aria-label="Open menu">{I.menu(20)}</button>
+          <div className="topbar-left">
+            <button className="iconbtn hamb" onClick={() => setDrawer(true)} aria-label="Open menu">{I.menu(20)}</button>
+            {/* Owner (10C + 10D): header logo clearly visible on the
+                LEFT in every portal — new mark + ROLLSYNC in the
+                artwork's navy/teal; search bar centred. */}
+            <div className="brand topbar-brand" aria-label="RollSync">
+              <img src={ROLLSYNC_MARK} alt="" />
+              <span className="tb-roll">ROLL</span><span className="tb-sync">SYNC</span>
+            </div>
+          </div>
           {session.type !== 'student' ? (
             <form className="searchbox" onSubmit={submitSearch} role="search">
               {I.search(18)}
               <input value={query} onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search students, teachers, or courses…" aria-label="Search students" />
             </form>
-          ) : (
-            /* Owner (Phase 10C): topbar carries the new logo too —
-               dark mark + ROLLSYNC in the artwork's navy/teal on the
-               light topbar (no old navy/gold wordmark). */
-            <div className="brand topbar-brand" aria-label="RollSync">
-              <img src={ROLLSYNC_MARK} alt="" />
-              <span className="tb-roll">ROLL</span><span className="tb-sync">SYNC</span>
-            </div>
-          )}
+          ) : <div className="searchbox-spacer" aria-hidden="true" />}
           <div className="top-actions">
             <button className="iconbtn" aria-label="Notifications"
               onClick={toggleNotifs}>

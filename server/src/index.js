@@ -2483,7 +2483,20 @@ const GENERATION_HORIZON_DAYS = 30;
 
 function timetableList() {
   if (!Array.isArray(db().timetable)) db().timetable = [];
+  /* Phase 10D: legacy entries (pre-builder) are published revision 1. */
+  for (const e of db().timetable) {
+    if (!e.status) e.status = 'published';
+    if (!Number.isFinite(Number(e.revision))) e.revision = 1;
+    if (!Array.isArray(e.revisions)) e.revisions = [];
+    if (!e.lectureType) e.lectureType = 'Theory';
+    if (e.period === undefined) e.period = null;
+  }
   return db().timetable;
+}
+const entryPublished = (e) => !e.status || e.status === 'published';
+function timetablePublications() {
+  if (!Array.isArray(db().timetablePublications)) db().timetablePublications = [];
+  return db().timetablePublications;
 }
 
 /* Validate a timetable entry body (create + edit). Returns { entry }
@@ -2530,6 +2543,9 @@ async function validateTimetable(b, selfId) {
     subjectCode: String(b.subjectCode || '').trim(),
     effectiveFrom: String(b.effectiveFrom || '').trim(),
     effectiveTo: String(b.effectiveTo || '').trim(),
+    period: b.period === '' || b.period == null ? null : Number(b.period),
+    lectureType: String(b.lectureType || 'Theory').trim(),
+    status: String(b.status || '').trim().toLowerCase(),
   };
   const dayRaw = String(b.day || '').trim().toLowerCase();
   entry.day = DAY_NAMES.find((d) => d.toLowerCase() === dayRaw) || '';
@@ -2563,6 +2579,15 @@ async function validateTimetable(b, selfId) {
     return { status: 400, error: 'Effective From / To must be valid dates (YYYY-MM-DD).' };
   }
   if (entry.effectiveTo < entry.effectiveFrom) return { status: 400, error: 'Effective To date cannot be before Effective From date.' };
+  if (entry.period !== null && (!Number.isInteger(entry.period) || entry.period < 1 || entry.period > 20)) {
+    return { status: 400, error: 'Period must be a whole number between 1 and 20.' };
+  }
+  if (!['Theory', 'Practical'].includes(entry.lectureType)) {
+    return { status: 400, error: 'Lecture type must be Theory or Practical.' };
+  }
+  if (entry.status && !['draft', 'published'].includes(entry.status)) {
+    return { status: 400, error: 'Status must be draft or published.' };
+  }
   const teacher = db().teachers.find((t) => t.teacherId === entry.teacherId);
   if (!teacher) return { status: 400, error: `Teacher "${entry.teacherId}" does not exist.` };
   if (teacher.active === false) return { status: 400, error: `Teacher ${teacher.name} (${teacher.teacherId}) is deactivated and cannot be assigned timetable entries.` };
@@ -2617,6 +2642,32 @@ async function validateTimetable(b, selfId) {
       return { status: 400, error: 'This timetable entry does not match the selected teaching assignment (teacher + offering must agree).' };
     }
     if (!entry.offeringId) entry.offeringId = assignment.offeringId;
+    /* Phase 10D: scheduling must sit inside the assignment's dates
+       (no overlap at all = outside; partial overlap is allowed so a
+       term entry can outlive a mid-term assignment change, which the
+       next revision then fixes). */
+    const aFrom = assignment.startDate || assignment.effectiveFrom || '';
+    const aTo = assignment.endDate || assignment.effectiveTo || '';
+    if ((aFrom && entry.effectiveTo < aFrom) || (aTo && entry.effectiveFrom > aTo)) {
+      return { status: 400, error: `This entry (${entry.effectiveFrom} → ${entry.effectiveTo}) is outside the teaching assignment dates (${aFrom || '…'} → ${aTo || '…'}).` };
+    }
+  }
+  /* Phase 10D (audit Part 8): an entry bound to a subject offering
+     must have an ACTIVE teaching assignment for that teacher +
+     offering — auto-linked when one exists, refused with a clear
+     message when none does. Legacy entries without an offering keep
+     working (dual operation) but carry a warning. */
+  let warning = null;
+  if (entry.offeringId && !entry.teachingAssignmentId) {
+    const all = await records.listTeachingAssignments();
+    const match = all.find((a) => a.active !== false && a.teacherId === entry.teacherId && a.offeringId === entry.offeringId);
+    if (!match) {
+      return { status: 400, error: `No active teaching assignment: ${entry.teacherName} is not assigned to teach this subject to this class. Assign the teacher first (Teaching Assignments), then schedule.` };
+    }
+    entry.teachingAssignmentId = match.id;
+  }
+  if (!entry.offeringId) {
+    warning = 'Legacy entry: no subject offering linked. Link an offering so the teaching assignment is verified.';
   }
   const overlapping = timetableList().filter((e) => e.id !== selfId && e.active !== false &&
     e.day === entry.day &&
@@ -2642,7 +2693,7 @@ async function validateTimetable(b, selfId) {
       return { status: 409, error: `Room conflict — Room ${entry.room} is already booked on ${entry.day} ${rClash.startTime}–${rClash.endTime} for "${rClash.subject}" (${rClash.department} / ${rClash.session} / ${rClash.shift}, teacher ${rTeacher ? rTeacher.name : rClash.teacherId}) within that period.` };
     }
   }
-  return { entry };
+  return { entry, warning };
 }
 
 /* Generate (or refresh) the actual lecture instances of one timetable
@@ -2674,7 +2725,7 @@ async function generateLecturesForEntry(entry, shared = null) {
   const byEntryDate = new Map(all.filter((l) => l.timetableId === entry.id).map((l) => [l.date, l]));
   const byKey = shared ? shared.byKey : new Map(all.map((l) => [records.lectureKeyOf(l), l]));
 
-  if (entry.active !== false) {
+  if (entry.active !== false && entryPublished(entry)) {
     const from = entry.effectiveFrom > today ? entry.effectiveFrom : today;
     const horizon = addDays(today, GENERATION_HORIZON_DAYS);
     const to = entry.effectiveTo < horizon ? entry.effectiveTo : horizon;
@@ -2697,6 +2748,7 @@ async function generateLecturesForEntry(entry, shared = null) {
           subjectId: entry.subjectId || null, subjectCode: entry.subjectCode || '',
           groupId: entry.groupId || null, groupName: entry.groupName || '',
           offeringId: entry.offeringId || null, teachingAssignmentId: entry.teachingAssignmentId || null,
+          period: entry.period ?? null, lectureType: entry.lectureType || 'Theory',
           teacherId: entry.teacherId, teacherName: entry.teacherName,
           startTime: entry.startTime, endTime: entry.endTime, room: entry.room || null,
           ...(entry.demoData ? { demoData: true, demoSource: entry.demoSource || 'college-timetable-2026' } : {}),
@@ -2722,6 +2774,7 @@ async function generateLecturesForEntry(entry, shared = null) {
         subjectId: entry.subjectId || null, subjectCode: entry.subjectCode || '',
         groupId: entry.groupId || null, groupName: entry.groupName || '',
         offeringId: entry.offeringId || null, teachingAssignmentId: entry.teachingAssignmentId || null,
+        period: entry.period ?? null, lectureType: entry.lectureType || 'Theory',
         ...(entry.demoData ? { demoData: true, demoSource: entry.demoSource || 'college-timetable-2026' } : {}),
         timetableId: entry.id, startTime: entry.startTime, endTime: entry.endTime, room: entry.room || null,
         status: 'Scheduled',
@@ -2747,7 +2800,7 @@ async function generateLecturesForEntry(entry, shared = null) {
   for (const l of all) {
     if (l.timetableId !== entry.id) continue;
     if (lectureStatus(l) !== 'Scheduled' || hasAttendance(l.id) || l.date < today) continue;
-    const stillValid = entry.active !== false &&
+    const stillValid = entry.active !== false && entryPublished(entry) &&
       l.date >= entry.effectiveFrom && l.date <= entry.effectiveTo && dayNameOf(l.date) === entry.day;
     if (!stillValid) {
       await records.removeLecture(l.id);
@@ -2799,7 +2852,7 @@ async function runGeneration(req, entry, shared = null, opts = {}) {
 async function extendGenerationHorizon(req) {
   try {
     const horizon = addDays(todayStr(), GENERATION_HORIZON_DAYS);
-    const stale = timetableList().filter((entry) => entry.active !== false
+    const stale = timetableList().filter((entry) => entry.active !== false && entryPublished(entry)
       && !(entry.generatedUntil && entry.generatedUntil >= horizon));
     if (!stale.length) return;
     /* Batch top-up with ONE shared lecture/attendance preload and one
@@ -2837,7 +2890,84 @@ app.get('/api/timetable', ah(async (req, res) => {
   for (const f of ['teacherId', 'department', 'programme', 'session', 'semester', 'shift']) {
     if (q[f]) list = list.filter((e) => String(e[f] || '') === String(q[f]));
   }
+  res.json({ ok: true, timetable: list, publications: timetablePublications().slice(-20).reverse(),
+    draftCount: timetableList().filter((e) => e.active !== false && !entryPublished(e)).length });
+}));
+
+/* Phase 10D: published timetable for the signed-in teacher/student.
+   Drafts are NEVER visible here — only Admin/HOD see drafts. */
+app.get('/api/timetable/mine', ah(async (req, res) => {
+  if (!req.actor) return res.status(401).json({ ok: false, error: 'Not signed in.' });
+  const published = timetableList().filter((e) => e.active !== false && entryPublished(e));
+  let list = [];
+  if (req.actor.role === 'teacher') {
+    list = published.filter((e) => e.teacherId === req.actor.id);
+  } else if (req.actor.role === 'student') {
+    const st = req.actor.record || {};
+    const same = (a, b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
+    list = published.filter((e) => same(e.department, st.department)
+      && same(e.programme, st.programme || st.program) && same(e.session, st.session)
+      && same(e.semester, st.semester) && same(e.shift, st.shift)
+      && (!e.groupId || e.groupId === st.groupId));
+  } else if (req.actor.role === 'admin') {
+    list = published;
+  }
+  const order = { Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6, Sunday: 7 };
+  list = list.slice().sort((a, b) => (order[a.day] - order[b.day]) || String(a.startTime).localeCompare(String(b.startTime)));
   res.json({ ok: true, timetable: list });
+}));
+
+/* Phase 10D draft → publish. Publishes the named draft entries (or
+   every active draft when no ids are sent): each is re-validated,
+   lectures generate, affected teachers get ONE in-app notification
+   each, and a publication record + audit entry are preserved. */
+app.post('/api/timetable/publish', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids.map(String) : null;
+  const drafts = timetableList().filter((e) => e.active !== false && !entryPublished(e)
+    && (!ids || ids.includes(e.id)));
+  if (!drafts.length) return res.status(400).json({ ok: false, error: 'No draft timetable entries to publish.' });
+  for (const e of drafts) {
+    const v = await validateTimetable({ ...e, status: 'published' }, e.id);
+    if (v.error) return res.status(v.status).json({ ok: false, error: `Cannot publish ${e.id} (${e.subject}, ${e.day} ${e.startTime}): ${v.error}` });
+  }
+  const now = new Date().toISOString();
+  for (const e of drafts) {
+    e.status = 'published';
+    e.publishedAt = now;
+    e.publishedBy = req.actor.name || req.actor.id;
+  }
+  if (!db().counters) db().counters = {};
+  db().counters.timetablePublication = (db().counters.timetablePublication || 0) + 1;
+  const publication = {
+    id: `PUB-${db().counters.timetablePublication}`, at: now,
+    by: req.actor.name || req.actor.id, byId: req.actor.id,
+    entryIds: drafts.map((e) => e.id), count: drafts.length,
+  };
+  timetablePublications().push(publication);
+  await addAudit({
+    type: 'timetable-publish', ...auditActor(req),
+    reason: `Timetable published (${publication.id}): ${drafts.length} entr${drafts.length === 1 ? 'y' : 'ies'} — ${drafts.slice(0, 8).map((e) => `${e.subject} ${e.day} ${e.startTime}`).join('; ')}${drafts.length > 8 ? '; …' : ''}`,
+  });
+  store.persist();
+  const gen = { created: 0, updated: 0, removed: 0, skipped: 0, existing: 0 };
+  const byTeacher = new Map();
+  for (const e of drafts) {
+    const g = await runGeneration(req, e, null, { notify: false });
+    for (const k of Object.keys(gen)) gen[k] += g[k] || 0;
+    if (!byTeacher.has(e.teacherId)) byTeacher.set(e.teacherId, []);
+    byTeacher.get(e.teacherId).push(e);
+  }
+  for (const [teacherId, list] of byTeacher) {
+    notify({
+      userId: teacherId, userRole: 'teacher', type: 'timetable-published',
+      title: 'Timetable published',
+      message: `${list.length} timetable entr${list.length === 1 ? 'y was' : 'ies were'} published for you: ${list.slice(0, 5).map((e) => `${e.subject} (${e.day} ${e.startTime}–${e.endTime})`).join('; ')}${list.length > 5 ? '; …' : ''}. See My Timetable / My Lectures.`,
+      relatedId: publication.id,
+    });
+  }
+  store.persist();
+  res.json({ ok: true, publication, published: drafts.length, generation: gen });
 }));
 
 app.post('/api/timetable', ah(async (req, res) => {
@@ -2846,7 +2976,11 @@ app.post('/api/timetable', ah(async (req, res) => {
   if (v.error) return res.status(v.status).json({ ok: false, error: v.error });
   if (!db().counters) db().counters = {};
   db().counters.timetable = (db().counters.timetable || 0) + 1;
-  const entry = { id: `TT-${db().counters.timetable}`, ...v.entry, active: true, createdAt: new Date().toISOString() };
+  const entry = { id: `TT-${db().counters.timetable}`, ...v.entry,
+    status: v.entry.status || 'published', revision: 1, revisions: [],
+    publishedAt: (v.entry.status || 'published') === 'published' ? new Date().toISOString() : null,
+    publishedBy: (v.entry.status || 'published') === 'published' ? (req.actor.name || req.actor.id) : null,
+    active: true, createdAt: new Date().toISOString() };
   timetableList().push(entry);
   await addAudit({
     type: 'timetable-create', ...auditActor(req),
@@ -2854,7 +2988,7 @@ app.post('/api/timetable', ah(async (req, res) => {
   });
   store.persist();
   const generation = await runGeneration(req, entry);
-  res.json({ ok: true, entry, generation });
+  res.json({ ok: true, entry, generation, warning: v.warning || null });
 }));
 
 app.put('/api/timetable/:id', ah(async (req, res) => {
@@ -2864,19 +2998,30 @@ app.put('/api/timetable/:id', ah(async (req, res) => {
   const v = await validateTimetable(req.body || {}, entry.id);
   if (v.error) return res.status(v.status).json({ ok: false, error: v.error });
   const changed = [];
-  for (const f of ['department', 'programme', 'session', 'semester', 'shift', 'subject', 'subjectId', 'subjectCode', 'groupId', 'groupName', 'offeringId', 'teachingAssignmentId', 'teacherId', 'teacherName', 'day', 'startTime', 'endTime', 'room', 'effectiveFrom', 'effectiveTo']) {
+  for (const f of ['department', 'programme', 'session', 'semester', 'shift', 'subject', 'subjectId', 'subjectCode', 'groupId', 'groupName', 'offeringId', 'teachingAssignmentId', 'teacherId', 'teacherName', 'day', 'startTime', 'endTime', 'room', 'effectiveFrom', 'effectiveTo', 'period', 'lectureType']) {
     if (String(entry[f] ?? '') !== String(v.entry[f] ?? '')) changed.push(f);
   }
+  /* Phase 10D revision history: editing a PUBLISHED entry snapshots
+     the previous revision before applying the change. Draft edits
+     are free. Status never changes through PUT (publish endpoint). */
+  const wasPublished = entryPublished(entry);
+  if (wasPublished && changed.length) {
+    const { revisions, ...snapshot } = entry;
+    entry.revisions = [...(revisions || []), { ...snapshot, supersededAt: new Date().toISOString(), supersededBy: req.actor.name || req.actor.id }];
+    entry.revision = (Number(entry.revision) || 1) + 1;
+  }
+  const keepStatus = entry.status;
   Object.assign(entry, v.entry);
+  entry.status = keepStatus;
   if (changed.length) {
     await addAudit({
-      type: 'timetable-update', ...auditActor(req),
-      reason: `Timetable entry ${entry.id} updated (${changed.join(', ')}): ${entry.subject} — ${entry.day} ${entry.startTime}–${entry.endTime}, teacher ${entry.teacherName}`,
+      type: wasPublished ? 'timetable-revision' : 'timetable-update', ...auditActor(req),
+      reason: `Timetable entry ${entry.id} ${wasPublished ? `revised to revision ${entry.revision}` : 'updated'} (${changed.join(', ')}): ${entry.subject} — ${entry.day} ${entry.startTime}–${entry.endTime}, teacher ${entry.teacherName}`,
     });
     store.persist();
   }
   const generation = await runGeneration(req, entry);
-  res.json({ ok: true, entry, generation, changed: changed.length > 0 });
+  res.json({ ok: true, entry, generation, changed: changed.length > 0, warning: v.warning || null });
 }));
 
 for (const action of ['deactivate', 'reactivate']) {

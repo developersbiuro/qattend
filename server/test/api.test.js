@@ -4704,3 +4704,154 @@ test('phase10c demo removal: only demo records go, pre-demo state restored', asy
   assert.equal((await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-901', password: 'Demo#901' } })).status, 401);
   await resetAll();
 });
+
+/* Phase 10D: timetable builder — draft/publish/revisions, assignment
+   verification, day-block + Friday generation, role visibility. */
+test('phase10d draft invisibility: draft generates nothing, teacher/student cannot see it', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const draft = await req('POST', '/api/timetable', {
+    ...ADM, body: { ...TT_BASE(), status: 'draft', period: 7, lectureType: 'Practical', startTime: '13:30', endTime: '14:20' },
+  });
+  assert.equal(draft.status, 200, JSON.stringify(draft.json));
+  assert.equal(draft.json.entry.status, 'draft');
+  assert.equal(draft.json.entry.period, 7);
+  assert.equal(draft.json.entry.lectureType, 'Practical');
+  assert.equal(draft.json.generation.created, 0, 'draft generates no lectures');
+  const adminList = await req('GET', '/api/timetable', ADM);
+  assert.equal(adminList.json.draftCount, 1, 'admin sees the draft count');
+  const teacherMine = await req('GET', '/api/timetable/mine', { token: tokens.t101 });
+  assert.equal(teacherMine.status, 200);
+  assert.ok(!teacherMine.json.timetable.some((e) => e.id === draft.json.entry.id), 'teacher cannot see draft');
+  const studentMine = await req('GET', '/api/timetable/mine', { token: tokens.student });
+  assert.equal(studentMine.status, 200);
+  assert.ok(!studentMine.json.timetable.some((e) => e.id === draft.json.entry.id), 'student cannot see draft');
+  /* Permissions: teacher/student cannot create or publish. */
+  assert.equal((await req('POST', '/api/timetable', { token: tokens.t101, body: TT_BASE() })).status, 403);
+  assert.equal((await req('POST', '/api/timetable/publish', { token: tokens.t101, body: {} })).status, 403);
+  assert.equal((await req('POST', '/api/timetable/publish', { token: tokens.student, body: {} })).status, 403);
+  await resetAll();
+});
+
+test('phase10d publish: lectures generate, teacher notified, publication + audit recorded, mine visible', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const mk = async (day, startTime, endTime, period) => {
+    const r = await req('POST', '/api/timetable', {
+      ...ADM, body: { ...TT_BASE(), day, startTime, endTime, period, status: 'draft', effectiveFrom: p4today(), effectiveTo: p4plus(13) },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.entry;
+  };
+  /* Mon-Wed block (same period/time) + Friday at Friday timings. */
+  await mk('Monday', '13:30', '14:20', 7);
+  await mk('Tuesday', '13:30', '14:20', 7);
+  await mk('Wednesday', '13:30', '14:20', 7);
+  const fri = await mk('Friday', '13:20', '14:00', 7);
+  const pub = await req('POST', '/api/timetable/publish', { ...ADM, body: {} });
+  assert.equal(pub.status, 200, JSON.stringify(pub.json));
+  assert.equal(pub.json.published, 4, 'all four drafts published');
+  assert.ok(pub.json.publication.id.startsWith('PUB-'), 'publication record id');
+  assert.ok(pub.json.generation.created > 0, 'publish generates lectures');
+  const list = await req('GET', '/api/timetable', ADM);
+  assert.equal(list.json.draftCount, 0);
+  assert.equal(list.json.publications[0].id, pub.json.publication.id, 'publication history listed');
+  assert.ok(list.json.timetable.every((e) => e.status === 'published' && e.publishedAt), 'published stamps set');
+  /* Teacher notified once, sees published in My Timetable. */
+  const notifs = await req('GET', '/api/notifications?limit=50', { token: tokens.t101 });
+  assert.ok(notifs.json.notifications.some((n) => n.type === 'timetable-published'), 'teacher notified on publish');
+  const teacherMine = await req('GET', '/api/timetable/mine', { token: tokens.t101 });
+  assert.equal(teacherMine.json.timetable.length, 4, 'teacher sees own published entries');
+  const studentMine = await req('GET', '/api/timetable/mine', { token: tokens.student });
+  assert.equal(studentMine.json.timetable.length, 4, 'student sees own class published entries');
+  /* Friday lectures carry Friday timings; Mon-Wed only on their days. */
+  const mine = await req('GET', '/api/lectures/mine?teacherId=T-101', ADM);
+  const gen = mine.json.lectures.filter((l) => l.timetableId);
+  assert.ok(gen.length > 0);
+  const friLecs = gen.filter((l) => l.timetableId === fri.id);
+  assert.ok(friLecs.length > 0 && friLecs.every((l) => l.startTime === '13:20' && l.endTime === '14:00'), 'Friday timings applied');
+  const dayName = (d) => ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date(`${d}T12:00:00Z`).getUTCDay()];
+  assert.ok(gen.every((l) => ['Monday', 'Tuesday', 'Wednesday', 'Friday'].includes(dayName(l.date))), 'day-block generates only on its days');
+  /* Idempotent: publishing again with no drafts is a clear 400; regenerate creates nothing new. */
+  assert.equal((await req('POST', '/api/timetable/publish', { ...ADM, body: {} })).status, 400);
+  const regen = await req('POST', `/api/timetable/${fri.id}/generate`, { ...ADM, body: {} });
+  assert.equal(regen.json.generation.created, 0, 'generation idempotent');
+  const audit = await req('GET', '/api/audit?limit=200', ADM);
+  assert.ok(audit.json.audit.some((x) => x.type === 'timetable-publish'), 'publish audited');
+  await resetAll();
+});
+
+test('phase10d revisions: editing published snapshots history; draft edit is free', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const created = await req('POST', '/api/timetable', { ...ADM, body: { ...TT_BASE(), room: '24' } });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  assert.equal(created.json.entry.status, 'published', 'legacy create stays published');
+  assert.equal(created.json.entry.revision, 1);
+  const id = created.json.entry.id;
+  const edited = await req('PUT', `/api/timetable/${id}`, { ...ADM, body: { ...TT_BASE(), room: '25' } });
+  assert.equal(edited.status, 200, JSON.stringify(edited.json));
+  assert.equal(edited.json.entry.revision, 2, 'published edit bumps revision');
+  assert.equal(edited.json.entry.revisions.length, 1, 'previous revision preserved');
+  assert.equal(edited.json.entry.revisions[0].room, '24', 'snapshot holds old room');
+  const audit = await req('GET', '/api/audit?limit=200', ADM);
+  assert.ok(audit.json.audit.some((x) => x.type === 'timetable-revision'), 'revision audited');
+  await resetAll();
+});
+
+test('phase10d assignment verification: offering needs active assignment; legacy warns; date bounds', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const off = await mkOffering(ADM);
+  /* Offering linked but T-101 has no assignment yet → refused. */
+  const refused = await req('POST', '/api/timetable', {
+    ...ADM, body: { ...TT_BASE(), offeringId: off.id, status: 'draft' },
+  });
+  assert.equal(refused.status, 400, JSON.stringify(refused.json));
+  assert.match(refused.json.error, /No active teaching assignment/);
+  /* Assign, then scheduling auto-links the assignment. */
+  const asg = await req('POST', '/api/teaching-assignments', {
+    ...ADM, body: { teacherId: 'T-101', offeringId: off.id, startDate: '2026-09-01', endDate: '2027-01-31' },
+  });
+  assert.equal(asg.status, 200, JSON.stringify(asg.json));
+  const ok = await req('POST', '/api/timetable', {
+    ...ADM, body: { ...TT_BASE(), offeringId: off.id, status: 'draft', effectiveFrom: '2026-10-05', effectiveTo: '2026-12-31' },
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.equal(ok.json.entry.teachingAssignmentId, asg.json.assignment.id, 'assignment auto-linked');
+  /* Outside assignment dates → refused. */
+  const outside = await req('POST', '/api/timetable', {
+    ...ADM, body: { ...TT_BASE(), day: 'Saturday', offeringId: off.id, teachingAssignmentId: asg.json.assignment.id, status: 'draft', effectiveFrom: '2027-03-01', effectiveTo: '2027-05-31' },
+  });
+  assert.equal(outside.status, 400, 'outside assignment dates refused');
+  assert.match(outside.json.error, /outside the teaching assignment dates/);
+  /* Legacy entry without offering still works, with a warning. */
+  const legacy = await req('POST', '/api/timetable', {
+    ...ADM, body: { ...TT_BASE(), day: 'Saturday', startTime: '15:10', endTime: '16:00', room: '26', status: 'draft' },
+  });
+  assert.equal(legacy.status, 200, JSON.stringify(legacy.json));
+  assert.match(legacy.json.warning || '', /Legacy entry/);
+  /* Invalid period / lecture type refused. */
+  assert.equal((await req('POST', '/api/timetable', { ...ADM, body: { ...TT_BASE(), day: 'Saturday', startTime: '16:00', endTime: '16:50', period: 99, status: 'draft' } })).status, 400);
+  assert.equal((await req('POST', '/api/timetable', { ...ADM, body: { ...TT_BASE(), day: 'Saturday', startTime: '16:00', endTime: '16:50', lectureType: 'Seminar', status: 'draft' } })).status, 400);
+  await resetAll();
+});
+
+test('phase10d conflicts still enforced for drafts (teacher/class/room/duplicate)', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const base = { ...TT_BASE(), status: 'draft' };
+  assert.equal((await req('POST', '/api/timetable', { ...ADM, body: base })).status, 200);
+  assert.equal((await req('POST', '/api/timetable', { ...ADM, body: base })).status, 409, 'duplicate draft refused');
+  const teacherClash = await req('POST', '/api/timetable', {
+    ...ADM, body: { ...base, department: 'Computer Science', programme: 'BS-CS', room: '99' },
+  });
+  assert.equal(teacherClash.status, 409, 'teacher double-booking refused');
+  assert.match(teacherClash.json.error, /Teacher conflict/);
+  const roomClash = await req('POST', '/api/timetable', {
+    ...ADM, body: { ...base, department: 'Computer Science', programme: 'BS-CS', teacherId: 'T-102' },
+  });
+  assert.equal(roomClash.status, 409, 'room double-booking refused');
+  assert.match(roomClash.json.error, /Room conflict/);
+  await resetAll();
+});
