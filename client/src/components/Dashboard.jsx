@@ -125,8 +125,8 @@ export function Hero({ heading, showReports, goTo }) {
       </div>
       <div className="hero-cap" aria-hidden="true">{I.cap(120)}</div>
       {/* Owner's instruction: RollSync mark as a large, subtle
-          watermark (MALAC silver style) — light recolour of the
-          exact artwork, FULLY inside the hero bounds (kata hua
+          watermark (MALAC silver style) — mark from the owner's
+          light artwork, FULLY inside the hero bounds (kata hua
           nahi — no bleeding off any edge), behind the text. */}
       <img className="hero-watermark" src={ROLLSYNC_MARK_LIGHT} alt="" aria-hidden="true" />
     </div>

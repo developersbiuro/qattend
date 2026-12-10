@@ -224,9 +224,9 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
   transition: transform .25s ease;
 }
 .side-head { text-align: center; padding: 18px 16px 12px; }
-/* Phase 10B (owner's instruction): LIGHT-theme logo — the exact
-   artwork recoloured navy -> white, teal kept, transparent, sitting
-   directly on the navy sidebar. No white panel/background. */
+/* Phase 10B (owner's instruction): LIGHT-theme logo — owner-supplied
+   white/teal artwork, transparent, sitting directly on the navy
+   sidebar. No white panel/background. */
 .side-logo-card { padding: 2px 4px 0; }
 .side-logo-card img { width: 100%; height: auto; display: block; }
 .side-nav { padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; }

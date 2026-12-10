@@ -192,9 +192,8 @@ export default function App() {
       <aside className={`sidebar no-print ${drawer ? 'open' : ''}`}>
         <div className="side-head">
           {/* Owner's instruction (Phase 10B): the FULL logo lockup in
-              its LIGHT theme — the owner's exact artwork recoloured
-              navy -> white with teal accents kept, transparent
-              background directly on the navy sidebar (no white
+              its LIGHT theme — owner-supplied white/teal artwork,
+              transparent, directly on the navy sidebar (no white
               panel). Login screens keep the original artwork. */}
           <div className="side-logo-card"><img src={ROLLSYNC_LOGO_LIGHT} alt="RollSync — Smart University Attendance System" /></div>
         </div>
