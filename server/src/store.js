@@ -375,6 +375,21 @@ async function initRecords(mongoose) {
     const backfilled = await records.backfillLectureLifecycle();
     if (backfilled) console.log(`[RollSync] lecture lifecycle backfill: ${backfilled} lecture(s) gained lifecycle fields (status Closed).`);
     const stamp = db.storageMigration;
+    /* Perf ROOT CAUSE (2026-12-10, owner's 20-30 s Loading video +
+       a measured 39 s cold request): the old shortcut only skipped
+       migration when collection counts EXACTLY matched the stamp.
+       Counts drift with every attendance mark and audit entry, so
+       the match essentially never held and EVERY cold start re-ran
+       migrateFrom() — 150+ sequential per-lecture Atlas lookups —
+       plus verifyAgainst() listing all six collections, before the
+       first request could be served. Once a verified stamp exists
+       the migration is DONE: new records live in the collections,
+       the document arrays are only the rollback copy, and a cold
+       start must go straight to serving. (Doc-mode mutations while
+       Mongo is unreachable never persist — persist() no-ops — so
+       nothing can strand in the document arrays behind the stamp;
+       the explicit ROLLSYNC_LEGACY_STORAGE rollback is unaffected.) */
+    if (stamp && stamp.verified) return;
     const have = await records.counts();
     if (stamp && stamp.lectures === have.lectures && stamp.attendance === have.attendance && stamp.audit === have.audit && stamp.offerings === have.offerings && stamp.teachingAssignments === have.teachingAssignments && stamp.teacherAttendance === have.teacherAttendance) return;
     const report = await records.migrateFrom(db);
@@ -401,7 +416,7 @@ async function initRecords(mongoose) {
    retry policy. */
 async function connectAndLoad(uri) {
   const mongoose = require('mongoose');
-  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, maxPoolSize: 5 });
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 6000, connectTimeoutMS: 6000, maxPoolSize: 5 });
   const schema = new mongoose.Schema({ key: String, data: Object }, { strict: false });
   DocModel = mongoose.models.QAttendDB || mongoose.model('QAttendDB', schema);
   const existing = await DocModel.findOne({ key: 'main' }).lean();
