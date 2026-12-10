@@ -382,13 +382,16 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
 .hero-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .hero-swoosh { position: absolute; top: 0; left: -58px; height: 100%; width: 118px; }
 .hero-cap { position: absolute; left: 24px; bottom: -34px; color: rgba(255, 255, 255, .07); z-index: 1; pointer-events: none; }
-/* Owner (10C): hero watermark on the LEFT side, clearly visible
-   (the old right-side .12 sat over the college photo and could not
-   be seen). Full mark inside the hero, behind the text (z-index 1
-   under .hero-txt z-index 2), opacity .40 on navy. */
+/* Owner: hero watermark moved from the LEFT to the right-centre
+   navy area beside the college photo's curved edge ("watermark jo
+   left me hai wo yaha kro"). The photo occupies the right 47%, so
+   right: 44.5% parks the mark's visible tip just short of the
+   gold/teal arc (the PNG carries ~11% transparent padding on its
+   right), fully inside the hero — kata hua nahi — behind the text
+   (z-index 1 under .hero-txt z-index 2), opacity .40 on navy. */
 .hero-watermark {
-  position: absolute; left: 14px; top: 50%; transform: translateY(-50%);
-  width: 260px; height: auto; max-height: calc(100% - 16px); object-fit: contain;
+  position: absolute; right: 44.5%; top: 50%; transform: translateY(-50%);
+  width: 200px; max-width: 34%; height: auto; max-height: calc(100% - 16px); object-fit: contain;
   opacity: .40; z-index: 1; pointer-events: none; user-select: none;
 }
 .clockcard {
@@ -516,7 +519,10 @@ svg.chart { width: 100%; height: auto; display: block; }
   .hero-txt { max-width: 100%; padding: 22px; }
   .hero-media { display: none; }
   .hero-txt h1 { font-size: 27px; }
-  .hero-watermark { width: 170px; left: 8px; right: auto; opacity: .34; }
+  /* Mobile: photo hidden, so the watermark mirrors to the hero's
+     right edge, fully inside (max-width keeps it uncropped on
+     narrow phones), behind the text. */
+  .hero-watermark { width: 170px; max-width: 48%; left: auto; right: 10px; opacity: .34; }
   .qa-tiles { grid-template-columns: repeat(2, 1fr); }
   .page { padding: 6px 14px 40px; }
   .topbar2 { padding: 9px 12px; gap: 8px; grid-template-columns: 1fr auto; grid-template-areas: "left actions" "search search"; }

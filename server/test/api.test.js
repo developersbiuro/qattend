@@ -5080,3 +5080,633 @@ test('phase10f my subjects: student sees own class offerings with teacher names 
   assert.equal(overview.json.overall.percentage, 83.6, 'totals unchanged');
   await resetAll();
 });
+
+/* ---------------- Phase 10G PART 1: end-to-end workflows ------------ */
+/* Audit Part 14's 19 workflows, implemented as ONE chained scenario
+   (resetAll once at the section start; state carried in g10 across
+   the groups below, each workflow asserting its own outcome), plus
+   a role access matrix. Settled decisions honoured throughout:
+   HOD = college-wide full admin (DP-1 final, 10E cancelled — NO
+   department scoping, NO subject approval queue); Morning 6 /
+   Evening 3 lectures; Evening Mon–Wed subjects differ from Thu–Sat;
+   Friday timings differ; THQ = Translation of Holy Quran; no demo
+   or date-sheet data is seeded — every record below is created
+   through the public API in demo (in-memory) mode only.
+     W1  academic hierarchy create (department → programme →
+         session → semester → shift → group) + cascade rejection
+     W2  subject catalogue create (hours / type / programmes)
+     W3  subject semester aagey-peeche: same subject offered in 2nd
+         semester to the 2022 batch and 1st/3rd to the next batch,
+         ONE catalogue record, old batch untouched
+     W4  HOD creates a subject directly (approval queue cancelled);
+         teacher subject-create is 403
+     W5  offering create + duplicate offering 409
+     W6  teacher create + profile fields + memberships
+     W7  teacher multi-department membership authorizes assignment
+         (refused before the membership exists, allowed after)
+     W8  HOD assigns teacher (Teacher → Subject → Class),
+         college-wide (HOD home department differs from the class)
+     W9  HOD/Admin builds timetable draft: Mon–Wed block +
+         Thu–Sat block (different subject), draft invisible
+     W10 teacher double-booking 409
+     W11 class/group double-booking 409 (incl. whole-class vs group)
+     W12 room double-booking 409
+     W13 publish → lectures generate + teacher notified; the draft
+         was invisible to teacher/student before publishing
+     W14 Friday lecture carries Friday timings; Mon–Wed block
+         generates only on Mon–Wed
+     W15 teacher opens lecture; QR scan + manual marking on the
+         exact group roster (other group refused)
+     W16 duplicate scan prevented (alreadyMarked, one record)
+     W17 attendance % + defaulter boundary: exactly 75% is NOT a
+         defaulter, 50% is — via reports, defaulters, dashboard
+     W18 student My Subjects + My Timetable: own class/group only
+     W19 reports + export reflect the whole chain
+   Chain class: E2E Computing · BS-E2EC · 2022-2026 · 2nd · Evening,
+   group 1-3 (3 students) beside group 4-6 (1 student).
+   Mon–Wed subject: Translation of Holy Quran (THQ-201), Period 7
+   13:30–14:20. Thu–Sat subject: E2E Programming Lab (Period 7;
+   Friday 13:20–14:00 Friday timings). */
+
+const g10 = {
+  dept: 'E2E Computing', programme: 'BS-E2EC', session: '2022-2026',
+  semester: '2nd', shift: 'Evening', room: 'E2E-1',
+};
+const g10Class = () => ({
+  department: g10.dept, programme: g10.programme, session: g10.session,
+  semester: g10.semester, shift: g10.shift,
+});
+
+test('phase10g e2e W1-W4: hierarchy + cascade, catalogue, HOD direct subject create', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+
+  /* W1: department → programme → session → semester → shift → group. */
+  const dept = await req('POST', '/api/academic/departments', { ...ADM, body: { name: g10.dept } });
+  assert.equal(dept.status, 200, JSON.stringify(dept.json));
+  const prog = await req('POST', '/api/academic/programmes', { ...ADM, body: { name: g10.programme, department: g10.dept } });
+  assert.equal(prog.status, 200, JSON.stringify(prog.json));
+  assert.equal(prog.json.record.department, g10.dept, 'programme belongs to the new department');
+  assert.equal((await req('POST', '/api/academic/programmes', { ...ADM, body: { name: 'BS-E2E-BAD', department: 'No Such Department' } })).status, 400,
+    'programme under an unknown department refused');
+  const nextSession = await req('POST', '/api/academic/sessions', { ...ADM, body: { name: '2029-2033' } });
+  assert.equal(nextSession.status, 200, JSON.stringify(nextSession.json));
+  g10.nextSession = '2029-2033';
+  const acad = await req('GET', '/api/academic', ADM);
+  assert.ok(acad.json.sessions.some((s) => s.name === g10.session), '2022 batch session record exists');
+  assert.ok(acad.json.semesters.some((s) => s.name === g10.semester), '2nd semester record exists');
+  assert.ok(acad.json.shifts.some((s) => s.name === 'Evening' && s.active !== false), 'Evening shift record exists');
+  const extraShift = await req('POST', '/api/academic/shifts', { ...ADM, body: { name: 'E2E Extra Shift' } });
+  assert.equal(extraShift.status, 200, 'shift create works');
+  assert.equal((await req('POST', `/api/academic/shifts/${extraShift.json.record.id}/deactivate`, { ...ADM, body: {} })).status, 200,
+    'extra shift deactivated again (chain runs on the real Evening shift)');
+  const mkGroup = async (name) => {
+    const r = await req('POST', '/api/academic/groups', { ...ADM, body: { name, ...g10Class() } });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.record;
+  };
+  g10.group1 = await mkGroup('1-3');
+  g10.group2 = await mkGroup('4-6');
+  /* Cascade rejection: BS-IT does not belong to E2E Computing. */
+  const cascade = await req('POST', '/api/academic/groups', {
+    ...ADM, body: { name: '9-9', department: g10.dept, programme: 'BS-IT', session: g10.session, semester: g10.semester, shift: g10.shift },
+  });
+  assert.equal(cascade.status, 400, 'programme of another department refused in the hierarchy');
+  const boot = await req('GET', '/api/bootstrap', ADM);
+  assert.ok(boot.json.academic.departments.some((d) => d.name === g10.dept), 'new department is a dropdown source immediately');
+  assert.ok(boot.json.academic.programmes.some((p) => p.name === g10.programme && p.department === g10.dept));
+
+  /* W2: catalogue subject with hours/type/programmes. THQ =
+     Translation of Holy Quran, a per-department catalogue record. */
+  const thq = await req('POST', '/api/subjects', {
+    ...ADM,
+    body: {
+      name: 'Translation of Holy Quran', department: g10.dept, code: 'THQ-201',
+      programmes: [g10.programme], creditHours: 2, theoryHours: 2, practicalHours: 0,
+      subjectType: 'Theory', typicalSemester: '2nd',
+    },
+  });
+  assert.equal(thq.status, 200, JSON.stringify(thq.json));
+  g10.subjectA = thq.json.subject;
+  assert.equal(g10.subjectA.creditHours, 2);
+  assert.equal(g10.subjectA.theoryHours, 2);
+  assert.equal(g10.subjectA.practicalHours, 0);
+  assert.equal(g10.subjectA.subjectType, 'Theory');
+  assert.deepEqual(g10.subjectA.programmes, [g10.programme]);
+  assert.equal(g10.subjectA.active, true);
+
+  /* W4: HOD (home department Information Technology) creates the
+     Thu–Sat subject DIRECTLY — no proposal, no approval queue, the
+     subject is active and usable at once. Teacher create is 403. */
+  const hodMade = await req('POST', '/api/admins', {
+    ...ADM, body: { name: 'HOD E2E', loginId: 'hod-e2e', department: 'Information Technology', password: 'HodE2E#1' },
+  });
+  assert.equal(hodMade.status, 200, JSON.stringify(hodMade.json));
+  const hodLogin = await req('POST', '/api/auth/admin-login', { body: { adminId: 'hod-e2e', password: 'HodE2E#1' } });
+  assert.equal(hodLogin.status, 200, JSON.stringify(hodLogin.json));
+  g10.hod = { token: hodLogin.json.token };
+  assert.equal((await req('POST', '/api/auth/change-password', {
+    ...g10.hod, body: { currentPassword: 'HodE2E#1', newPassword: 'HodE2E#2' },
+  })).status, 200, 'HOD forced password change clears the gate');
+  const lab = await req('POST', '/api/subjects', {
+    ...g10.hod,
+    body: {
+      name: 'E2E Programming Lab', department: g10.dept, code: 'E2EC-202',
+      programmes: [g10.programme], creditHours: 1, theoryHours: 0, practicalHours: 2,
+      subjectType: 'Practical', typicalSemester: '2nd',
+    },
+  });
+  assert.equal(lab.status, 200, `HOD creates a subject directly, college-wide: ${JSON.stringify(lab.json)}`);
+  g10.subjectB = lab.json.subject;
+  assert.equal(g10.subjectB.active, true, 'HOD-created subject is active immediately — no approval pending state');
+  assert.ok(!/pending/i.test(String(g10.subjectB.approvalStatus || '')), 'no approval-queue state on the subject');
+  assert.equal((await req('POST', '/api/subjects', { token: tokens.t101, body: { name: 'Teacher E2E Subject', department: g10.dept } })).status, 403,
+    'teacher subject-create refused (Register path)');
+  assert.equal((await req('POST', '/api/academic/subjects', { token: tokens.t101, body: { name: 'Teacher E2E Subject', department: g10.dept } })).status, 403,
+    'teacher subject-create refused (Academic Structure path)');
+});
+
+test('phase10g e2e W5+W3: offering + duplicate 409; subject semester aagey-peeche', async () => {
+  const ADM = { token: tokens.admin };
+  const offBody = (over = {}) => ({
+    ...g10Class(), groupId: g10.group1.id, subjectId: g10.subjectA.id,
+    academicYear: '2026-27', effectiveFrom: p4today(), effectiveTo: p4plus(60), ...over,
+  });
+
+  /* W5: offering for the chain class/group; exact duplicate 409;
+     cascade mismatch 400. */
+  const made = await req('POST', '/api/offerings', { ...ADM, body: offBody() });
+  assert.equal(made.status, 200, JSON.stringify(made.json));
+  g10.offeringA = made.json.offering;
+  assert.equal(g10.offeringA.subjectName, 'Translation of Holy Quran');
+  assert.equal(g10.offeringA.groupName, '1-3');
+  assert.match(g10.offeringA.classLabel, /BS-E2EC/);
+  const dup = await req('POST', '/api/offerings', { ...ADM, body: offBody() });
+  assert.equal(dup.status, 409, 'duplicate offering refused');
+  assert.match(dup.json.error, /already offered/);
+  assert.equal((await req('POST', '/api/offerings', { ...ADM, body: offBody({ department: 'Computer Science' }) })).status, 400,
+    'offering cascade mismatch refused');
+  const labOff = await req('POST', '/api/offerings', { ...g10.hod, body: offBody({ subjectId: g10.subjectB.id }) });
+  assert.equal(labOff.status, 200, `HOD offering for the HOD-created subject: ${JSON.stringify(labOff.json)}`);
+  g10.offeringB = labOff.json.offering;
+
+  /* W3 (aagey-peeche): the SAME THQ catalogue subject, offered in
+     1st and 3rd semester to the next batch — no new catalogue
+     record, and the 2022 batch's 2nd-semester offering untouched. */
+  for (const semester of ['1st', '3rd']) {
+    const r = await req('POST', '/api/offerings', {
+      ...ADM, body: offBody({ session: g10.nextSession, semester, groupId: null }),
+    });
+    assert.equal(r.status, 200, `THQ in ${semester} semester for the next batch: ${JSON.stringify(r.json)}`);
+    assert.equal(r.json.offering.subjectId, g10.subjectA.id, 'same catalogue subject');
+  }
+  const boot = await req('GET', '/api/bootstrap', ADM);
+  assert.equal(boot.json.subjects.filter((s) => s.name === 'Translation of Holy Quran').length, 1,
+    'one catalogue record serves every batch/semester');
+  const thqOfferings = await req('GET', `/api/offerings?subjectId=${g10.subjectA.id}`, ADM);
+  assert.deepEqual(thqOfferings.json.offerings.map((o) => `${o.session}/${o.semester}`).sort(),
+    ['2022-2026/2nd', '2029-2033/1st', '2029-2033/3rd'], 'three offerings, one subject');
+  const mainAgain = thqOfferings.json.offerings.find((o) => o.id === g10.offeringA.id);
+  assert.equal(mainAgain.semester, '2nd', 'old batch offering untouched');
+  assert.equal(mainAgain.status, 'Active');
+});
+
+test('phase10g e2e W6-W8: teacher profile, membership authorizes, HOD assigns college-wide', async () => {
+  const ADM = { token: tokens.admin };
+
+  /* W6: teacher created with profile fields; home department
+     Computer Science, memberships start as home only. */
+  const made = await req('POST', '/api/teachers', {
+    ...ADM,
+    body: {
+      name: 'E2E Teacher', teacherId: 'T-E2E1', department: 'Computer Science', shift: 'Evening',
+      password: 'E2ETeach#1', employeeId: 'EMP-E2E1', email: 'e2e.teacher@college.edu.pk',
+      phone: '0300-0000001', designation: 'Lecturer', qualification: 'MS Computer Science',
+      employmentStatus: 'Permanent',
+    },
+  });
+  assert.equal(made.status, 200, JSON.stringify(made.json));
+  assert.equal(made.json.teacher.designation, 'Lecturer');
+  assert.equal(made.json.teacher.qualification, 'MS Computer Science');
+  assert.equal(made.json.teacher.employmentStatus, 'Permanent');
+  assert.deepEqual(made.json.teacher.departmentMemberships, ['Computer Science'], 'memberships start as home department');
+  g10.teacherToken = await loginTeacher('T-E2E1', 'E2ETeach#1');
+  assert.equal((await req('POST', '/api/auth/change-password', {
+    token: g10.teacherToken, body: { currentPassword: 'E2ETeach#1', newPassword: 'E2ETeach#2' },
+  })).status, 200, 'teacher forced password change clears the gate');
+
+  /* W7+W8: the HOD (home: Information Technology) tries to assign
+     this Computer Science teacher to the E2E Computing class —
+     refused while he is not a member of that department; once the
+     membership is added the SAME college-wide HOD assignment
+     (Teacher → Subject → Class) succeeds. No department scoping
+     on the HOD at any point. */
+  const assignBody = { teacherId: 'T-E2E1', offeringId: g10.offeringA.id, startDate: p4today(), endDate: p4plus(60) };
+  const refused = await req('POST', '/api/teaching-assignments', { ...g10.hod, body: assignBody });
+  assert.equal(refused.status, 400, 'assignment refused before department membership');
+  assert.match(refused.json.error, /not a member of the E2E Computing department/);
+  const membered = await req('PUT', '/api/teachers/T-E2E1', { ...ADM, body: { departmentMemberships: [g10.dept] } });
+  assert.equal(membered.status, 200, JSON.stringify(membered.json));
+  assert.deepEqual(membered.json.teacher.departmentMemberships, ['Computer Science', g10.dept],
+    'multi-department membership recorded (home always kept)');
+  const assigned = await req('POST', '/api/teaching-assignments', { ...g10.hod, body: assignBody });
+  assert.equal(assigned.status, 200, `HOD assigns college-wide once membership exists: ${JSON.stringify(assigned.json)}`);
+  g10.assignmentA = assigned.json.assignment;
+  assert.equal(g10.assignmentA.teacherId, 'T-E2E1');
+  assert.equal(g10.assignmentA.subjectName, 'Translation of Holy Quran');
+  assert.equal(g10.assignmentA.department, g10.dept);
+  assert.equal(g10.assignmentA.groupName, '1-3');
+  const assignedB = await req('POST', '/api/teaching-assignments', {
+    ...g10.hod, body: { teacherId: 'T-E2E1', offeringId: g10.offeringB.id, startDate: p4today(), endDate: p4plus(60) },
+  });
+  assert.equal(assignedB.status, 200, JSON.stringify(assignedB.json));
+  g10.assignmentB = assignedB.json.assignment;
+  const mine = await req('GET', '/api/teaching-assignments/mine', { token: g10.teacherToken });
+  assert.deepEqual(mine.json.assignments.map((a) => a.id).sort(), [g10.assignmentA.id, g10.assignmentB.id].sort(),
+    'teacher My Assignments shows exactly his two assignments');
+});
+
+test('phase10g e2e W9-W12: timetable draft blocks + teacher/class/room conflicts', async () => {
+  const ADM = { token: tokens.admin };
+
+  /* Chain students: group 1-3 (boundary / defaulter / full) and
+     one group 4-6 student who must never enter the 1-3 roster. */
+  const mkStudent = async (name, roll, gc, group) => {
+    const r = await req('POST', '/api/students', {
+      ...ADM,
+      body: {
+        name, collegeRoll: roll, gcRoll: gc, phone: '0300-0000002', department: g10.dept,
+        program: g10.programme, semester: g10.semester, session: g10.session, shift: g10.shift,
+        groupId: group.id,
+      },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.student;
+  };
+  g10.boundary = await mkStudent('E2E Boundary Student', '880101', '8801', g10.group1);
+  g10.defaulter = await mkStudent('E2E Defaulter Student', '880102', '8802', g10.group1);
+  g10.full = await mkStudent('E2E Full Student', '880103', '8803', g10.group1);
+  g10.otherGroup = await mkStudent('E2E Other Group Student', '880104', '8804', g10.group2);
+  g10.boundaryToken = (await activateStudent('880101', '8801', 'Boundary#101')).token;
+  g10.otherGroupToken = (await activateStudent('880104', '8804', 'OtherGrp#104')).token;
+
+  /* W9: draft Mon–Wed block (THQ) + Thu–Sat block (Lab, Friday at
+     Friday timings). Every entry is a draft: generates nothing. */
+  const entry = (day, subject, offering, assignment, startTime, endTime) => ({
+    ...g10Class(), subject: subject.name, subjectId: subject.id, teacherId: 'T-E2E1',
+    day, period: 7, startTime, endTime, room: g10.room, groupId: g10.group1.id,
+    offeringId: offering.id, teachingAssignmentId: assignment.id,
+    lectureType: subject.subjectType, status: 'draft',
+    effectiveFrom: p4today(), effectiveTo: p4plus(40),
+  });
+  g10.drafts = [];
+  for (const day of ['Monday', 'Tuesday', 'Wednesday']) {
+    const r = await req('POST', '/api/timetable', { ...g10.hod, body: entry(day, g10.subjectA, g10.offeringA, g10.assignmentA, '13:30', '14:20') });
+    assert.equal(r.status, 200, `${day} draft: ${JSON.stringify(r.json)}`);
+    assert.equal(r.json.entry.status, 'draft');
+    assert.equal(r.json.generation.created, 0, 'draft generates no lectures');
+    g10.drafts.push(r.json.entry);
+  }
+  for (const [day, start, end] of [['Thursday', '13:30', '14:20'], ['Friday', '13:20', '14:00'], ['Saturday', '13:30', '14:20']]) {
+    const r = await req('POST', '/api/timetable', { ...g10.hod, body: entry(day, g10.subjectB, g10.offeringB, g10.assignmentB, start, end) });
+    assert.equal(r.status, 200, `${day} draft: ${JSON.stringify(r.json)}`);
+    assert.equal(r.json.entry.status, 'draft');
+    assert.equal(r.json.generation.created, 0, 'draft generates no lectures');
+    g10.drafts.push(r.json.entry);
+  }
+  const adminList = await req('GET', '/api/timetable', ADM);
+  assert.equal(adminList.json.draftCount, 6, 'admin/HOD see the six drafts');
+  /* Draft invisibility (asserted again at publish in W13). */
+  const teacherMine = await req('GET', '/api/timetable/mine', { token: g10.teacherToken });
+  assert.equal(teacherMine.json.timetable.length, 0, 'teacher cannot see drafts');
+  const studentMine = await req('GET', '/api/timetable/mine', { token: g10.boundaryToken });
+  assert.equal(studentMine.json.timetable.length, 0, 'student cannot see drafts');
+
+  /* W10: teacher double-booking — same teacher, overlapping Monday
+     slot, a different class/room. */
+  const otherClass = {
+    department: 'Computer Science', programme: 'BS-CS', session: '2023-2027', semester: '5th',
+    shift: 'Evening', subject: 'Operating Systems', day: 'Monday',
+    startTime: '13:45', endTime: '14:35', effectiveFrom: p4today(), effectiveTo: p4plus(40), status: 'draft',
+  };
+  const tClash = await req('POST', '/api/timetable', { ...ADM, body: { ...otherClass, teacherId: 'T-E2E1', room: 'E2E-OTHER' } });
+  assert.equal(tClash.status, 409, 'teacher double-booking refused');
+  assert.match(tClash.json.error, /Teacher conflict/);
+
+  /* W11: class/group double-booking — same class+group, other
+     teacher/subject/room; and a whole-class entry overlapping the
+     group entry. */
+  const cClash = await req('POST', '/api/timetable', {
+    ...ADM,
+    body: {
+      ...g10Class(), subject: g10.subjectB.name, subjectId: g10.subjectB.id, teacherId: 'T-103',
+      day: 'Monday', startTime: '13:45', endTime: '14:35', room: 'E2E-OTHER2',
+      groupId: g10.group1.id, status: 'draft', effectiveFrom: p4today(), effectiveTo: p4plus(40),
+    },
+  });
+  assert.equal(cClash.status, 409, 'class/group double-booking refused');
+  assert.match(cClash.json.error, /Class conflict/);
+  const wholeClash = await req('POST', '/api/timetable', {
+    ...ADM,
+    body: {
+      ...g10Class(), subject: g10.subjectB.name, subjectId: g10.subjectB.id, teacherId: 'T-102',
+      day: 'Monday', startTime: '13:45', endTime: '14:35', room: 'E2E-OTHER3',
+      status: 'draft', effectiveFrom: p4today(), effectiveTo: p4plus(40),
+    },
+  });
+  assert.equal(wholeClash.status, 409, 'whole-class entry overlapping a group entry refused');
+  assert.match(wholeClash.json.error, /Class conflict/);
+
+  /* W12: room double-booking — different class/teacher, same room,
+     overlapping Monday slot. */
+  const rClash = await req('POST', '/api/timetable', { ...ADM, body: { ...otherClass, teacherId: 'T-102', room: g10.room } });
+  assert.equal(rClash.status, 409, 'room double-booking refused');
+  assert.match(rClash.json.error, /Room conflict/);
+  const after = await req('GET', '/api/timetable', ADM);
+  assert.equal(after.json.draftCount, 6, 'conflict probes created nothing');
+});
+
+test('phase10g e2e W13-W14: publish generates + notifies; Friday timings; day-block scope', async () => {
+  const ADM = { token: tokens.admin };
+
+  /* W13: the HOD publishes (college-wide). Lectures generate, the
+     teacher is notified once, publication + audit are recorded,
+     and what was invisible as draft is now visible. */
+  const pub = await req('POST', '/api/timetable/publish', { ...g10.hod, body: { ids: g10.drafts.map((e) => e.id) } });
+  assert.equal(pub.status, 200, JSON.stringify(pub.json));
+  assert.equal(pub.json.published, 6, 'all six drafts published');
+  assert.ok(pub.json.publication.id.startsWith('PUB-'), 'publication record id');
+  assert.ok(pub.json.generation.created > 0, 'publish generates lectures');
+  const list = await req('GET', '/api/timetable', ADM);
+  assert.equal(list.json.draftCount, 0, 'no drafts remain');
+  const notifs = await req('GET', '/api/notifications?limit=50', { token: g10.teacherToken });
+  assert.ok(notifs.json.notifications.some((n) => n.type === 'timetable-published'), 'teacher notified on publish');
+  const teacherMine = await req('GET', '/api/timetable/mine', { token: g10.teacherToken });
+  assert.equal(teacherMine.json.timetable.length, 6, 'teacher now sees his published entries');
+  const audit = await req('GET', '/api/audit?limit=300', ADM);
+  assert.ok(audit.json.audit.some((a) => a.type === 'timetable-publish'), 'publish audit-logged');
+
+  /* W14: Friday lectures carry Friday timings (13:20–14:00); the
+     Mon–Wed block generates ONLY Mon–Wed at standard timings; the
+     Thu–Sat block never lands on Mon–Wed. */
+  const mine = await req('GET', '/api/lectures/mine?teacherId=T-E2E1&all=1', ADM);
+  const entryIds = new Set(g10.drafts.map((e) => e.id));
+  const gen = mine.json.lectures.filter((l) => entryIds.has(l.timetableId));
+  assert.ok(gen.length >= 6, `lectures generated across the blocks (${gen.length})`);
+  const dayName = (d) => ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date(`${d}T12:00:00Z`).getUTCDay()];
+  const friEntry = g10.drafts.find((e) => e.day === 'Friday');
+  const friLecs = gen.filter((l) => l.timetableId === friEntry.id);
+  assert.ok(friLecs.length > 0, 'Friday lectures generated');
+  assert.ok(friLecs.every((l) => dayName(l.date) === 'Friday' && l.startTime === '13:20' && l.endTime === '14:00'),
+    'Friday lectures carry Friday timings on Fridays only');
+  const monWedIds = new Set(g10.drafts.filter((e) => ['Monday', 'Tuesday', 'Wednesday'].includes(e.day)).map((e) => e.id));
+  const monWedLecs = gen.filter((l) => monWedIds.has(l.timetableId));
+  assert.ok(monWedLecs.length > 0);
+  assert.ok(monWedLecs.every((l) => ['Monday', 'Tuesday', 'Wednesday'].includes(dayName(l.date))
+    && l.startTime === '13:30' && l.endTime === '14:20' && l.subject === 'Translation of Holy Quran'),
+  'Mon–Wed block generates only Mon–Wed at standard Evening timings');
+  const thuSatIds = new Set(g10.drafts.filter((e) => ['Thursday', 'Friday', 'Saturday'].includes(e.day)).map((e) => e.id));
+  assert.ok(gen.filter((l) => thuSatIds.has(l.timetableId))
+    .every((l) => ['Thursday', 'Friday', 'Saturday'].includes(dayName(l.date)) && l.subject === 'E2E Programming Lab'),
+  'Thu–Sat block generates only Thu–Sat with the second subject');
+  g10.lectures = gen.slice().sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`));
+});
+
+test('phase10g e2e W15-W17: open + QR/manual marking, duplicate scan, 75% boundary', async () => {
+  const ADM = { token: tokens.admin };
+  const TT = { token: g10.teacherToken };
+  const first4 = g10.lectures.slice(0, 4);
+  assert.equal(first4.length, 4, 'four generated lectures to hold');
+  /* Attendance pattern over the 4 held lectures:
+     boundary 3 Present + 1 Absent = exactly 75% (NOT a defaulter),
+     defaulter 2 + 2 = 50%, full 4 + 0 = 100%. */
+  const pattern = [
+    { boundary: 'Present', defaulter: 'Present', full: 'Present' },
+    { boundary: 'Present', defaulter: 'Present', full: 'Present' },
+    { boundary: 'Present', defaulter: 'Absent', full: 'Present' },
+    { boundary: 'Absent', defaulter: 'Absent', full: 'Present' },
+  ];
+
+  for (let i = 0; i < 4; i++) {
+    const lec = first4[i];
+    /* W15: the assigned teacher opens his own lecture; the roster
+       is the exact group 1-3 (group 4-6 student absent); another
+       teacher is refused the roster. */
+    const opened = await req('POST', `/api/lectures/${lec.id}/open`, TT);
+    assert.equal(opened.status, 200, `open lecture ${i + 1}: ${JSON.stringify(opened.json)}`);
+    assert.equal(opened.json.lecture.status, 'Open');
+    const roster = await req('POST', '/api/lectures/roster', { ...TT, body: { lectureId: lec.id } });
+    assert.equal(roster.status, 200, JSON.stringify(roster.json));
+    assert.deepEqual(roster.json.roster.map((r) => r.id).sort(),
+      [g10.boundary.id, g10.defaulter.id, g10.full.id].sort(), 'exact group 1-3 roster');
+    assert.equal((await req('POST', '/api/lectures/roster', { token: tokens.t102, body: { lectureId: lec.id } })).status, 403,
+      'unassigned teacher refused the roster');
+    if (i === 0) {
+      /* QR scan (roll-only) marks the boundary student; a scan of
+         the other group's card is refused by scope. */
+      const scan = await req('POST', '/api/attendance/scan', { ...TT, body: { lectureId: lec.id, roll: '880101' } });
+      assert.equal(scan.status, 200, JSON.stringify(scan.json));
+      assert.ok(!scan.json.alreadyMarked, 'first scan marks');
+      assert.equal(scan.json.record.method, 'QR');
+      /* W16: duplicate scan prevented — alreadyMarked, same record. */
+      const again = await req('POST', '/api/attendance/scan', { ...TT, body: { lectureId: lec.id, roll: '880101' } });
+      assert.equal(again.status, 200);
+      assert.equal(again.json.alreadyMarked, true, 'second scan reports already marked');
+      assert.equal(again.json.record.id, scan.json.record.id, 'no duplicate record created');
+      const wrongGroup = await req('POST', '/api/attendance/scan', { ...TT, body: { lectureId: lec.id, roll: '880104' } });
+      assert.equal(wrongGroup.status, 400, 'other-group student scan refused');
+    }
+    /* Manual marking for the rest of the pattern. */
+    for (const key of ['boundary', 'defaulter', 'full']) {
+      if (i === 0 && key === 'boundary') continue; // already QR-scanned Present
+      const mark = await req('POST', '/api/attendance/mark', {
+        ...TT, body: { lectureId: lec.id, studentId: g10[key].id, status: pattern[i][key] },
+      });
+      assert.equal(mark.status, 200, `mark ${key} lecture ${i + 1}: ${JSON.stringify(mark.json)}`);
+      assert.equal(mark.json.record.method, 'Manual');
+    }
+    const closed = await req('POST', `/api/lectures/${lec.id}/close`, { ...TT, body: {} });
+    assert.equal(closed.status, 200, `close lecture ${i + 1}: ${JSON.stringify(closed.json)}`);
+  }
+
+  /* W16 (record-level): exactly one detailed row for the scanned
+     student in lecture 1, and 12 rows across the chain class. */
+  const q = await req('GET', `/api/reports/query?department=${encodeURIComponent(g10.dept)}`, ADM);
+  assert.equal(q.status, 200);
+  assert.equal(q.json.lectures.length, 12, '3 students x 4 held lectures, no duplicate scan row');
+  assert.equal(q.json.lectures.filter((r) => r.lectureId === first4[0].id && r.collegeRoll === '880101').length, 1);
+
+  /* W17: percentages + defaulter boundary on every surface. */
+  const byRoll = Object.fromEntries(q.json.summary.map((s) => [s.collegeRoll, s]));
+  assert.deepEqual(
+    ['880101', '880102', '880103'].map((r) => [byRoll[r].eligible, byRoll[r].attended, byRoll[r].percentage]),
+    [[4, 3, 75], [4, 2, 50], [4, 4, 100]], 'report percentages exact');
+  const defs = await req('GET', `/api/reports/defaulters?department=${encodeURIComponent(g10.dept)}`, ADM);
+  assert.equal(defs.json.threshold, 75);
+  const defRolls = defs.json.defaulters.map((d) => d.student.collegeRoll);
+  assert.ok(defRolls.includes('880102'), '50% student is a defaulter');
+  assert.ok(!defRolls.includes('880101'), 'exactly 75% is NOT a defaulter');
+  assert.ok(!defRolls.includes('880103'), '100% student is not a defaulter');
+  const dash = await req('GET', '/api/dashboard/class-attendance', ADM);
+  const cls = dash.json.classes.find((c) => c.department === g10.dept && c.group === '1-3');
+  assert.ok(cls, 'dashboard carries the chain class group row');
+  assert.equal(cls.students, 3);
+  assert.equal(cls.eligible, 12);
+  assert.equal(cls.attended, 9);
+  assert.equal(cls.percentage, 75);
+  assert.equal(cls.defaulters, 1, 'dashboard defaulter count honours the 75% boundary');
+  assert.equal(cls.subjects.reduce((a, s) => a + s.eligible, 0), 12, 'subject-wise rows reconcile');
+});
+
+test('phase10g e2e W18-W19: student My Subjects/My Timetable own-only; reports + export', async () => {
+  const ADM = { token: tokens.admin };
+
+  /* W18: group 1-3 student sees exactly his two offerings (with
+     teacher name) and six published entries; the group 4-6
+     student sees neither; next-batch offerings stay invisible. */
+  const mySubjects = await req('GET', '/api/offerings', { token: g10.boundaryToken });
+  assert.deepEqual(mySubjects.json.offerings.map((o) => o.id).sort(),
+    [g10.offeringA.id, g10.offeringB.id].sort(), 'My Subjects = own class/group offerings only');
+  assert.ok(mySubjects.json.offerings.every((o) => o.teachers.some((t) => t.teacherName === 'E2E Teacher')),
+    'teacher name rides each offering');
+  const myTimetable = await req('GET', '/api/timetable/mine', { token: g10.boundaryToken });
+  assert.equal(myTimetable.json.timetable.length, 6, 'My Timetable = own published entries');
+  assert.ok(myTimetable.json.timetable.every((e) => e.groupId === g10.group1.id), 'own group only');
+  assert.deepEqual(myTimetable.json.timetable.map((e) => e.day),
+    ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'], 'day-ordered Mon–Sat');
+  const otherSubjects = await req('GET', '/api/offerings', { token: g10.otherGroupToken });
+  assert.equal(otherSubjects.json.offerings.length, 0, 'other-group student sees no group 1-3 subjects');
+  const otherTimetable = await req('GET', '/api/timetable/mine', { token: g10.otherGroupToken });
+  assert.equal(otherTimetable.json.timetable.length, 0, 'other-group student sees no group 1-3 timetable');
+  const ownSummary = await req('GET', `/api/student/${g10.boundary.id}/summary`, { token: g10.boundaryToken });
+  assert.equal(ownSummary.status, 200);
+  assert.equal(ownSummary.json.overall.percentage, 75, 'student sees his own exact 75%');
+  assert.equal(ownSummary.json.overall.total, 4);
+  assert.equal(ownSummary.json.overall.attended, 3);
+
+  /* W19: reports + export reflect the chain end to end. */
+  const filters = `department=${encodeURIComponent(g10.dept)}`;
+  const preview = await req('GET', `/api/exports/preview?type=detailed&${filters}`, ADM);
+  assert.equal(preview.status, 200, JSON.stringify(preview.json));
+  assert.equal(preview.json.count, 12, 'detailed export count matches the chain');
+  const sumPreview = await req('GET', `/api/exports/preview?type=summary&${filters}`, ADM);
+  assert.equal(sumPreview.json.count, 3, 'summary export covers the three group students');
+  const dl = await req('GET', `/api/exports/download?type=summary&format=csv&${filters}`, ADM);
+  assert.equal(dl.status, 200);
+  for (const [roll, pct] of [['880101', '75'], ['880102', '50'], ['880103', '100']]) {
+    const line = dl.text.split('\n').find((l) => l.includes(roll));
+    assert.ok(line, `export carries ${roll}`);
+    assert.ok(new RegExp(`,${pct}\\r?$`).test(line.trim()), `export percentage for ${roll} is ${pct}: ${line}`);
+  }
+  const audit = await req('GET', '/api/audit?limit=500', ADM);
+  for (const type of ['offering-create', 'teaching-assignment-create', 'timetable-create', 'timetable-publish', 'lecture-open']) {
+    assert.ok(audit.json.audit.some((a) => a.type === type), `audit trail carries ${type}`);
+  }
+  await resetAll();
+});
+
+/* Phase 10G role access matrix: Super Admin / HOD / Teacher /
+   Student x key routes. Design: HOD = admin-level everywhere
+   EXCEPT HOD-account management (Super-Admin-only, DP-1 final);
+   teacher assigned-only; student own-only. Allow cells that write
+   use per-actor payloads so an allow is proven by a real 200, not
+   by a validation error. */
+test('phase10g role matrix: super admin / HOD / teacher / student x key routes', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  await req('POST', '/api/admins', { ...ADM, body: { name: 'HOD Matrix', loginId: 'hod-matrix', department: 'Information Technology', password: 'HodMatrix#1' } });
+  const hodLogin = await req('POST', '/api/auth/admin-login', { body: { adminId: 'hod-matrix', password: 'HodMatrix#1' } });
+  const hod = { token: hodLogin.json.token };
+  await req('POST', '/api/auth/change-password', { ...hod, body: { currentPassword: 'HodMatrix#1', newPassword: 'HodMatrix#2' } });
+  const actors = {
+    superAdmin: ADM, hod, teacher: { token: tokens.t101 }, student: { token: tokens.student },
+  };
+  const failures = [];
+  const check = async (label, actorName, method, path, body, expected) => {
+    const r = await req(method, path, { ...actors[actorName], body });
+    if (r.status !== expected) failures.push(`${label} [${actorName}] expected ${expected}, got ${r.status}: ${JSON.stringify(r.json)}`);
+    return r;
+  };
+  const ALL = ['superAdmin', 'hod', 'teacher', 'student'];
+  const ADMIN_LEVEL = { superAdmin: 200, hod: 200, teacher: 403, student: 403 };
+
+  /* Academic write. */
+  for (const a of ALL) {
+    await check('academic write', a, 'POST', '/api/academic/departments', { name: `Matrix Dept ${a}` }, ADMIN_LEVEL[a]);
+  }
+  /* Subject create. */
+  for (const a of ALL) {
+    await check('subject create', a, 'POST', '/api/subjects', { name: `Matrix Subject ${a}`, department: 'Information Technology' }, ADMIN_LEVEL[a]);
+  }
+  /* Offering write (distinct scopes so admin-level allows are real). */
+  const offAdmin = await check('offering write', 'superAdmin', 'POST', '/api/offerings', OFF_BASE, 200);
+  const offHod = await check('offering write', 'hod', 'POST', '/api/offerings', { ...OFF_BASE, subjectId: 'SUB-2' }, 200);
+  await check('offering write', 'teacher', 'POST', '/api/offerings', { ...OFF_BASE, subjectId: 'SUB-3' }, 403);
+  await check('offering write', 'student', 'POST', '/api/offerings', { ...OFF_BASE, subjectId: 'SUB-3', semester: '5th' }, 403);
+  /* Assignment write. */
+  await check('assignment write', 'superAdmin', 'POST', '/api/teaching-assignments',
+    { teacherId: 'T-101', offeringId: offAdmin.json.offering.id }, 200);
+  await check('assignment write', 'hod', 'POST', '/api/teaching-assignments',
+    { teacherId: 'T-103', offeringId: offHod.json.offering.id }, 200);
+  await check('assignment write', 'teacher', 'POST', '/api/teaching-assignments',
+    { teacherId: 'T-101', offeringId: offHod.json.offering.id }, 403);
+  await check('assignment write', 'student', 'POST', '/api/teaching-assignments',
+    { teacherId: 'T-101', offeringId: offHod.json.offering.id }, 403);
+  /* Timetable publish: admin-level actors publish a real draft each. */
+  const draftFor = async (day) => {
+    const r = await req('POST', '/api/timetable', {
+      ...ADM, body: { ...TT_BASE(), day, startTime: '09:00', endTime: '10:00', room: `Matrix ${day}`, status: 'draft' },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.entry.id;
+  };
+  await check('timetable publish', 'superAdmin', 'POST', '/api/timetable/publish', { ids: [await draftFor('Monday')] }, 200);
+  await check('timetable publish', 'hod', 'POST', '/api/timetable/publish', { ids: [await draftFor('Tuesday')] }, 200);
+  await check('timetable publish', 'teacher', 'POST', '/api/timetable/publish', {}, 403);
+  await check('timetable publish', 'student', 'POST', '/api/timetable/publish', {}, 403);
+  /* Teacher-attendance mark (HOD marks teachers; teachers/students cannot). */
+  await check('teacher-attendance mark', 'superAdmin', 'POST', '/api/teacher-attendance',
+    { date: p4today(), marks: [{ teacherId: 'T-101', status: 'Present' }] }, 200);
+  await check('teacher-attendance mark', 'hod', 'POST', '/api/teacher-attendance',
+    { date: p4today(), marks: [{ teacherId: 'T-102', status: 'Present' }] }, 200);
+  await check('teacher-attendance mark', 'teacher', 'POST', '/api/teacher-attendance',
+    { date: p4today(), marks: [{ teacherId: 'T-101', status: 'Present' }] }, 403);
+  await check('teacher-attendance mark', 'student', 'POST', '/api/teacher-attendance',
+    { date: p4today(), marks: [{ teacherId: 'T-101', status: 'Present' }] }, 403);
+  /* Audit export. */
+  for (const a of ALL) await check('audit export', a, 'GET', '/api/audit/export', undefined, ADMIN_LEVEL[a]);
+  /* Dashboard home: staff yes, student no. */
+  for (const a of ALL) {
+    await check('dashboard/home', a, 'GET', '/api/dashboard/home', undefined, a === 'student' ? 403 : 200);
+  }
+  /* Offerings read: everyone, scoped (student own class only). */
+  const offeringReads = {};
+  for (const a of ALL) offeringReads[a] = await check('offerings read', a, 'GET', '/api/offerings', undefined, 200);
+  assert.ok(offeringReads.student.json.offerings.every((o) => o.department === 'Information Technology'
+    && o.programme === 'BS-IT' && o.session === '2023-2027' && o.semester === '7th' && o.shift === 'Evening'),
+  'student offerings read is own-class only');
+  /* My timetable: everyone, scoped (teacher own entries only). */
+  const mineReads = {};
+  for (const a of ALL) mineReads[a] = await check('my timetable', a, 'GET', '/api/timetable/mine', undefined, 200);
+  assert.ok(mineReads.teacher.json.timetable.every((e) => e.teacherId === 'T-101'),
+    'teacher My Timetable is own entries only');
+  assert.ok(mineReads.student.json.timetable.every((e) => e.department === 'Information Technology'
+    && e.programme === 'BS-IT' && e.session === '2023-2027' && e.shift === 'Evening'),
+  'student My Timetable is own class only');
+  /* HOD-account management: Super Admin ONLY (the one HOD limit). */
+  for (const a of ALL) {
+    await check('HOD management list', a, 'GET', '/api/admins', undefined, a === 'superAdmin' ? 200 : 403);
+  }
+  await check('HOD management create', 'hod', 'POST', '/api/admins',
+    { name: 'HOD By HOD', loginId: 'hod-by-hod', department: 'Information Technology', password: 'HodByHod#1' }, 403);
+  /* Assigned-only / own-only spot checks behind the matrix. */
+  const teacherMine = await req('GET', '/api/teaching-assignments/mine', actors.teacher);
+  assert.ok(teacherMine.json.assignments.every((x) => x.teacherId === 'T-101'), 'teacher assignments are own only');
+  assert.equal((await req('GET', '/api/teaching-assignments/mine', actors.student)).status, 403,
+    'student has no teaching assignments');
+  assert.equal((await req('GET', '/api/student/ST-2/summary', actors.student)).status, 403,
+    'student cannot read another student summary');
+
+  assert.deepEqual(failures, [], `role matrix failures:\n${failures.join('\n')}`);
+  await resetAll();
+});
