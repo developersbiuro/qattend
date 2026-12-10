@@ -124,10 +124,10 @@ export function Hero({ heading, showReports, goTo }) {
         </svg>
       </div>
       <div className="hero-cap" aria-hidden="true">{I.cap(120)}</div>
-      {/* Owner's instruction: RollSync mark as a large, subtle
-          watermark (MALAC silver style) — mark from the owner's
-          light artwork, FULLY inside the hero bounds (kata hua
-          nahi — no bleeding off any edge), behind the text. */}
+      {/* Owner's instruction: RollSync mark watermark on the LEFT
+          side of the hero, clearly visible, FULLY inside the hero
+          bounds (kata hua nahi), behind the text. Shared Hero =
+          Admin/HOD, Teacher and Student dashboards all carry it. */}
       <img className="hero-watermark" src={ROLLSYNC_MARK_LIGHT} alt="" aria-hidden="true" />
     </div>
   );

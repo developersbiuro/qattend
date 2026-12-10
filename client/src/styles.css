@@ -339,13 +339,14 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
 .hero-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .hero-swoosh { position: absolute; top: 0; left: -58px; height: 100%; width: 118px; }
 .hero-cap { position: absolute; left: 24px; bottom: -34px; color: rgba(255, 255, 255, .07); z-index: 1; pointer-events: none; }
-/* Phase 10B hero watermark: large light RollSync mark, right side,
-   fully inside the hero (never cropped), very low opacity so the
-   heading/tagline/button stay dominant. */
+/* Owner (10C): hero watermark on the LEFT side, clearly visible
+   (the old right-side .12 sat over the college photo and could not
+   be seen). Full mark inside the hero, behind the text (z-index 1
+   under .hero-txt z-index 2), opacity .40 on navy. */
 .hero-watermark {
-  position: absolute; right: 20px; top: 50%; transform: translateY(-50%);
-  width: 252px; height: auto; max-height: calc(100% - 24px); object-fit: contain;
-  opacity: .12; z-index: 1; pointer-events: none; user-select: none;
+  position: absolute; left: 14px; top: 50%; transform: translateY(-50%);
+  width: 260px; height: auto; max-height: calc(100% - 16px); object-fit: contain;
+  opacity: .40; z-index: 1; pointer-events: none; user-select: none;
 }
 .clockcard {
   background: #fff; border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow);
@@ -469,7 +470,7 @@ svg.chart { width: 100%; height: auto; display: block; }
   .hero-txt { max-width: 100%; padding: 22px; }
   .hero-media { display: none; }
   .hero-txt h1 { font-size: 27px; }
-  .hero-watermark { width: 148px; right: 10px; opacity: .08; }
+  .hero-watermark { width: 170px; left: 8px; right: auto; opacity: .34; }
   .qa-tiles { grid-template-columns: repeat(2, 1fr); }
   .page { padding: 6px 14px 40px; }
   .topbar2 { padding: 11px 14px; }
