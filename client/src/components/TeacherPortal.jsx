@@ -4,6 +4,7 @@ import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
+import { NewsSection, LatestNews } from './News.jsx';
 import {
   I, HeroRow, StatCard, AttendanceChart, QuickActions, TodayLectures, RecentActivity,
   fetchDailySeries, weekDates, monthDates, todayLocal, lectureProgress, relDay,
@@ -227,6 +228,7 @@ export function Dashboard({ data, teacher = null, goTo }) {
         <TodayLectures lectures={lectureRows} onViewAll={() => goTo && goTo('lectures')} />
         <RecentActivity items={activity} onViewAll={() => goTo && goTo(isAdmin ? 'settings' : 'leaves')} />
       </div>
+      <LatestNews goTo={goTo} />
 
       <div className="card">
         <h3>College Overview</h3>
@@ -1911,6 +1913,7 @@ export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard
       {tab === 'scanner' && <Scanner data={data} teacher={teacher} />}
       {tab === 'lectures' && <LecturesView teacher={teacher} data={data} />}
       {tab === 'subjects' && <MySubjects teacher={teacher} data={data} />}
+      {tab === 'news' && <NewsSection />}
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName={teacher.name} data={data} />}
       {tab === 'account' && <MyAccount teacher={teacher} />}

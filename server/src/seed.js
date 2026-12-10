@@ -366,8 +366,11 @@ function buildSeed() {
     /* Phase 8 (Part 2): HOD password-reset requests awaiting the
        Super Admin's approval (Addendum 1). */
     adminResetRequests: [],
+    /* News section: college notices/events published by Admin/HOD.
+       Starts EMPTY — no fake news is seeded. */
+    news: [],
     settings: { defaulterThreshold: 75, lateCountsAsAttended: true, excludeApprovedLeave: true, whatsappAlertsEnabled: false, whatsappShortageTemplate: 'rollsync_attendance_shortage', whatsappWarningTemplate: 'rollsync_attendance_warning' },
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0, adminResetRequest: 0 },
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0, adminResetRequest: 0, news: 0 },
   };
 }
 

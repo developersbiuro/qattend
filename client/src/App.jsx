@@ -24,6 +24,7 @@ const NAV = {
     { id: 'timetable', tab: 'timetable', label: 'Timetable', icon: 'calendar' },
     { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
     { id: 'leaves', tab: 'leaves', label: 'Leave Requests', icon: 'send' },
+    { id: 'news', tab: 'news', label: 'News', icon: 'news' },
     { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
     { id: 'settings', tab: 'settings', label: 'Settings', icon: 'sliders' },
   ],
@@ -35,6 +36,7 @@ const NAV = {
     { id: 'lectures', tab: 'lectures', label: 'My Lectures', icon: 'clock' },
     { id: 'subjects', tab: 'subjects', label: 'My Subjects', icon: 'book' },
     { id: 'leaves', tab: 'leaves', label: 'Leaves', icon: 'send' },
+    { id: 'news', tab: 'news', label: 'News', icon: 'news' },
     { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
     { id: 'account', tab: 'account', label: 'My Account', icon: 'key' },
   ],
@@ -44,6 +46,7 @@ const NAV = {
     { id: 'attendance', tab: 'attendance', label: 'My Attendance', icon: 'list' },
     { id: 'apply', tab: 'apply', label: 'Apply Leave', icon: 'file' },
     { id: 'myleaves', tab: 'leaves', label: 'My Leaves', icon: 'send' },
+    { id: 'news', tab: 'news', label: 'News', icon: 'news' },
     { id: 'profile', tab: 'profile', label: 'Profile', icon: 'key' },
   ],
 };
@@ -130,6 +133,7 @@ export default function App() {
     const t = String(n.type || '');
     if (t.startsWith('leave') || t === 'attendance-dispute') goTo('leaves');
     else if (t === 'lecture-generated') goTo('lectures');
+    else if (t === 'news') goTo('news');
     else if ((t === 'attendance-corrected' || t === 'dispute-decided' || t === 'low-attendance') && session.type === 'student') goTo('attendance');
   }
 

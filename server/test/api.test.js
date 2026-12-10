@@ -3500,3 +3500,223 @@ test('phase9a backup status: failure notifies admins + shows in storage; success
   assert.ok(trail2.json.audit.length >= 1, 'backup completion is audit-logged');
   await resetAll();
 });
+
+test('news: admin CRUD, audience visibility, pinning, archive/expiry, validation, audit', async () => {
+  await resetAll();
+  const store = require('../src/store');
+  // Starts empty for everyone — no seeded/fake news.
+  for (const t of [tokens.admin, tokens.t101, tokens.student]) {
+    const r = await req('GET', '/api/news', { token: t });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.news, [], 'news starts empty');
+  }
+  // Only Admin/HOD may write.
+  const draft = { title: 'X', body: 'Y', category: 'Notice', audience: 'All' };
+  assert.equal((await req('POST', '/api/news', { token: tokens.t101, body: draft })).status, 403, 'teacher create refused');
+  assert.equal((await req('POST', '/api/news', { token: tokens.student, body: draft })).status, 403, 'student create refused');
+  // Validation.
+  assert.equal((await req('POST', '/api/news', { token: tokens.admin, body: { body: 'Y' } })).status, 400, 'title required');
+  assert.equal((await req('POST', '/api/news', { token: tokens.admin, body: { title: 'X' } })).status, 400, 'body required');
+  assert.equal((await req('POST', '/api/news', { token: tokens.admin, body: { ...draft, category: 'Sports' } })).status, 400, 'bad category');
+  assert.equal((await req('POST', '/api/news', { token: tokens.admin, body: { ...draft, audience: 'Parents' } })).status, 400, 'bad audience');
+  assert.equal((await req('POST', '/api/news', { token: tokens.admin, body: { ...draft, expiresAt: '2020-01-01' } })).status, 400, 'past expiry refused');
+
+  const mk = async (body) => {
+    const r = await req('POST', '/api/news', { token: tokens.admin, body });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.news;
+  };
+  const secretBody = 'DISTINCTIVE-BODY-TEXT-12345';
+  const forStudents = await mk({ title: 'Students Notice', body: secretBody, category: 'Notice', audience: 'Students', pinned: true });
+  const forTeachers = await mk({ title: 'Teachers Notice', body: 'staff room', category: 'General', audience: 'Teachers' });
+  const forStaff = await mk({ title: 'Staff Internal', body: 'internal', category: 'General', audience: 'Staff' });
+  const forAll = await mk({ title: 'College Holiday', body: 'closed', category: 'Holiday', audience: 'All' });
+  assert.equal(forStudents.authorRole, 'superadmin');
+  assert.equal(forStudents.archived, false);
+
+  const titles = (r) => r.json.news.map((n) => n.title);
+  const studentView = await req('GET', '/api/news', { token: tokens.student });
+  assert.deepEqual(titles(studentView).sort(), ['College Holiday', 'Students Notice'], 'student sees Students + All only');
+  assert.equal(studentView.json.news[0].title, 'Students Notice', 'pinned item first');
+  const teacherView = await req('GET', '/api/news', { token: tokens.t101 });
+  assert.deepEqual(titles(teacherView).sort(), ['College Holiday', 'Staff Internal', 'Teachers Notice'], 'teacher sees Teachers + Staff + All');
+  const adminView = await req('GET', '/api/news', { token: tokens.admin });
+  assert.equal(adminView.json.news.length, 4, 'admin sees everything');
+
+  // Edit: works, audited, and does NOT re-notify.
+  const notifCount = () => (store.getDB().notifications || []).filter((n) => n.type === 'news' && n.relatedId === forAll.id).length;
+  const beforeEdit = notifCount();
+  assert.ok(beforeEdit > 0, 'publish notified');
+  const edited = await req('PUT', `/api/news/${forAll.id}`, { token: tokens.admin, body: { title: 'College Holiday (Updated)' } });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.json.news.title, 'College Holiday (Updated)');
+  assert.equal(notifCount(), beforeEdit, 'editing must not re-notify');
+  assert.equal((await req('PUT', `/api/news/${forAll.id}`, { token: tokens.t101, body: { title: 'Nope' } })).status, 403, 'teacher edit refused');
+  assert.equal((await req('PUT', '/api/news/NEWS-9999', { token: tokens.admin, body: { title: 'Nope' } })).status, 404);
+
+  // Archive hides from readers, admin still sees it flagged; unarchive restores.
+  assert.equal((await req('POST', `/api/news/${forStudents.id}/archive`, { token: tokens.student, body: {} })).status, 403);
+  assert.equal((await req('POST', `/api/news/${forStudents.id}/archive`, { token: tokens.admin, body: {} })).status, 200);
+  assert.ok(!titles(await req('GET', '/api/news', { token: tokens.student })).includes('Students Notice'), 'archived hidden from student');
+  const adminArchived = (await req('GET', '/api/news', { token: tokens.admin })).json.news.find((n) => n.id === forStudents.id);
+  assert.equal(adminArchived.archived, true, 'admin manage view flags archived');
+  assert.equal((await req('POST', `/api/news/${forStudents.id}/unarchive`, { token: tokens.admin, body: {} })).status, 200);
+  assert.ok(titles(await req('GET', '/api/news', { token: tokens.student })).includes('Students Notice'), 'unarchived visible again');
+
+  // Expiry: future date accepted; once past, hidden from readers, flagged for admin.
+  const future = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const expiring = await mk({ title: 'Exam Schedule', body: 'dates', category: 'Examination', audience: 'All', expiresAt: future });
+  assert.ok(titles(await req('GET', '/api/news', { token: tokens.student })).includes('Exam Schedule'));
+  store.getDB().news.find((n) => n.id === expiring.id).expiresAt = '2020-01-01';
+  assert.ok(!titles(await req('GET', '/api/news', { token: tokens.student })).includes('Exam Schedule'), 'expired hidden from student');
+  const adminExpired = (await req('GET', '/api/news', { token: tokens.admin })).json.news.find((n) => n.id === expiring.id);
+  assert.equal(adminExpired.expired, true, 'admin manage view flags expired');
+
+  // Delete: admin only, audited, then gone.
+  assert.equal((await req('DELETE', `/api/news/${forTeachers.id}`, { token: tokens.t101 })).status, 403, 'teacher delete refused');
+  assert.equal((await req('DELETE', `/api/news/${forTeachers.id}`, { token: tokens.admin })).status, 200);
+  assert.equal((await req('DELETE', `/api/news/${forTeachers.id}`, { token: tokens.admin })).status, 404, 'second delete 404');
+  assert.ok(!titles(await req('GET', '/api/news', { token: tokens.admin })).includes('Teachers Notice'));
+
+  // Audit: every mutation logged with the title, never the body.
+  for (const type of ['news-create', 'news-edit', 'news-archive', 'news-unarchive', 'news-delete']) {
+    const trail = await req('GET', `/api/audit?type=${type}`, { token: tokens.admin });
+    assert.ok(trail.json.audit.length >= 1, `${type} audit-logged`);
+    assert.ok(trail.json.audit.every((a) => !String(a.reason || '').includes(secretBody)), `${type} audit carries no body text`);
+  }
+  await resetAll();
+});
+
+test('news alerts: every active student notified for All/Students; internal audiences never alert students', async () => {
+  await resetAll();
+  const store = require('../src/store');
+  const activeStudents = store.getDB().students.filter((s) => s.active !== false);
+  const activeTeachers = store.getDB().teachers.filter((t) => t.active !== false);
+  assert.ok(activeStudents.length > 1 && activeTeachers.length > 0, 'seed has students and teachers');
+  const alertsFor = (newsId) => (store.getDB().notifications || []).filter((n) => n.type === 'news' && n.relatedId === newsId);
+  const publish = async (audience) => {
+    const r = await req('POST', '/api/news', {
+      token: tokens.admin,
+      body: { title: `Alert check ${audience}`, body: 'body', category: 'Notice', audience },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json.news;
+  };
+
+  // 'All' → EVERY active student (owner: "all students ko news alert b jay"),
+  // every active teacher, and not the author himself.
+  const all = await publish('All');
+  const allAlerts = alertsFor(all.id);
+  for (const s of activeStudents) {
+    assert.ok(allAlerts.some((n) => n.userRole === 'student' && n.userId === s.id), `student ${s.collegeRoll} alerted for All news`);
+  }
+  for (const t of activeTeachers) {
+    assert.ok(allAlerts.some((n) => n.userRole === 'teacher' && n.userId === t.teacherId), `teacher ${t.teacherId} alerted for All news`);
+  }
+  assert.ok(!allAlerts.some((n) => n.userRole === 'admin'), 'author not notified of his own All news (only admin in seed)');
+
+  // 'Students' → all students, no teachers.
+  const stu = await publish('Students');
+  const stuAlerts = alertsFor(stu.id);
+  for (const s of activeStudents) {
+    assert.ok(stuAlerts.some((n) => n.userRole === 'student' && n.userId === s.id), `student ${s.collegeRoll} alerted for Students news`);
+  }
+  assert.ok(!stuAlerts.some((n) => n.userRole === 'teacher'), 'teachers not alerted for Students news');
+
+  // 'Staff' / 'Teachers' (internal) → students are NOT alerted.
+  for (const audience of ['Staff', 'Teachers']) {
+    const item = await publish(audience);
+    const alerts = alertsFor(item.id);
+    assert.ok(!alerts.some((n) => n.userRole === 'student'), `no student alert for ${audience} news`);
+    assert.ok(alerts.some((n) => n.userRole === 'teacher'), `teachers alerted for ${audience} news`);
+  }
+
+  // The alert is visible through the student's own notifications API.
+  const mine = await req('GET', '/api/notifications?limit=100', { token: tokens.student });
+  assert.ok(mine.json.notifications.some((n) => n.type === 'news' && n.relatedId === all.id), 'student bell carries the news alert');
+  await resetAll();
+});
+
+test('news urdu: Urdu title/body stored and returned exactly; alert carries the Urdu title', async () => {
+  await resetAll();
+  const title = 'کالج کل بند رہے گا';
+  const body = 'تمام طلبہ کو اطلاع دی جاتی ہے کہ کل کالج بند رہے گا۔ کلاسز پیر سے دوبارہ شروع ہوں گی۔ (Classes resume Monday.)';
+  const created = await req('POST', '/api/news', {
+    token: tokens.admin,
+    body: { title, body, category: 'Holiday', audience: 'All' },
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  assert.equal(created.json.news.title, title, 'Urdu title returned byte-identical');
+  assert.equal(created.json.news.body, body, 'Urdu body returned byte-identical');
+  // Read back through a student's eyes — identical text.
+  const studentView = await req('GET', '/api/news', { token: tokens.student });
+  const item = studentView.json.news.find((n) => n.id === created.json.news.id);
+  assert.ok(item, 'student sees the Urdu news');
+  assert.equal(item.title, title);
+  assert.equal(item.body, body);
+  // The publish alert carries the Urdu title correctly.
+  const mine = await req('GET', '/api/notifications?limit=100', { token: tokens.student });
+  const alert = mine.json.notifications.find((n) => n.type === 'news' && n.relatedId === created.json.news.id);
+  assert.ok(alert, 'student alerted');
+  assert.equal(alert.title, title, 'notification title is the exact Urdu title');
+  await resetAll();
+});
+
+/* Owner request (2026-12-10): "Hod Subject assign kr sake new subject —
+   yaha tu gine chune subject hai." The assignment form's checkbox list
+   showed only the seed subjects of the exact department, unassigned
+   subjects were silently hidden, and there was no way to add a new
+   subject without leaving the form. The client now offers inline
+   "+ Add new subject" (Admin/HOD) and lists department + unassigned
+   subjects; these tests pin the API paths that flow depends on. */
+test('subject assignment: HOD adds new subjects inline; teacher refused; ticked assignment persists', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+
+  /* --- an HOD account, past the forced-change gate ---------------- */
+  const created = await req('POST', '/api/admins', { ...ADM, body: { name: 'HOD Subject Test', loginId: 'hod-subj', department: 'Information Technology', password: 'Hod#1234' } });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  const hodLogin = await req('POST', '/api/auth/admin-login', { body: { adminId: 'hod-subj', password: 'Hod#1234' } });
+  assert.equal(hodLogin.status, 200, JSON.stringify(hodLogin.json));
+  const hod = { token: hodLogin.json.token };
+  assert.equal((await req('POST', '/api/auth/change-password', { ...hod, body: { currentPassword: 'Hod#1234', newPassword: 'Hod#5678' } })).status, 200);
+
+  /* --- HOD creates a NEW subject through the inline-add path ------ */
+  const inline = await req('POST', '/api/subjects', { ...hod, body: { name: 'Computer Networks', department: 'Information Technology', code: 'IT-301', programme: 'BS-IT' } });
+  assert.equal(inline.status, 200, `HOD inline subject-create: ${JSON.stringify(inline.json)}`);
+  assert.equal(inline.json.subject.name, 'Computer Networks');
+  assert.equal(inline.json.subject.department, 'Information Technology');
+  assert.equal(inline.json.subject.programme, 'BS-IT');
+
+  /* --- HOD also creates through Academic Structure ---------------- */
+  const acad = await req('POST', '/api/academic/subjects', { ...hod, body: { name: 'Compiler Construction', department: 'Computer Science' } });
+  assert.equal(acad.status, 200, `HOD academic subject-create: ${JSON.stringify(acad.json)}`);
+
+  /* --- teachers still cannot create subjects on either path (9A) -- */
+  assert.equal((await req('POST', '/api/subjects', { token: tokens.t101, body: { name: 'Teacher Subject', department: 'Information Technology' } })).status, 403, 'teacher inline subject-create refused');
+  assert.equal((await req('POST', '/api/academic/subjects', { token: tokens.t101, body: { name: 'Teacher Subject', department: 'Information Technology' } })).status, 403, 'teacher academic subject-create refused');
+
+  /* --- duplicate inline add is a clear 409, not a silent second --- */
+  const dup = await req('POST', '/api/subjects', { ...hod, body: { name: 'computer networks', department: 'Information Technology' } });
+  assert.equal(dup.status, 409, 'duplicate subject name in the department is refused');
+  assert.match(dup.json.error, /already exists/i);
+
+  /* --- the assignment checkbox source (admin bootstrap) carries
+         every subject unfiltered, including the just-added one, so
+         the department + unassigned client list can show them all -- */
+  const boot = await req('GET', '/api/bootstrap', hod);
+  assert.equal(boot.status, 200);
+  const names = boot.json.subjects.map((s) => s.name);
+  assert.ok(names.includes('Computer Networks'), 'new subject is in the assignment options');
+  assert.ok(names.includes('Compiler Construction'), 'academic-path subject is in the assignment options');
+  assert.ok(names.includes('Programming Fundamentals') && names.includes('Calculus'), 'bootstrap subjects are not department-filtered for admins');
+
+  /* --- ticking the new subject and saving persists ---------------- */
+  const save = await req('PUT', '/api/teachers/T-101', { ...hod, body: { assignments: [{ department: 'Information Technology', session: '2023-2027', shift: 'Evening', subjects: ['Computer Networks', 'Programming Fundamentals'] }] } });
+  assert.equal(save.status, 200, JSON.stringify(save.json));
+  const boot2 = await req('GET', '/api/bootstrap', ADM);
+  const t101 = boot2.json.teachers.find((t) => t.teacherId === 'T-101');
+  assert.deepEqual(t101.assignments[0].subjects, ['Computer Networks', 'Programming Fundamentals'], 'assignment with the new subject ticked persists');
+
+  await resetAll();
+});

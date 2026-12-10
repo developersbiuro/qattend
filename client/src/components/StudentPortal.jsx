@@ -4,6 +4,7 @@ import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
 import { ChangePassword } from './TeacherPortal.jsx';
 import { I, HeroRow, StatCard, AttendanceChart, QuickActions, RecentActivity } from './Dashboard.jsx';
+import { NewsSection, LatestNews } from './News.jsx';
 
 function Calendar({ history }) {
   const [cursor, setCursor] = useState(() => {
@@ -289,6 +290,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
             </div>
             <RecentActivity items={recentActivity} onViewAll={() => goTo && goTo('attendance')} />
           </div>
+          <LatestNews goTo={goTo} />
           <div className="card">
             <h3>Subject-wise Attendance</h3>
             <div className="tbl-wrap"><table><thead><tr><th>Subject</th><th>Attended</th><th>%</th></tr></thead>
@@ -299,6 +301,8 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
           </div>
         </div>
       )}
+
+      {tab === 'news' && <NewsSection />}
 
       {tab === 'card' && (
         <div>

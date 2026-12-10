@@ -3925,6 +3925,207 @@ app.post('/api/notifications/announce', ah(async (req, res) => {
   res.json({ ok: true, sent });
 }));
 
+/* ------------------------- News section ---------------------------- */
+/* College news / notices / events, published by the Super Admin or
+   an HOD (requireAdmin covers both) and read by everyone the item's
+   audience includes. Stored in the main document (`news` array —
+   low churn, like notifications/disputes; production starts with
+   ZERO items, nothing is seeded).
+     audience 'All'      → students + teachers + admins
+     audience 'Students' → students only
+     audience 'Teachers' → teachers only
+     audience 'Staff'    → teachers + admins/HODs (internal)
+   Archived or expired items are hidden from readers; admins still
+   receive them (flagged) for the manage view. On publish, the
+   audience is notified in-app (type 'news') — for 'All'/'Students'
+   that means EVERY active student (owner's instruction: "all
+   students ko news alert b jay"), never a subset. Editing never
+   re-notifies. Every mutation is audit-logged with the title only
+   (the body is never copied into the log). */
+const NEWS_CATEGORIES = ['Notice', 'Event', 'Holiday', 'Examination', 'General'];
+const NEWS_AUDIENCES = ['All', 'Students', 'Teachers', 'Staff'];
+function newsList() {
+  if (!Array.isArray(db().news)) db().news = [];
+  return db().news;
+}
+function newsExpired(item) {
+  if (!item.expiresAt) return false;
+  const v = String(item.expiresAt);
+  /* A date-only expiry stays visible through that whole college day. */
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return todayStr() > v;
+  const t = Date.parse(v);
+  return Number.isFinite(t) && Date.now() > t;
+}
+function newsVisibleTo(role, item) {
+  if (item.archived || newsExpired(item)) return false;
+  if (item.audience === 'All') return true;
+  if (item.audience === 'Students') return role === 'student';
+  if (item.audience === 'Teachers') return role === 'teacher';
+  if (item.audience === 'Staff') return role === 'teacher' || role === 'admin';
+  return false;
+}
+const newsView = (item) => ({ ...item, expired: newsExpired(item) });
+const newsSorted = (items) => items.slice().sort((a, b) =>
+  (Number(!!b.pinned) - Number(!!a.pinned))
+  || String(b.publishedAt || b.createdAt || '').localeCompare(String(a.publishedAt || a.createdAt || '')));
+
+/* Shared create/edit validation. `partial` (edit) validates only the
+   fields actually sent; a sent expiresAt of ''/null clears it.
+   Returns { error } or { fields }. */
+function newsFields(b, partial) {
+  const fields = {};
+  const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+  if (!partial || has('title')) {
+    const title = String(b.title || '').trim();
+    if (!title) return { error: 'News title is required.' };
+    if (title.length > 200) return { error: 'News title is too long (200 characters maximum).' };
+    fields.title = title;
+  }
+  if (!partial || has('body')) {
+    const body = String(b.body || '').trim();
+    if (!body) return { error: 'News text is required.' };
+    if (body.length > 5000) return { error: 'News text is too long (5000 characters maximum).' };
+    fields.body = body;
+  }
+  if (!partial || has('category')) {
+    const category = String(b.category || 'General').trim();
+    if (!NEWS_CATEGORIES.includes(category)) {
+      return { error: `Category must be one of: ${NEWS_CATEGORIES.join(', ')}.` };
+    }
+    fields.category = category;
+  }
+  if (!partial || has('audience')) {
+    const audience = String(b.audience || 'All').trim();
+    if (!NEWS_AUDIENCES.includes(audience)) {
+      return { error: `Audience must be one of: ${NEWS_AUDIENCES.join(', ')}.` };
+    }
+    fields.audience = audience;
+  }
+  if (!partial || has('pinned')) fields.pinned = b.pinned === true;
+  if (!partial || has('expiresAt')) {
+    const raw = b.expiresAt == null ? '' : String(b.expiresAt).trim();
+    if (!raw) fields.expiresAt = null;
+    else if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      if (Number.isNaN(Date.parse(`${raw}T12:00:00Z`))) return { error: 'Expiry date is not a valid date.' };
+      if (raw < todayStr()) return { error: 'Expiry date must be today or in the future.' };
+      fields.expiresAt = raw;
+    } else {
+      const t = Date.parse(raw);
+      if (!Number.isFinite(t)) return { error: 'Expiry date is not a valid date.' };
+      if (t <= Date.now()) return { error: 'Expiry date must be in the future.' };
+      fields.expiresAt = new Date(t).toISOString();
+    }
+  }
+  return { fields };
+}
+
+app.get('/api/news', (req, res) => {
+  const role = req.actor.role;
+  /* Admins manage the section, so they receive EVERY item —
+     archived and expired included, each flagged — and the client
+     separates the live list from the archived/expired section.
+     Everyone else receives only live items their audience includes. */
+  const items = role === 'admin'
+    ? newsList()
+    : newsList().filter((n) => newsVisibleTo(role, n));
+  res.json({ ok: true, news: newsSorted(items).map(newsView) });
+});
+
+app.post('/api/news', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const { error, fields } = newsFields(req.body || {}, false);
+  if (error) return res.status(400).json({ ok: false, error });
+  if (!db().counters) db().counters = {};
+  db().counters.news = (db().counters.news || 0) + 1;
+  const now = new Date().toISOString();
+  const item = {
+    id: `NEWS-${db().counters.news}`,
+    ...fields,
+    publishedAt: now,
+    authorId: req.actor.id,
+    authorName: req.actor.name,
+    authorRole: (req.actor.record && req.actor.record.role) || req.actor.role,
+    archived: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  newsList().push(item);
+  /* Publish alert: the whole audience, in-app. 'All'/'Students'
+     reach EVERY active student (owner's instruction); internal
+     'Teachers'/'Staff' items never alert students, who cannot open
+     them. The author is not notified of his own post. */
+  const excerpt = item.body.length > 140 ? `${item.body.slice(0, 140)}…` : item.body;
+  const payload = { type: 'news', title: item.title, message: `${item.category} — ${excerpt}`, relatedId: item.id };
+  let sent = 0;
+  if (item.audience === 'All' || item.audience === 'Students') {
+    (db().students || []).filter((s) => isActive(s))
+      .forEach((s) => { notify({ ...payload, userId: s.id, userRole: 'student' }); sent++; });
+  }
+  if (item.audience === 'All' || item.audience === 'Teachers' || item.audience === 'Staff') {
+    (db().teachers || []).filter((t) => t.active !== false)
+      .forEach((t) => { notify({ ...payload, userId: t.teacherId, userRole: 'teacher' }); sent++; });
+  }
+  if (item.audience === 'All' || item.audience === 'Staff') {
+    (db().admins || []).filter((a) => a.active !== false && a.id !== req.actor.id)
+      .forEach((a) => { notify({ ...payload, userId: a.id, userRole: 'admin' }); sent++; });
+  }
+  await addAudit({
+    type: 'news-create', ...auditActor(req), count: sent,
+    reason: `News published: "${item.title}" (${item.category}, audience: ${item.audience}${item.pinned ? ', pinned' : ''}) — ${sent} alert(s) sent`,
+  });
+  store.persist();
+  res.json({ ok: true, news: newsView(item), notified: sent });
+}));
+
+app.put('/api/news/:id', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const item = newsList().find((n) => n.id === req.params.id);
+  if (!item) return res.status(404).json({ ok: false, error: 'News item not found' });
+  const { error, fields } = newsFields(req.body || {}, true);
+  if (error) return res.status(400).json({ ok: false, error });
+  Object.assign(item, fields, { updatedAt: new Date().toISOString() });
+  await addAudit({
+    type: 'news-edit', ...auditActor(req),
+    reason: `News edited: "${item.title}" (${item.category}, audience: ${item.audience})`,
+  });
+  store.persist();
+  res.json({ ok: true, news: newsView(item) });
+}));
+
+app.post('/api/news/:id/archive', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const item = newsList().find((n) => n.id === req.params.id);
+  if (!item) return res.status(404).json({ ok: false, error: 'News item not found' });
+  item.archived = true;
+  item.updatedAt = new Date().toISOString();
+  await addAudit({ type: 'news-archive', ...auditActor(req), reason: `News archived: "${item.title}"` });
+  store.persist();
+  res.json({ ok: true, news: newsView(item) });
+}));
+
+app.post('/api/news/:id/unarchive', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const item = newsList().find((n) => n.id === req.params.id);
+  if (!item) return res.status(404).json({ ok: false, error: 'News item not found' });
+  item.archived = false;
+  item.updatedAt = new Date().toISOString();
+  await addAudit({ type: 'news-unarchive', ...auditActor(req), reason: `News unarchived: "${item.title}"` });
+  store.persist();
+  res.json({ ok: true, news: newsView(item) });
+}));
+
+/* Hard delete is acceptable for news (it is not attendance or audit
+   data) — but the deletion itself is audit-logged with the title. */
+app.delete('/api/news/:id', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const idx = newsList().findIndex((n) => n.id === req.params.id);
+  if (idx < 0) return res.status(404).json({ ok: false, error: 'News item not found' });
+  const [item] = newsList().splice(idx, 1);
+  await addAudit({ type: 'news-delete', ...auditActor(req), reason: `News deleted: "${item.title}"` });
+  store.persist();
+  res.json({ ok: true, deleted: item.id });
+}));
+
 /* ------------- Phase 5: student attendance disputes ---------------- */
 /* Spec 2 Part 6: a student who believes a record is wrong files a
    correction REQUEST — he can never edit attendance himself. The
