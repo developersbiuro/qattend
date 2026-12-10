@@ -310,7 +310,7 @@ test('calculation: Late counts, approved leave excluded + converted, unmarked co
     token: stLogin.token,
     body: { fromDate: '2026-01-08', toDate: '2026-01-08', reason: 'Personal Work', leaveType: 'Casual Leave', semester: '5th Semester' },
   });
-  await req('POST', `/api/leaves/${applied3.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Rejected' } });
+  await req('POST', `/api/leaves/${applied3.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Rejected', reason: 'Not approved for this date' } });
   const q3 = await req('GET', '/api/reports/query?collegeRoll=900001&from=2026-01-01&to=2026-01-31', { token: tokens.t101 });
   assert.equal(q3.json.summary.find((s) => s.studentId === sid).percentage, 66.7);
 });
@@ -671,6 +671,11 @@ function makeFakeSessionBackend() {
     },
     clear: async () => { cell.docs.clear(); },
     prune: async () => {},
+    // Phase 9A: mirror the real backends' idle-activity touch.
+    touch: async (token, lastSeenAt) => {
+      const s = cell.docs.get(token);
+      if (s) s.lastSeenAt = lastSeenAt;
+    },
   };
 }
 
@@ -1730,7 +1735,7 @@ test('phase5 leave: overlapping applications refused (409); academic fields come
   });
   assert.equal(ok2.status, 200, JSON.stringify(ok2.json));
   // Reject the first application → its dates no longer block.
-  assert.equal((await req('POST', `/api/leaves/${lv.id}/decision`, { token: tokens.t101, body: { status: 'Rejected' } })).status, 200);
+  assert.equal((await req('POST', `/api/leaves/${lv.id}/decision`, { token: tokens.t101, body: { status: 'Rejected', reason: 'Insufficient notice' } })).status, 200);
   const afterReject = await req('POST', '/api/leaves', {
     token: tokens.student,
     body: { fromDate: '2026-03-03', toDate: '2026-03-05', reason: 'Personal Work', leaveType: 'Casual Leave' },
@@ -3380,5 +3385,118 @@ test('phase8 admin reset flow: request → approve → redeem; reject, expiry, r
   }
   const allAudit = await req('GET', '/api/audit?limit=1000', ADM);
   assert.ok(allAudit.json.audit.every((a) => !(a.reason || '').includes(code) && !/Hod#\d+/.test(a.reason || '')), 'no reset code or password appears anywhere in the audit trail');
+  await resetAll();
+});
+
+/* ------------------------- Phase 9A: Final Audit fixes -------------- */
+test('phase9a subjects admin-only + leave rejection remarks mandatory', async () => {
+  await resetAll();
+  // Subject creation: teacher refused on the Register path, admin allowed.
+  const tSub = await req('POST', '/api/subjects', { token: tokens.t101, body: { name: 'Teacher Made Subject', department: 'Information Technology' } });
+  assert.equal(tSub.status, 403, 'teacher subject-create must be refused (Phase 9A)');
+  const aSub = await req('POST', '/api/subjects', { token: tokens.admin, body: { name: 'Admin Made Subject', department: 'Information Technology' } });
+  assert.equal(aSub.status, 200, JSON.stringify(aSub.json));
+  // Student cannot create subjects either.
+  assert.equal((await req('POST', '/api/subjects', { token: tokens.student, body: { name: 'Student Subject', department: 'Information Technology' } })).status, 403);
+
+  // Leave rejection without remarks → 400 and the leave stays Pending;
+  // with remarks → 200. Approval without remarks stays allowed.
+  const lv = await req('POST', '/api/leaves', { token: tokens.student, body: { fromDate: '2026-07-01', toDate: '2026-07-01', reason: 'Personal Work', leaveType: 'Casual Leave' } });
+  assert.equal(lv.status, 200, JSON.stringify(lv.json));
+  const noRemarks = await req('POST', `/api/leaves/${lv.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Rejected' } });
+  assert.equal(noRemarks.status, 400, 'rejection without remarks must be refused');
+  assert.match(noRemarks.json.error, /remarks are required/i);
+  const blankRemarks = await req('POST', `/api/leaves/${lv.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Rejected', reason: '   ' } });
+  assert.equal(blankRemarks.status, 400, 'whitespace-only remarks must be refused');
+  const withRemarks = await req('POST', `/api/leaves/${lv.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Rejected', reason: 'Exam week — attendance is compulsory' } });
+  assert.equal(withRemarks.status, 200, JSON.stringify(withRemarks.json));
+  assert.equal(withRemarks.json.leave.decisionReason, 'Exam week — attendance is compulsory');
+  const lv2 = await req('POST', '/api/leaves', { token: tokens.student, body: { fromDate: '2026-07-06', toDate: '2026-07-06', reason: 'Personal Work', leaveType: 'Casual Leave' } });
+  assert.equal(lv2.status, 200, JSON.stringify(lv2.json));
+  assert.equal((await req('POST', `/api/leaves/${lv2.json.leave.id}/decision`, { token: tokens.t101, body: { status: 'Approved' } })).status, 200, 'approval remarks stay optional');
+  await resetAll();
+});
+
+test('phase9a staff idle timeout: admin/teacher sessions idle over 12h are refused', async () => {
+  const sessions = require('../src/sessions');
+  const fakeSessions = makeFakeSessionBackend();
+  sessions._setBackendForTest(fakeSessions);
+  try {
+    // Teacher: fresh works, 13 idle hours → 401, fresh login works.
+    const tLogin = await req('POST', '/api/auth/teacher-login', { body: { teacherId: 'T-101', password: 'Ayesha#101' } });
+    assert.equal(tLogin.status, 200);
+    assert.equal((await req('GET', '/api/bootstrap', { token: tLogin.json.token })).status, 200, 'fresh teacher session works');
+    fakeSessions.cell.docs.get(tLogin.json.token).lastSeenAt = new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString();
+    assert.equal((await req('GET', '/api/bootstrap', { token: tLogin.json.token })).status, 401, 'teacher idle beyond 12h must be refused (Phase 9A)');
+    // Admin: 11 idle hours still works (and activity refreshes lastSeenAt).
+    const aLogin = await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } });
+    assert.equal(aLogin.status, 200);
+    const aDoc = fakeSessions.cell.docs.get(aLogin.json.token);
+    aDoc.lastSeenAt = new Date(Date.now() - 11 * 60 * 60 * 1000).toISOString();
+    assert.equal((await req('GET', '/api/bootstrap', { token: aLogin.json.token })).status, 200, 'admin idle 11h is inside the limit');
+    assert.ok(Date.now() - new Date(aDoc.lastSeenAt).getTime() < 60 * 1000, 'activity must refresh lastSeenAt');
+    aDoc.lastSeenAt = new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString();
+    assert.equal((await req('GET', '/api/bootstrap', { token: aLogin.json.token })).status, 401, 'admin idle beyond 12h must be refused (Phase 9A)');
+    const fresh = await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } });
+    assert.equal(fresh.status, 200);
+    assert.equal((await req('GET', '/api/bootstrap', { token: fresh.json.token })).status, 200);
+  } finally {
+    sessions._setBackendForTest(null);
+    await resetAll();
+  }
+});
+
+test('phase9a audit export: admin CSV with filters + guard; teacher/student refused; export audited', async () => {
+  await resetAll();
+  // Teacher and student cannot export.
+  assert.equal((await req('GET', '/api/audit/export', { token: tokens.t101 })).status, 403, 'teacher audit export refused');
+  assert.equal((await req('GET', '/api/audit/export', { token: tokens.student })).status, 403, 'student audit export refused');
+  // Admin export: CSV with BOM, header row, and its own audit entry inside.
+  const exp = await req('GET', '/api/audit/export', { token: tokens.admin });
+  assert.equal(exp.status, 200);
+  assert.match(exp.headers.get('content-type') || '', /text\/csv/);
+  assert.match(exp.headers.get('content-disposition') || '', /rollsync-audit-log-.*\.csv/);
+  // fetch().text() strips a BOM, so check the raw bytes directly.
+  const raw = await fetch(`${base}/api/audit/export`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  const bytes = Buffer.from(await raw.arrayBuffer());
+  assert.ok(bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF, 'CSV carries the UTF-8 BOM');
+  assert.match(exp.text, /ID,When \(UTC\),Type,Actor Role/);
+  assert.match(exp.text, /audit-export/, 'the export entry itself is in the exported file');
+  // The export is in the audit trail.
+  const trail = await req('GET', '/api/audit?type=audit-export', { token: tokens.admin });
+  assert.ok(trail.json.audit.length >= 1, 'export is audit-logged');
+  // Filters apply: a type filter yields only that type's rows.
+  const filtered = await req('GET', '/api/audit/export?type=login-success', { token: tokens.admin });
+  assert.equal(filtered.status, 200);
+  const dataLines = filtered.text.split('\r\n').slice(1).filter(Boolean);
+  assert.ok(dataLines.length >= 1, 'filtered export has rows');
+  assert.ok(dataLines.every((l) => l.includes(',login-success,')), 'every exported row matches the type filter');
+  await resetAll();
+});
+
+test('phase9a backup status: failure notifies admins + shows in storage; success clears error', async () => {
+  await resetAll();
+  // Only admins may report.
+  assert.equal((await req('POST', '/api/admin/backup-status', { token: tokens.t101, body: { status: 'failure', error: 'x' } })).status, 403);
+  assert.equal((await req('POST', '/api/admin/backup-status', { token: tokens.admin, body: { status: 'bogus' } })).status, 400);
+  // Failure: stored, notified, audited, visible via /api/admin/storage.
+  const fail = await req('POST', '/api/admin/backup-status', { token: tokens.admin, body: { status: 'failure', method: 'api', error: 'simulated network failure' } });
+  assert.equal(fail.status, 200, JSON.stringify(fail.json));
+  assert.equal(fail.json.backupStatus.lastStatus, 'failure');
+  assert.equal(fail.json.backupStatus.lastSuccessAt, null);
+  const notifs = await req('GET', '/api/notifications', { token: tokens.admin });
+  assert.ok(notifs.json.notifications.some((n) => n.type === 'backup-failed' && /simulated network failure/.test(n.message)), 'admin notified of backup failure');
+  const storage = await req('GET', '/api/admin/storage', { token: tokens.admin });
+  assert.equal(storage.json.backupStatus.lastStatus, 'failure', 'System Health surface shows the failure');
+  const trail = await req('GET', '/api/audit?type=backup-failed', { token: tokens.admin });
+  assert.ok(trail.json.audit.length >= 1, 'backup failure is audit-logged');
+  // Success: status flips, error cleared, lastSuccessAt set, audited.
+  const ok = await req('POST', '/api/admin/backup-status', { token: tokens.admin, body: { status: 'success', method: 'api' } });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.backupStatus.lastStatus, 'success');
+  assert.equal(ok.json.backupStatus.lastError, '');
+  assert.ok(ok.json.backupStatus.lastSuccessAt, 'lastSuccessAt recorded');
+  const trail2 = await req('GET', '/api/audit?type=backup-completed', { token: tokens.admin });
+  assert.ok(trail2.json.audit.length >= 1, 'backup completion is audit-logged');
   await resetAll();
 });

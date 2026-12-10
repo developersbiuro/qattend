@@ -1952,8 +1952,12 @@ app.post('/api/admin/reset-demo', async (req, res) => {
   res.json({ ok: true, message: 'Demo data has been reset to the original seed.', token, admin: { ...safe, role: 'superadmin' } });
 });
 
+/* Phase 9A (Final Audit §3): subject creation is Admin-only on EVERY
+   path. The Register-tab path used to accept any staff token while
+   Academic Structure required Admin — that inconsistency is closed:
+   teachers see their assigned subjects but cannot create/edit them. */
 app.post('/api/subjects', ah(async (req, res) => {
-  if (!requireStaff(req, res)) return;
+  if (!requireAdmin(req, res)) return;
   const b = req.body || {};
   if (!b.name || !b.department) return res.status(400).json({ ok: false, error: 'Missing field: name/department' });
   const name = String(b.name).trim();
@@ -3094,6 +3098,85 @@ app.get('/api/audit', ah(async (req, res) => {
   res.json({ ok: true, audit: list.slice(offset, offset + limit), entries: list.slice(offset, offset + limit), total });
 }));
 
+/* Phase 9A (Final Audit §2/§8): audit-log CSV export — Admin-only
+   (HOD included via requireAdmin; teachers/students refused). Same
+   filters as GET /api/audit (actor/from/to/type), same CSV
+   conventions as the report exports (UTF-8 BOM, RFC escaping,
+   formula-injection guard via exports.guardCell/csvEscape). The
+   export itself is audit-logged BEFORE the file is built, so the
+   exported file contains its own export entry. */
+app.get('/api/audit/export', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const q = req.query || {};
+  await addAudit({
+    type: 'audit-export', ...auditActor(req),
+    reason: `Audit log exported (CSV)${q.actor || q.from || q.to || q.type ? ` with filters actor=${q.actor || ''} from=${q.from || ''} to=${q.to || ''} type=${q.type || ''}` : ' (no filters)'}`,
+  });
+  let list = (await records.listAudit()).slice().reverse();
+  if (q.actor) {
+    const needle = String(q.actor);
+    const lower = needle.toLowerCase();
+    list = list.filter((e) => e.actorId === needle || String(e.actorName || '').toLowerCase().includes(lower));
+  }
+  if (q.from) list = list.filter((e) => String(e.at || '').slice(0, 10) >= String(q.from));
+  if (q.to) list = list.filter((e) => String(e.at || '').slice(0, 10) <= String(q.to));
+  if (q.type) list = list.filter((e) => e.type === String(q.type));
+  const headers = ['ID', 'When (UTC)', 'Type', 'Actor Role', 'Actor ID', 'Actor Name', 'Student', 'College Roll', 'Subject', 'Lecture Date', 'Old Status', 'New Status', 'Decision', 'Count', 'Reason'];
+  const rows = list.map((e) => [
+    e.id || '', e.at || '', e.type || '', e.actorRole || '', e.actorId || '', e.actorName || '',
+    e.studentName || '', e.collegeRoll || '', e.subject || '', e.date || '',
+    e.oldStatus || '', e.newStatus || '', e.decision || '',
+    e.count != null ? e.count : '', e.reason || '',
+  ]);
+  const lines = [headers.map(exportLib.csvEscape).join(',')];
+  rows.forEach((r) => lines.push(r.map((c) => exportLib.csvEscape(exportLib.guardCell(c))).join(',')));
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="rollsync-audit-log-${todayStr()}.csv"`);
+  res.send(`\uFEFF${lines.join('\r\n')}`);
+}));
+
+/* Phase 9A (Final Audit §9): backup status reporting. The scheduled
+   backup tool (server/scripts/backup.js) reports each run's outcome
+   here with the Admin credentials it already uses, so a failure is
+   no longer silent: the outcome is stored on the document, shown in
+   System Health (GET /api/admin/storage), audit-logged, and a
+   FAILURE raises an in-app notification to every admin (Super Admin
+   + HODs). Admin-only — the report carries no snapshot content, only
+   status metadata. */
+app.post('/api/admin/backup-status', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const b = req.body || {};
+  const status = b.status === 'success' ? 'success' : b.status === 'failure' ? 'failure' : null;
+  if (!status) return res.status(400).json({ ok: false, error: 'status must be "success" or "failure".' });
+  const nowIso = new Date().toISOString();
+  const prev = db().backupStatus || {};
+  const error = status === 'failure' ? String(b.error || 'Backup failed (no detail reported).').slice(0, 500) : '';
+  db().backupStatus = {
+    lastAt: nowIso,
+    lastStatus: status,
+    lastMethod: String(b.method || '').slice(0, 40),
+    lastError: error,
+    lastSuccessAt: status === 'success' ? nowIso : (prev.lastSuccessAt || null),
+    reportedBy: req.actor.name || req.actor.id,
+  };
+  await addAudit({
+    type: status === 'success' ? 'backup-completed' : 'backup-failed', ...auditActor(req),
+    reason: status === 'success'
+      ? `Scheduled backup completed${b.method ? ` (${String(b.method).slice(0, 40)})` : ''}`
+      : `Scheduled backup FAILED: ${error}`,
+  });
+  if (status === 'failure') {
+    notifyAdmins({
+      type: 'backup-failed',
+      title: 'Backup failed',
+      message: `The scheduled RollSync backup failed: ${error} Check the backup job and System Health.`,
+      relatedId: null,
+    });
+  }
+  store.persist();
+  res.json({ ok: true, backupStatus: db().backupStatus });
+}));
+
 /* ----------------------------- Overview ----------------------------- */
 /* Staff only. All percentages come from the shared stats helper, so the
    overview, defaulters, student summary and reports always agree.
@@ -3676,11 +3759,18 @@ app.post('/api/leaves/:id/decision', ah(async (req, res) => {
   }
   const decision = req.body && req.body.status;
   if (!['Approved', 'Rejected'].includes(decision)) return res.status(400).json({ ok: false, error: 'Invalid decision' });
+  /* Phase 9A (Final Audit §7): rejection remarks are mandatory —
+     the student must be told why. Mirrors dispute rejection.
+     Approval remarks stay optional. */
+  const decisionReason = String((req.body && req.body.reason) || '').trim();
+  if (decision === 'Rejected' && !decisionReason) {
+    return res.status(400).json({ ok: false, error: 'Remarks are required when rejecting a leave application — tell the student why.' });
+  }
   if (!Array.isArray(leave.decisionHistory)) leave.decisionHistory = [];
   leave.status = decision;
   leave.decidedBy = req.actor.name; // from the token — never the request body
   leave.decidedAt = new Date().toISOString();
-  leave.decisionReason = String((req.body && req.body.reason) || '').trim();
+  leave.decisionReason = decisionReason;
   await addAudit({
     type: 'leave-decision', ...auditActor(req),
     leaveId: leave.id, decision,
@@ -4361,6 +4451,9 @@ app.get('/api/admin/storage', ah(async (req, res) => {
     },
     collections,
     storageMigration: db().storageMigration || null,
+    /* Phase 9A: last reported backup outcome (null until the backup
+       tool first reports) — System Health shows its age + status. */
+    backupStatus: db().backupStatus || null,
   });
 }));
 

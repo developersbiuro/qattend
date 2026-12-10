@@ -36,6 +36,26 @@ function AuditLog() {
       .then((r) => { setRows(r.audit || []); setTotal(r.total != null ? r.total : (r.audit || []).length); })
       .catch((ex) => setErr(ex.message));
   }, [actorFilter, fromFilter, toFilter]); // eslint-disable-line react-hooks/exhaustive-deps
+  /* Phase 9A: export the audit log as CSV with the current filters
+     (Admin-only on the server; the export itself is audit-logged). */
+  const [exporting, setExporting] = useState(false);
+  async function exportCsv() {
+    setExporting(true); setErr('');
+    try {
+      const p = new URLSearchParams();
+      if (actorFilter.trim()) p.set('actor', actorFilter.trim());
+      if (fromFilter) p.set('from', fromFilter);
+      if (toFilter) p.set('to', toFilter);
+      if (typeFilter) p.set('type', typeFilter);
+      const qs = p.toString();
+      const { blob, filename } = await api.download(`/api/audit/export${qs ? `?${qs}` : ''}`);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename; a.click();
+      URL.revokeObjectURL(url);
+    } catch (ex) { setErr(ex.message); }
+    finally { setExporting(false); }
+  }
   async function loadMore() {
     if (!rows) return;
     setLoadingMore(true);
@@ -90,6 +110,9 @@ function AuditLog() {
     'academic-update': 'Academic record updated',
     'academic-deactivate': 'Academic record deactivated',
     'academic-reactivate': 'Academic record reactivated',
+    'audit-export': 'Audit log exported',
+    'backup-completed': 'Scheduled backup completed',
+    'backup-failed': 'Scheduled backup FAILED',
   };
   if (err) return <div className="card"><h3>Audit Log</h3><div className="error">{err}</div></div>;
   if (!rows) return <div className="card">Loading…</div>;
@@ -119,6 +142,9 @@ function AuditLog() {
           <label>To</label>
           <input type="date" value={toFilter} onChange={(e) => setToFilter(e.target.value)} />
         </div>
+        <button type="button" className="btn small" onClick={exportCsv} disabled={exporting}>
+          {exporting ? 'Exporting…' : '⬇ Export CSV'}
+        </button>
       </div>
       <div className="tbl-wrap">
       <table><thead><tr><th>When</th><th>Action</th><th>Student</th><th>Change</th><th>Reason</th><th>By</th></tr></thead>
@@ -924,6 +950,24 @@ function SystemHealthCard() {
           <tr><td><b>Legacy storage</b></td><td>{info.legacy ? 'Yes — reading the legacy document arrays' : 'No'}</td></tr>
           <tr><td><b>Demo reset</b></td><td>{info.demoReset ? 'Enabled' : 'Disabled'}</td></tr>
           <tr><td><b>Storage migration</b></td><td>{mig ? <>{mig.verified ? 'Verified' : 'Not verified'}{mig.at ? ` • ${String(mig.at).slice(0, 16).replace('T', ' ')}` : ''}</> : '—'}</td></tr>
+          {/* Phase 9A: last reported backup outcome + age. A failure —
+              or no successful backup for over 36 hours — is flagged so
+              a silently failing backup job cannot go unnoticed. */}
+          <tr><td><b>Last backup</b></td><td>{(() => {
+            const b = info.backupStatus;
+            if (!b || !b.lastAt) return 'No backup report received yet';
+            const when = String(b.lastAt).slice(0, 16).replace('T', ' ');
+            const ageH = Math.max(0, Math.round((Date.now() - new Date(b.lastAt).getTime()) / 3600000));
+            const stale = !b.lastSuccessAt || (Date.now() - new Date(b.lastSuccessAt).getTime()) > 36 * 3600000;
+            return (
+              <>
+                {b.lastStatus === 'success' ? '✅ Completed' : '⚠️ FAILED'} • {when} ({ageH}h ago)
+                {b.lastMethod ? ` • ${b.lastMethod}` : ''}
+                {b.lastStatus === 'failure' && b.lastError ? <><br /><span className="muted">{b.lastError}</span></> : null}
+                {stale && b.lastStatus === 'success' ? <><br /><span className="muted">⚠️ No successful backup in over 36 hours — check the backup job.</span></> : null}
+              </>
+            );
+          })()}</td></tr>
           {countsRows(info.documentCounts || info.document).map(([k, v]) => (
             <tr key={`doc-${k}`}><td><b>Document — {k}</b></td><td>{v}</td></tr>
           ))}

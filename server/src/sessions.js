@@ -46,9 +46,18 @@ const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days (absolute, all roles
    (DP-5): the session document's lastSeenAt is touched on use (at most
    once per TOUCH_AFTER_MS, so the common request path stays a single
    read), and a student token idle longer than the limit is refused
-   and removed. Staff sessions keep the plain 30-day absolute TTL. */
+   and removed.
+   Phase 9A (Final Audit §2): staff sessions (admin incl. HOD, and
+   teacher) now have an idle timeout too — 12 hours without activity
+   ends the session, however much of the 30-day absolute TTL remains.
+   The touch throttle is per-role: staff activity is recorded at most
+   once per STAFF_TOUCH_AFTER_MS, so an active staff session's
+   lastSeenAt is never more than that stale — well inside the 12 h
+   window, so active users are never cut off. */
 const STUDENT_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
+const STAFF_IDLE_MS = 12 * 60 * 60 * 1000;
 const TOUCH_AFTER_MS = 6 * 60 * 60 * 1000;
+const STAFF_TOUCH_AFTER_MS = 30 * 60 * 1000;
 
 /* ------------------------- memory backend -------------------------- */
 /* token -> canonical session { token, role, id, name, createdAt, expiresAt }
@@ -212,18 +221,22 @@ async function get(token) {
     await run('remove', token);
     return null;
   }
-  /* Student idle timeout (DP-5): a student session unused for 7 days
-     is over, however much absolute TTL remains. Activity is recorded
-     via a best-effort touch, throttled so the common path stays one
-     read; backends without touch (test fakes) simply skip it. */
-  if (sess.role === 'student') {
+  /* Idle timeouts: student 7 days (DP-5), staff 12 hours (Phase 9A).
+     A session unused longer than its role's limit is over, however
+     much absolute TTL remains. Activity is recorded via a best-effort
+     touch, throttled per role so the common path stays one read;
+     backends without touch (test fakes) simply skip it. */
+  const idleLimit = sess.role === 'student' ? STUDENT_IDLE_MS
+    : (sess.role === 'admin' || sess.role === 'teacher') ? STAFF_IDLE_MS : null;
+  if (idleLimit) {
+    const touchAfter = sess.role === 'student' ? TOUCH_AFTER_MS : STAFF_TOUCH_AFTER_MS;
     const now = Date.now();
     const last = new Date(sess.lastSeenAt || sess.createdAt).getTime();
-    if (now - last > STUDENT_IDLE_MS) {
+    if (now - last > idleLimit) {
       await run('remove', token);
       return null;
     }
-    if (now - last > TOUCH_AFTER_MS) {
+    if (now - last > touchAfter) {
       sess.lastSeenAt = new Date(now).toISOString();
       const b = backend();
       if (typeof b.touch === 'function') {
@@ -241,6 +254,7 @@ const clear = () => run('clear');
 module.exports = {
   SESSION_TTL_MS,
   STUDENT_IDLE_MS,
+  STAFF_IDLE_MS,
   bindMongo,
   setMongoExpected,
   create,

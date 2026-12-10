@@ -845,7 +845,8 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
      topbar search land here with a form kind and/or a student-list filter. */
   useEffect(() => {
     if (!preset) return;
-    if (preset.kind) setKind(preset.kind);
+    /* Phase 9A: never preset a teacher into the subject/teacher forms. */
+    if (preset.kind && (role === 'admin' || preset.kind === 'student')) setKind(preset.kind);
     if (preset.search !== undefined) setFilter(preset.search || '');
   }, [preset]);
 
@@ -936,8 +937,11 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
     <div className="card">
       <h3>Register</h3>
       <div className="tabs">
-        {/* Teacher accounts are created by the Super Admin only (server-enforced too). */}
-        {(isAdmin ? ['student', 'teacher', 'subject'] : ['student', 'subject']).map((k) => (
+        {/* Teacher accounts AND subjects are created by the Admin only
+            (Phase 9A — server-enforced too). Teachers register students
+            (when permitted) and see their assigned subjects under
+            My Subjects. */}
+        {(isAdmin ? ['student', 'teacher', 'subject'] : ['student']).map((k) => (
           <button key={k} className={kind === k ? 'active' : ''} onClick={() => setKind(k)}>{k[0].toUpperCase() + k.slice(1)}</button>
         ))}
       </div>
@@ -1566,6 +1570,11 @@ export function Leaves({ approverName = '', isAdmin = false, data = null }) {
   });
   async function decide(id, status) {
     // decidedBy is taken from the session token on the server.
+    /* Phase 9A: rejection remarks are mandatory (server enforces too). */
+    if (status === 'Rejected' && !(remarks[id] || '').trim()) {
+      setDecideErr('Remarks are required when rejecting a leave application — tell the student why.');
+      return;
+    }
     setDecideErr('');
     try {
       await api.post(`/api/leaves/${id}/decision`, { status, reason: (remarks[id] || '').trim() });
@@ -1598,7 +1607,7 @@ export function Leaves({ approverName = '', isAdmin = false, data = null }) {
               footerExtra={l.status === 'Pending' ? (
                 <span className="no-print" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                   <input value={remarks[l.id] || ''} onChange={(e) => setRemarks((m) => ({ ...m, [l.id]: e.target.value }))}
-                    placeholder="Remarks (optional)" style={{ minWidth: 180 }} />
+                    placeholder="Remarks (required to reject)" style={{ minWidth: 180 }} />
                   <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>
                   <button className="btn small red" onClick={() => decide(l.id, 'Rejected')}>Reject</button>
                 </span>

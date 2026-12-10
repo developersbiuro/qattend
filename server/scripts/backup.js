@@ -38,6 +38,37 @@ function arg(name, fallback) {
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 }
 
+/* Phase 9A (Final Audit §9): report each run's outcome to the server
+   (POST /api/admin/backup-status) so a failure raises an in-app Admin
+   notification and System Health shows the last backup's age/status —
+   a silently failing cron no longer goes unnoticed. Best-effort by
+   design: reporting needs the Admin API credentials
+   (ROLLSYNC_ADMIN_PASSWORD, the same ones API-mode backups use); when
+   they are absent or the report itself fails, the backup result and
+   exit code are unaffected. */
+async function reportStatus(status, detail = {}) {
+  const password = process.env.ROLLSYNC_ADMIN_PASSWORD;
+  if (!password) return;
+  const baseUrl = process.env.ROLLSYNC_API_URL || 'https://rollsync.malac.pp.ua';
+  const adminId = process.env.ROLLSYNC_ADMIN_ID || 'admin';
+  try {
+    const loginRes = await fetch(`${baseUrl}/api/auth/admin-login`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adminId, password }),
+    });
+    const login = await loginRes.json().catch(() => ({}));
+    if (!loginRes.ok || !login.token) throw new Error(`admin login failed (${loginRes.status})`);
+    const res = await fetch(`${baseUrl}/api/admin/backup-status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${login.token}` },
+      body: JSON.stringify({ status, ...detail }),
+    });
+    if (!res.ok) throw new Error(`backup-status report failed (${res.status})`);
+  } catch (err) {
+    console.error(`[backup] status report failed (${err.message}) — backup result unchanged.`);
+  }
+}
+
 async function takeBackup() {
   const outDir = arg('out', process.env.ROLLSYNC_BACKUP_DIR || path.join(os.homedir(), 'workspace', 'rollsync-backups'));
   let snapshot;
@@ -57,6 +88,7 @@ async function takeBackup() {
   const pruneDays = Number(arg('prune', '0'));
   const pruned = pruneDays > 0 ? lib.pruneSnapshots(outDir, pruneDays) : [];
   console.log(JSON.stringify({ ok: true, file, method: snapshot.method, counts: snapshot.counts, pruned }, null, 2));
+  await reportStatus('success', { method: snapshot.method || '' });
 }
 
 async function restoreVerify() {
@@ -80,6 +112,13 @@ async function restoreVerify() {
     else await takeBackup();
   } catch (err) {
     console.error(`[backup] FAILED: ${err.message}`);
+    // Phase 9A: a failed backup run reports itself (best-effort) so
+    // the Admins get an in-app notification. restore-verify failures
+    // are an operator's manual test, not a scheduled-backup failure,
+    // so only the backup path reports.
+    if (process.argv[2] !== 'restore-verify') {
+      await reportStatus('failure', { error: err.message });
+    }
     process.exit(1);
   }
 })();
