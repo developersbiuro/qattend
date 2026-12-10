@@ -13,7 +13,7 @@ const stats = require('./stats');
 const whatsapp = require('./whatsapp');
 const exportLib = require('./exports');
 const { inferProgrammeDepartment } = require('./seed');
-const { DEMO_TIMETABLE_ROWS } = require('./demoTimetableData');
+/* Perf: demo timetable rows load lazily inside the demo-seed handler. */
 
 const app = express();
 
@@ -5917,6 +5917,7 @@ const DEMO_ROW_MAP = {
 };
 
 function demoPlan() {
+  const { DEMO_TIMETABLE_ROWS } = require('./demoTimetableData');
   const cells = DEMO_TIMETABLE_ROWS.map(([semester, row, room, period, startTime, endTime, fridayStartTime, fridayEndTime, subjectCode, group, teacherName]) => {
     const mapped = DEMO_ROW_MAP[row];
     return {

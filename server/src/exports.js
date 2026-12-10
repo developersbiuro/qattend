@@ -20,12 +20,19 @@ const { runReportQuery } = require('./stats');
    completely untouched; a cell with no Arabic script renders exactly
    as before. If the font module or reshaper is ever unavailable, we
    fall back to Helvetica rather than failing the export. */
+/* Perf: the base64 Urdu font + reshaper load lazily on the first
+   PDF export, not on every serverless cold start. */
 let urduFontBuffer = null;
 let arabicReshaper = null;
-try {
-  urduFontBuffer = Buffer.from(require('./urduFont'), 'base64');
-  arabicReshaper = require('arabic-reshaper');
-} catch { urduFontBuffer = null; arabicReshaper = null; }
+let urduTried = false;
+function loadUrdu() {
+  if (urduTried) return;
+  urduTried = true;
+  try {
+    urduFontBuffer = Buffer.from(require('./urduFont'), 'base64');
+    arabicReshaper = require('arabic-reshaper');
+  } catch { urduFontBuffer = null; arabicReshaper = null; }
+}
 
 const ARABIC_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
 function hasArabicScript(s) { return typeof s === 'string' && ARABIC_RE.test(s); }
@@ -34,6 +41,7 @@ function hasArabicScript(s) { return typeof s === 'string' && ARABIC_RE.test(s);
    reversed; everything else passes through unchanged. */
 function shapeForPdf(s) {
   const str = String(s ?? '');
+  loadUrdu();
   if (!arabicReshaper || !hasArabicScript(str)) return str;
   return str.replace(/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+(?: [\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)*/g,
     (run) => [...arabicReshaper.convertArabic(run)].reverse().join(''));
@@ -232,6 +240,7 @@ function pdfToResponse(prepared, res, meta) {
   /* Register the embedded Nastaliq font (Phase 6) when available;
      cells containing Arabic script are drawn with it, shaped by
      shapeForPdf(). Everything else keeps Helvetica, unchanged. */
+  loadUrdu();
   const hasUrduFont = !!urduFontBuffer;
   if (hasUrduFont) { try { doc.registerFont('RollSyncUrdu', urduFontBuffer); } catch { /* fall back silently */ } }
   const drawCell = (value, x, y, width) => {
@@ -329,4 +338,4 @@ function pdfToResponse(prepared, res, meta) {
   doc.end();
 }
 
-module.exports = { TYPES, prepareExport, csvBuffer, xlsxBuffer, pdfToResponse, guardCell, csvEscape, hasArabicScript, shapeForPdf, urduFontAvailable: () => !!urduFontBuffer };
+module.exports = { TYPES, prepareExport, csvBuffer, xlsxBuffer, pdfToResponse, guardCell, csvEscape, hasArabicScript, shapeForPdf, urduFontAvailable: () => { loadUrdu(); return !!urduFontBuffer; } };

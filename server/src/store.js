@@ -372,7 +372,9 @@ async function initRecords(mongoose) {
        (pre-lifecycle lectures become Closed). Idempotent — after the
        first boot there is nothing left to patch. Runs BEFORE the
        stamp shortcut so even a stamp-matched boot is covered. */
-    const backfilled = await records.backfillLectureLifecycle();
+    const backfilled = (db.storageMigration && db.storageMigration.verified)
+      ? 0
+      : await records.backfillLectureLifecycle();
     if (backfilled) console.log(`[RollSync] lecture lifecycle backfill: ${backfilled} lecture(s) gained lifecycle fields (status Closed).`);
     const stamp = db.storageMigration;
     /* Perf ROOT CAUSE (2026-12-10, owner's 20-30 s Loading video +

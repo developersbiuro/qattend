@@ -10,7 +10,7 @@ const AdminPortal = lazy(() => import('./components/AdminPortal.jsx'));
 const StudentPortal = lazy(() => import('./components/StudentPortal.jsx'));
 import { I } from './components/Dashboard.jsx';
 import { ROLLSYNC_LOGO_LIGHT } from './assets/rollsyncLogoLight.js';
-import { ROLLSYNC_MARK } from './assets/rollsyncMark.js';
+import { ROLLSYNC_LOGO_SIDE } from './assets/rollsyncLogoSide.js';
 import { COLLEGE_BUILDING } from './assets/collegeBuilding.js';
 
 const KEY = 'qattend_session';
@@ -266,12 +266,11 @@ export default function App() {
         <header className="topbar2 no-print">
           <div className="topbar-left">
             <button className="iconbtn hamb" onClick={() => setDrawer(true)} aria-label="Open menu">{I.menu(20)}</button>
-            {/* Owner (10C + 10D): header logo clearly visible on the
-                LEFT in every portal — new mark + ROLLSYNC in the
-                artwork's navy/teal; search bar centred. */}
+            {/* Owner (2026-12-10): side-by-side lockup in the header
+                LEFT in every portal — his exact artwork; search
+                bar centred. */}
             <div className="brand topbar-brand" aria-label="RollSync">
-              <img src={ROLLSYNC_MARK} alt="" />
-              <span className="tb-roll">ROLL</span><span className="tb-sync">SYNC</span>
+              <img src={ROLLSYNC_LOGO_SIDE} alt="RollSync — Smart University Attendance System" />
             </div>
           </div>
           {session.type !== 'student' ? (
