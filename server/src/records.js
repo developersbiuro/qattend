@@ -75,6 +75,9 @@ const offeringKeyOf = (o) => [
 const teachingAssignmentKeyOf = (a) => [
   a.teacherId, a.offeringId, a.startDate || '', a.endDate || '',
 ].join('|');
+/* Phase 10D+: teacher attendance — one record per teacher per day,
+   marked by HOD/Super Admin. Unique (teacherId + date). */
+const teacherAttendanceKeyOf = (a) => `${a.teacherId}|${a.date}`;
 const seqOf = (doc) => {
   if (Number.isFinite(Number(doc.seq))) return Number(doc.seq);
   const m = /-(\d+)$/.exec(String(doc.id || ''));
@@ -103,6 +106,7 @@ const docBackend = {
     if (!Array.isArray(db.audit)) db.audit = [];
     if (!Array.isArray(db.offerings)) db.offerings = [];
     if (!Array.isArray(db.teachingAssignments)) db.teachingAssignments = [];
+    if (!Array.isArray(db.teacherAttendance)) db.teacherAttendance = [];
     return db;
   },
   async list(kind) { return [...this.arrays()[kind]]; },
@@ -205,6 +209,23 @@ const docBackend = {
     Object.assign(rec, patch); docSource.persist();
     return rec;
   },
+  async getTeacherAttendance(teacherId, date) {
+    return this.arrays().teacherAttendance.find((a) => a.teacherId === teacherId && a.date === date) || null;
+  },
+  async insertTeacherAttendance(doc) {
+    const db = this.arrays();
+    if (db.teacherAttendance.some((a) => a.id === doc.id)) throw dupError('teacher attendance id');
+    if (db.teacherAttendance.some((a) => teacherAttendanceKeyOf(a) === teacherAttendanceKeyOf(doc))) throw dupError('teacher attendance day');
+    db.teacherAttendance.push(doc); docSource.persist();
+    return doc;
+  },
+  async updateTeacherAttendanceById(id, patch) {
+    const db = this.arrays();
+    const rec = db.teacherAttendance.find((a) => a.id === id);
+    if (!rec) return null;
+    Object.assign(rec, patch); docSource.persist();
+    return rec;
+  },
   async removeByIds(kind, ids) {
     const db = this.arrays();
     const set = new Set(ids || []);
@@ -224,6 +245,7 @@ let AttendanceModel = null;
 let AuditModel = null;
 let OfferingModel = null;
 let TeachingAssignmentModel = null;
+let TeacherAttendanceModel = null;
 
 function bindMongo(mongoose) {
   if (LectureModel) return;
@@ -270,6 +292,13 @@ function bindMongo(mongoose) {
   teachingAssignmentSchema.index({ teachingAssignmentKey: 1 }, { unique: true, partialFilterExpression: { active: true } });
   teachingAssignmentSchema.index({ teacherId: 1, active: 1 });
   teachingAssignmentSchema.index({ offeringId: 1, active: 1 });
+  const teacherAttendanceSchema = new mongoose.Schema({
+    id: { type: String, unique: true },
+    seq: Number,
+  }, { ...loose, collection: 'teacherattendance' });
+  teacherAttendanceSchema.index({ teacherId: 1, date: 1 }, { unique: true });
+  teacherAttendanceSchema.index({ date: 1 });
+  TeacherAttendanceModel = mongoose.models.RollSyncTeacherAttendance || mongoose.model('RollSyncTeacherAttendance', teacherAttendanceSchema);
   OfferingModel = mongoose.models.RollSyncOffering || mongoose.model('RollSyncOffering', offeringSchema);
   TeachingAssignmentModel = mongoose.models.RollSyncTeachingAssignment || mongoose.model('RollSyncTeachingAssignment', teachingAssignmentSchema);
 }
@@ -282,7 +311,7 @@ const strip = (d) => {
 
 const mongoBackend = {
   name: 'mongo',
-  models: () => ({ lectures: LectureModel, attendance: AttendanceModel, audit: AuditModel, offerings: OfferingModel, teachingAssignments: TeachingAssignmentModel }),
+  models: () => ({ lectures: LectureModel, attendance: AttendanceModel, audit: AuditModel, offerings: OfferingModel, teachingAssignments: TeachingAssignmentModel, teacherAttendance: TeacherAttendanceModel }),
   async list(kind) {
     const docs = await this.models()[kind].find({}).lean();
     return docs.map(strip).sort(bySeq);
@@ -343,6 +372,14 @@ const mongoBackend = {
     const d = await TeachingAssignmentModel.findOneAndUpdate(
       { id }, { $set: { ...patch, teachingAssignmentKey: teachingAssignmentKeyOf(next) } }, { new: true },
     ).lean();
+    return strip(d);
+  },
+  async getTeacherAttendance(teacherId, date) {
+    return strip(await TeacherAttendanceModel.findOne({ teacherId, date }).lean());
+  },
+  async insertTeacherAttendance(doc) { await TeacherAttendanceModel.create({ ...doc, seq: seqOf(doc) }); return doc; },
+  async updateTeacherAttendanceById(id, patch) {
+    const d = await TeacherAttendanceModel.findOneAndUpdate({ id }, { $set: patch }, { new: true }).lean();
     return strip(d);
   },
   async removeByIds(kind, ids) {
@@ -426,6 +463,25 @@ async function createTeachingAssignment(doc) {
   }
 }
 async function updateTeachingAssignment(id, patch) { return backend().updateTeachingAssignmentById(id, patch); }
+async function listTeacherAttendance() { return backend().list('teacherAttendance'); }
+async function getTeacherAttendance(teacherId, date) { return backend().getTeacherAttendance(teacherId, date); }
+async function createTeacherAttendance(doc) {
+  const b = backend();
+  try {
+    await b.insertTeacherAttendance(doc);
+    return { record: doc, created: true };
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const winner = await b.getTeacherAttendance(doc.teacherId, doc.date);
+      if (winner) return { record: winner, created: false };
+      const retry = { ...doc, id: fallbackId(doc.id) };
+      await b.insertTeacherAttendance(retry);
+      return { record: retry, created: true };
+    }
+    throw err;
+  }
+}
+async function updateTeacherAttendance(id, patch) { return backend().updateTeacherAttendanceById(id, patch); }
 async function removeRecordsByIds(kind, ids) { return backend().removeByIds(kind, ids); }
 
 /* Phase 10C index migration: the pre-10C lecture unique index has no
@@ -563,25 +619,27 @@ async function counts() {
     audit: await b.count('audit'),
     offerings: await b.count('offerings'),
     teachingAssignments: await b.count('teachingAssignments'),
+    teacherAttendance: await b.count('teacherAttendance'),
   };
 }
 
 /* Replace all three record sets (demo reset in mongo mode; restore
    tooling). In doc mode this simply re-points the document arrays. */
-async function replaceAll({ lectures = [], attendance = [], audit = [], offerings = [], teachingAssignments = [] }) {
+async function replaceAll({ lectures = [], attendance = [], audit = [], offerings = [], teachingAssignments = [], teacherAttendance = [] }) {
   const b = backend();
   if (b === docBackend) {
     const db = docSource.getDB();
-    db.lectures = lectures; db.attendance = attendance; db.audit = audit; db.offerings = offerings; db.teachingAssignments = teachingAssignments;
+    db.lectures = lectures; db.attendance = attendance; db.audit = audit; db.offerings = offerings; db.teachingAssignments = teachingAssignments; db.teacherAttendance = teacherAttendance;
     docSource.persist();
     return;
   }
-  await b.clear('lectures'); await b.clear('attendance'); await b.clear('audit'); await b.clear('offerings'); await b.clear('teachingAssignments');
+  await b.clear('lectures'); await b.clear('attendance'); await b.clear('audit'); await b.clear('offerings'); await b.clear('teachingAssignments'); await b.clear('teacherAttendance');
   for (const l of lectures) await b.insertLecture(l);
   for (const a of attendance) { const r = await insertAttendance(a); if (!r.inserted) continue; }
   for (const e of audit) await appendAudit(e);
   for (const o of offerings) { try { await b.insertOffering({ ...o, offeringKey: offeringKeyOf(o) }); } catch (err) { if (!err || err.code !== 11000) throw err; } }
   for (const a of teachingAssignments) { try { await b.insertTeachingAssignment({ ...a, teachingAssignmentKey: teachingAssignmentKeyOf(a) }); } catch (err) { if (!err || err.code !== 11000) throw err; } }
+  for (const a of teacherAttendance) { try { await b.insertTeacherAttendance(a); } catch (err) { if (!err || err.code !== 11000) throw err; } }
 }
 
 /* ---------------------------- migration ---------------------------- */
@@ -598,6 +656,7 @@ async function migrateFrom(source) {
     audit: { in: 0, out: 0 },
     offerings: { in: 0, out: 0 },
     teachingAssignments: { in: 0, out: 0 },
+    teacherAttendance: { in: 0, out: 0 },
   };
   const idRemap = new Map();
   const seenKeys = new Map();
@@ -658,6 +717,19 @@ async function migrateFrom(source) {
       report.teachingAssignments.out++;
     }
   }
+  const seenTeacherAttendance = new Set((await b.list('teacherAttendance')).map((a) => a.id));
+  for (const a of source.teacherAttendance || []) {
+    report.teacherAttendance.in++;
+    if (seenTeacherAttendance.has(a.id)) { report.teacherAttendance.out++; continue; }
+    try {
+      await b.insertTeacherAttendance(a);
+      seenTeacherAttendance.add(a.id);
+      report.teacherAttendance.out++;
+    } catch (err) {
+      if (!err || err.code !== 11000) throw err;
+      report.teacherAttendance.out++;
+    }
+  }
   const seenAudit = new Set((await b.list('audit')).map((a) => a.id));
   for (const e of source.audit || []) {
     report.audit.in++;
@@ -685,12 +757,14 @@ async function verifyAgainst(source) {
   const auditIds = new Set((source.audit || []).map((a) => a.id));
   const offeringIds = new Set((source.offerings || []).map((o) => o.id));
   const teachingAssignmentIds = new Set((source.teachingAssignments || []).map((a) => a.id));
+  const teacherAttendanceIds = new Set((source.teacherAttendance || []).map((a) => a.id));
   const expected = {
     lectures: uniqLectures,
     attendance: pairs.size,
     audit: auditIds.size,
     offerings: offeringIds.size,
     teachingAssignments: teachingAssignmentIds.size,
+    teacherAttendance: teacherAttendanceIds.size,
   };
   const actual = await counts();
   /* Phase 6 correction: "verified" means every record the document
@@ -701,18 +775,20 @@ async function verifyAgainst(source) {
      go-live and the stamp reported verified:false forever despite a
      sound migration (observed live 2026-12-09 once audit entries
      began accumulating in the collection). */
-  const [colLectures, colAttendance, colAudit, colOfferings, colTeachingAssignments] = await Promise.all([b.list('lectures'), b.list('attendance'), b.list('audit'), b.list('offerings'), b.list('teachingAssignments')]);
+  const [colLectures, colAttendance, colAudit, colOfferings, colTeachingAssignments, colTeacherAttendance] = await Promise.all([b.list('lectures'), b.list('attendance'), b.list('audit'), b.list('offerings'), b.list('teachingAssignments'), b.list('teacherAttendance')]);
   const colLectureKeys = new Set((colLectures || []).map(lectureKeyOf));
   const colPairs = new Set((colAttendance || []).map((a) => pairOf(a.lectureId, a.studentId)));
   const colAuditIds = new Set((colAudit || []).map((a) => a.id));
   const colOfferingIds = new Set((colOfferings || []).map((o) => o.id));
   const colTeachingAssignmentIds = new Set((colTeachingAssignments || []).map((a) => a.id));
+  const colTeacherAttendanceIds = new Set((colTeacherAttendance || []).map((a) => a.id));
   const match =
     [...new Set((source.lectures || []).map(lectureKeyOf))].every((k) => colLectureKeys.has(k)) &&
     [...pairs].every((p) => colPairs.has(p)) &&
     [...auditIds].every((id) => colAuditIds.has(id)) &&
     [...offeringIds].every((id) => colOfferingIds.has(id)) &&
-    [...teachingAssignmentIds].every((id) => colTeachingAssignmentIds.has(id));
+    [...teachingAssignmentIds].every((id) => colTeachingAssignmentIds.has(id)) &&
+    [...teacherAttendanceIds].every((id) => colTeacherAttendanceIds.has(id));
   return { match, expected, actual };
 }
 
@@ -720,6 +796,7 @@ module.exports = {
   bindDocSource, bindMongo, setLegacyMode, mode, lectureKeyOf, offeringKeyOf, teachingAssignmentKeyOf, ensureLectureGroupIndex,
   listLectures, listAttendance, listAudit, listOfferings, getOfferingById, createOffering, updateOffering,
   listTeachingAssignments, getTeachingAssignmentById, createTeachingAssignment, updateTeachingAssignment, removeRecordsByIds,
+  listTeacherAttendance, getTeacherAttendance, createTeacherAttendance, updateTeacherAttendance, teacherAttendanceKeyOf,
   findLectureByKey, getLectureById, createLecture,
   findAttendance, attendanceForLecture, attendanceForStudent, insertAttendance, updateAttendance, removeAttendance,
   updateLecture, removeLecture, lectureLifecycleDefaults, backfillLectureLifecycle,

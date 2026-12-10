@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 
 const MAIN_COLLECTION = 'qattenddbs'; // mongoose model QAttendDB (store.js) — do not rename
-const RECORD_COLLECTIONS = { lectures: 'lectures', attendance: 'attendance', audit: 'auditlogs', offerings: 'offerings', teachingAssignments: 'teachingassignments' };
+const RECORD_COLLECTIONS = { lectures: 'lectures', attendance: 'attendance', audit: 'auditlogs', offerings: 'offerings', teachingAssignments: 'teachingassignments', teacherAttendance: 'teacherattendance' };
 
 /* ------------------------------ counting ------------------------------ */
 
@@ -52,6 +52,7 @@ function countData(data, records) {
        snapshot carries records, else the document/API copy. */
     offerings: r && Array.isArray(r.offerings) ? r.offerings.length : (d.offerings || []).length,
     teachingAssignments: r && Array.isArray(r.teachingAssignments) ? r.teachingAssignments.length : (d.teachingAssignments || []).length,
+    teacherAttendance: r && Array.isArray(r.teacherAttendance) ? r.teacherAttendance.length : (d.teacherAttendance || []).length,
   };
 }
 
@@ -88,7 +89,7 @@ async function snapshotFromMongo(uri, dbName) {
     const data = mainDoc.data;
     let records = null;
     const names = await db.listCollections().toArray().then((xs) => xs.map((x) => x.name));
-    if (names.includes(RECORD_COLLECTIONS.attendance) || names.includes(RECORD_COLLECTIONS.lectures) || names.includes(RECORD_COLLECTIONS.audit) || names.includes(RECORD_COLLECTIONS.offerings) || names.includes(RECORD_COLLECTIONS.teachingAssignments)) {
+    if (names.includes(RECORD_COLLECTIONS.attendance) || names.includes(RECORD_COLLECTIONS.lectures) || names.includes(RECORD_COLLECTIONS.audit) || names.includes(RECORD_COLLECTIONS.offerings) || names.includes(RECORD_COLLECTIONS.teachingAssignments) || names.includes(RECORD_COLLECTIONS.teacherAttendance)) {
       const strip = (docs) => docs.map(({ _id, ...rest }) => rest);
       const readColl = async (name) => (names.includes(name) ? strip(await db.collection(name).find({}).toArray()) : []);
       records = {
@@ -99,6 +100,7 @@ async function snapshotFromMongo(uri, dbName) {
            database — reads as empty, never an error). */
         offerings: await readColl(RECORD_COLLECTIONS.offerings),
         teachingAssignments: await readColl(RECORD_COLLECTIONS.teachingAssignments),
+        teacherAttendance: await readColl(RECORD_COLLECTIONS.teacherAttendance),
       };
     }
     const sessionsCount = names.includes('sessions') ? await db.collection('sessions').countDocuments() : 0;
@@ -189,6 +191,8 @@ async function snapshotFromApi(baseUrl, adminId, password) {
   let offeringsNote = null;
   let teachingAssignments = [];
   let teachingAssignmentsNote = null;
+  let teacherAttendance = [];
+  let teacherAttendanceNote = null;
   try {
     const offRes = await apiCall(baseUrl, '/api/offerings', { token });
     offerings = offRes.offerings || [];
@@ -200,6 +204,12 @@ async function snapshotFromApi(baseUrl, adminId, password) {
     teachingAssignments = taRes.assignments || [];
   } catch (err) {
     teachingAssignmentsNote = `Teaching assignments could not be read from the API (${err.message}) — the snapshot carries none.`;
+  }
+  try {
+    const taAttRes = await apiCall(baseUrl, '/api/teacher-attendance?all=1', { token });
+    teacherAttendance = taAttRes.records || [];
+  } catch (err) {
+    teacherAttendanceNote = `Teacher attendance could not be read from the API (${err.message}) — the snapshot carries none.`;
   }
   const rows = report.lectures || [];
   const lectureMap = new Map();
@@ -230,6 +240,7 @@ async function snapshotFromApi(baseUrl, adminId, password) {
     leaves: leavesRes.leaves || [],
     offerings,
     teachingAssignments,
+    teacherAttendance,
     audit: auditRes.audit || [],
     exports: histRes.history || [],
     settings: { defaulterThreshold: settingsRes.defaulterThreshold },
@@ -239,6 +250,7 @@ async function snapshotFromApi(baseUrl, adminId, password) {
       leave: maxSeq(leavesRes.leaves || [], 'LV'), audit: (auditRes.audit || []).length,
       offering: maxSeq(offerings, 'OFF'),
       teachingAssignment: maxSeq(teachingAssignments, 'TA'),
+      teacherAttendance: maxSeq(teacherAttendance, 'TATT'),
       export: (histRes.history || []).length,
     },
   };
@@ -255,8 +267,10 @@ async function snapshotFromApi(baseUrl, adminId, password) {
       'Export history is the API-visible recent history (server returns at most 200 entries).',
       'Subject offerings are exact API values (Admin list, including inactive).',
       'Teaching assignments are exact API values (Admin list, including inactive).',
+      'Teacher attendance records are exact API values (Admin register, all dates).',
       ...(offeringsNote ? [offeringsNote] : []),
       ...(teachingAssignmentsNote ? [teachingAssignmentsNote] : []),
+      ...(teacherAttendanceNote ? [teacherAttendanceNote] : []),
     ],
   });
 }

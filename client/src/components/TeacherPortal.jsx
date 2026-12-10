@@ -7,6 +7,7 @@ import LeaveLetter from './LeaveLetter.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
 import { NewsSection, LatestNews } from './News.jsx';
 import { MyTimetable } from './TimetableBuilder.jsx';
+import { MyTeacherAttendance } from './TeacherAttendance.jsx';
 import {
   I, HeroRow, StatCard, AttendanceChart, QuickActions, TodayLectures, RecentActivity,
   fetchDailySeries, weekDates, monthDates, todayLocal, lectureProgress, relDay,
@@ -2169,6 +2170,7 @@ export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard
       {tab === 'lectures' && <LecturesView teacher={teacher} data={data} />}
       {tab === 'subjects' && <MySubjects teacher={teacher} data={data} />}
       {tab === 'timetable' && <MyTimetable role="teacher" />}
+      {tab === 'teacher-attendance' && <MyTeacherAttendance />}
       {tab === 'news' && <NewsSection />}
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName={teacher.name} data={data} />}

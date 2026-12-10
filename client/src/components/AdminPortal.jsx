@@ -8,6 +8,7 @@ import { NewsSection } from './News.jsx';
 import { OfferingsSection } from './Offerings.jsx';
 import { TeachingAssignmentsSection } from './TeachingAssignments.jsx';
 import { TimetableBuilder } from './TimetableBuilder.jsx';
+import { TeacherAttendanceSection } from './TeacherAttendance.jsx';
 
 /* Super Admin: the audit trail — attendance corrections (with old/new
    status and the required reason), card reissues and student
@@ -88,6 +89,8 @@ function AuditLog() {
     'timetable-create': 'Timetable entry created',
     'timetable-publish': 'Timetable published',
     'timetable-revision': 'Timetable entry revised',
+    'teacher-attendance-mark': 'Teacher attendance marked',
+    'teacher-attendance-export': 'Teacher attendance exported',
     'timetable-update': 'Timetable entry updated',
     'timetable-deactivate': 'Timetable entry deactivated',
     'timetable-reactivate': 'Timetable entry reactivated',
@@ -1715,6 +1718,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'register' && <Register data={data} refresh={refresh} role="admin" preset={preset} />}
       {tab === 'lectures' && <LecturesView data={data} />}
       {tab === 'timetable' && (<><TimetableBuilder data={data} /><HolidaysCard /></>)}
+      {tab === 'teacher-attendance' && <TeacherAttendanceSection />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
       {tab === 'offerings' && <OfferingsSection data={data} refresh={refresh} goTo={goTo} />}
       {tab === 'teaching' && <TeachingAssignmentsSection data={data} preset={preset} />}

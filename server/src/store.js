@@ -104,6 +104,17 @@ function migrate(data) {
     }, 0);
     changed = true;
   }
+  /* Phase 10D+: teacher attendance (HOD marks teachers). Document
+     array is the demo/rollback copy; production migrates it into
+     the teacherattendance collection. Starts empty. */
+  if (!Array.isArray(data.teacherAttendance)) { data.teacherAttendance = []; changed = true; }
+  if (!Number.isFinite(Number(data.counters.teacherAttendance))) {
+    data.counters.teacherAttendance = (data.teacherAttendance || []).reduce((m, a) => {
+      const n = Number(String(a.id || '').replace('TATT-', ''));
+      return Number.isFinite(n) && n > m ? n : m;
+    }, 0);
+    changed = true;
+  }
   if (!Number.isFinite(Number(data.settings.workloadWarningAssignments))) {
     data.settings.workloadWarningAssignments = 6; changed = true;
   }
@@ -361,7 +372,7 @@ async function initRecords(mongoose) {
     if (backfilled) console.log(`[RollSync] lecture lifecycle backfill: ${backfilled} lecture(s) gained lifecycle fields (status Closed).`);
     const stamp = db.storageMigration;
     const have = await records.counts();
-    if (stamp && stamp.lectures === have.lectures && stamp.attendance === have.attendance && stamp.audit === have.audit && stamp.offerings === have.offerings && stamp.teachingAssignments === have.teachingAssignments) return;
+    if (stamp && stamp.lectures === have.lectures && stamp.attendance === have.attendance && stamp.audit === have.audit && stamp.offerings === have.offerings && stamp.teachingAssignments === have.teachingAssignments && stamp.teacherAttendance === have.teacherAttendance) return;
     const report = await records.migrateFrom(db);
     const verify = await records.verifyAgainst(db);
     db.storageMigration = {
@@ -371,6 +382,7 @@ async function initRecords(mongoose) {
       audit: verify.actual.audit,
       offerings: verify.actual.offerings,
       teachingAssignments: verify.actual.teachingAssignments,
+      teacherAttendance: verify.actual.teacherAttendance,
       report,
       verified: verify.match,
     };

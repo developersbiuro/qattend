@@ -4855,3 +4855,74 @@ test('phase10d conflicts still enforced for drafts (teacher/class/room/duplicate
   assert.match(roomClash.json.error, /Room conflict/);
   await resetAll();
 });
+
+test('phase10d+ teacher attendance: HOD marks, unique per day, past-date reason, permissions, summary, export', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const today = p4today();
+  const month = today.slice(0, 7);
+  /* Register lists active teachers unmarked. */
+  const reg = await req('GET', `/api/teacher-attendance?date=${today}`, ADM);
+  assert.equal(reg.status, 200, JSON.stringify(reg.json));
+  assert.ok(reg.json.teachers.length >= 2 && reg.json.teachers.every((t) => t.status === null), 'starts unmarked');
+  /* Bulk mark. */
+  const marked = await req('POST', '/api/teacher-attendance', {
+    ...ADM, body: { date: today, marks: [
+      { teacherId: 'T-101', status: 'Present' },
+      { teacherId: 'T-102', status: 'Late', remarks: 'Traffic' },
+    ] },
+  });
+  assert.equal(marked.status, 200, JSON.stringify(marked.json));
+  assert.equal(marked.json.created, 2);
+  /* Re-mark same day updates the SAME record (unique teacher+date). */
+  const remark = await req('POST', '/api/teacher-attendance', {
+    ...ADM, body: { date: today, marks: [{ teacherId: 'T-102', status: 'Present' }] },
+  });
+  assert.equal(remark.json.updated, 1, 'same-day change updates in place');
+  const all = await req('GET', '/api/teacher-attendance?all=1', ADM);
+  assert.equal(all.json.records.filter((r) => r.teacherId === 'T-102' && r.date === today).length, 1, 'one record per teacher per day');
+  assert.equal(all.json.records.find((r) => r.teacherId === 'T-102').history.length, 1, 'change history kept');
+  /* Validation: bad status, unknown teacher, future date. */
+  assert.equal((await req('POST', '/api/teacher-attendance', { ...ADM, body: { date: today, marks: [{ teacherId: 'T-101', status: 'Holiday' }] } })).status, 400);
+  assert.equal((await req('POST', '/api/teacher-attendance', { ...ADM, body: { date: today, marks: [{ teacherId: 'T-999', status: 'Present' }] } })).status, 400);
+  assert.equal((await req('POST', '/api/teacher-attendance', { ...ADM, body: { date: p4plus(3), marks: [{ teacherId: 'T-101', status: 'Present' }] } })).status, 400, 'future date refused');
+  /* Past date: first mark allowed, CHANGE requires reason. */
+  const past = p4plus(-2);
+  assert.equal((await req('POST', '/api/teacher-attendance', { ...ADM, body: { date: past, marks: [{ teacherId: 'T-101', status: 'Absent' }] } })).status, 200);
+  const noReason = await req('POST', '/api/teacher-attendance', { ...ADM, body: { date: past, marks: [{ teacherId: 'T-101', status: 'Leave' }] } });
+  assert.equal(noReason.status, 400, 'past-date change without reason refused');
+  assert.match(noReason.json.error, /requires a reason/);
+  const withReason = await req('POST', '/api/teacher-attendance', { ...ADM, body: { date: past, reason: 'Leave application approved', marks: [{ teacherId: 'T-101', status: 'Leave' }] } });
+  assert.equal(withReason.status, 200, JSON.stringify(withReason.json));
+  /* Permissions: teacher cannot mark/read register; student nothing. */
+  assert.equal((await req('POST', '/api/teacher-attendance', { token: tokens.t101, body: { date: today, marks: [{ teacherId: 'T-101', status: 'Present' }] } })).status, 403);
+  assert.equal((await req('GET', `/api/teacher-attendance?date=${today}`, { token: tokens.t101 })).status, 403);
+  assert.equal((await req('GET', '/api/teacher-attendance/mine', { token: tokens.student })).status, 403);
+  assert.equal((await req('GET', '/api/teacher-attendance/summary', { token: tokens.t101 })).status, 403);
+  /* Teacher sees own only + monthly summary maths. */
+  const mine = await req('GET', `/api/teacher-attendance/mine?month=${month}`, { token: tokens.t101 });
+  assert.equal(mine.status, 200);
+  assert.ok(mine.json.records.every((r) => r.teacherId === 'T-101'), 'own records only');
+  /* T-101 this month: today Present + (past Leave if same month). */
+  const expectedTotal = past.startsWith(month) ? 2 : 1;
+  assert.equal(mine.json.summary.total, expectedTotal);
+  assert.equal(mine.json.summary.percentage, 100, '(Present+Late)/(Total-Leave)');
+  /* Admin monthly summary + CSV export + audit. */
+  const summary = await req('GET', `/api/teacher-attendance/summary?month=${month}`, ADM);
+  assert.equal(summary.status, 200);
+  const row101 = summary.json.rows.find((r) => r.teacherId === 'T-101');
+  assert.equal(row101.Present, 1);
+  const exp = await req('GET', `/api/teacher-attendance/export?month=${month}`, ADM);
+  assert.equal(exp.status, 200);
+  assert.match(exp.text, /Date,Teacher ID,Teacher,Department,Status/);
+  assert.match(exp.text, /T-101/);
+  const audit = await req('GET', '/api/audit?limit=200', ADM);
+  assert.ok(audit.json.audit.some((x) => x.type === 'teacher-attendance-mark'), 'marks audited');
+  assert.ok(audit.json.audit.some((x) => x.type === 'teacher-attendance-export'), 'export audited');
+  /* Backup carries teacher attendance (store + API). */
+  const snap = backupLib.buildSnapshot({ method: 'test', source: 'store-layer', data: store.getDB() });
+  assert.ok(snap.counts.teacherAttendance >= 2, 'snapshot counts teacher attendance');
+  const apiSnap = await backupLib.snapshotFromApi(base, 'admin', 'Admin#123');
+  assert.equal(apiSnap.counts.teacherAttendance, snap.counts.teacherAttendance, 'API backup counts teacher attendance');
+  await resetAll();
+});

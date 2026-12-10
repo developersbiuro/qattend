@@ -3052,6 +3052,139 @@ app.post('/api/timetable/:id/generate', ah(async (req, res) => {
   res.json({ ok: true, entry, generation });
 }));
 
+
+/* ============ Phase 10D+: Teacher Attendance (HOD marks teachers) ============
+   Owner: "HOD teacher ki attendance lgay". One record per teacher per
+   day (unique teacherId+date in the records layer). Only Admin/HOD
+   mark or edit; a teacher reads only his own; students have no
+   access. Changing a PAST date requires a reason; every mark/change
+   is audit-logged with who/when. */
+const TEACHER_ATT_STATUSES = ['Present', 'Absent', 'Late', 'Leave'];
+const teacherAttSummary = (records) => {
+  const c = { Present: 0, Absent: 0, Late: 0, Leave: 0, total: records.length };
+  for (const r of records) if (c[r.status] !== undefined) c[r.status] += 1;
+  const eligible = c.total - c.Leave;
+  c.percentage = eligible > 0 ? Math.round(((c.Present + c.Late) / eligible) * 1000) / 10 : null;
+  return c;
+};
+
+app.get('/api/teacher-attendance', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const all = await records.listTeacherAttendance();
+  if (req.query.all === '1') return res.json({ ok: true, records: all });
+  const date = String(req.query.date || todayStr());
+  if (!isDateStr(date)) return res.status(400).json({ ok: false, error: 'Date must be YYYY-MM-DD.' });
+  const byTeacher = new Map(all.filter((r) => r.date === date).map((r) => [r.teacherId, r]));
+  const teachers = db().teachers.filter((t) => t.active !== false).map((t) => {
+    const rec = byTeacher.get(t.teacherId) || null;
+    return {
+      teacherId: t.teacherId, name: t.name, department: t.department || '',
+      status: rec ? rec.status : null, remarks: rec ? rec.remarks || '' : '',
+      markedBy: rec ? rec.markedByName || rec.markedBy || null : null,
+      markedAt: rec ? rec.updatedAt || rec.markedAt || null : null,
+    };
+  });
+  res.json({ ok: true, date, teachers, summary: teacherAttSummary(all.filter((r) => r.date === date)) });
+}));
+
+app.post('/api/teacher-attendance', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const b = req.body || {};
+  const date = String(b.date || todayStr());
+  if (!isDateStr(date)) return res.status(400).json({ ok: false, error: 'Date must be YYYY-MM-DD.' });
+  if (date > todayStr()) return res.status(400).json({ ok: false, error: 'Teacher attendance cannot be marked for a future date.' });
+  const marks = Array.isArray(b.marks) ? b.marks : [];
+  if (!marks.length) return res.status(400).json({ ok: false, error: 'No marks sent.' });
+  const reason = String(b.reason || '').trim();
+  const isPast = date < todayStr();
+  let created = 0; let updated = 0; const changes = [];
+  for (const m of marks) {
+    const teacherId = String(m.teacherId || '').trim();
+    const status = String(m.status || '').trim();
+    if (!TEACHER_ATT_STATUSES.includes(status)) {
+      return res.status(400).json({ ok: false, error: `Invalid status "${status}" for ${teacherId} — use Present, Absent, Late or Leave.` });
+    }
+    const teacher = db().teachers.find((t) => t.teacherId === teacherId);
+    if (!teacher) return res.status(400).json({ ok: false, error: `Teacher "${teacherId}" does not exist.` });
+    if (teacher.active === false) return res.status(400).json({ ok: false, error: `Teacher ${teacher.name} (${teacherId}) is deactivated.` });
+    const remarks = String(m.remarks || '').trim().slice(0, 300);
+    const existing = await records.getTeacherAttendance(teacherId, date);
+    const now = new Date().toISOString();
+    if (!existing) {
+      if (!db().counters) db().counters = {};
+      db().counters.teacherAttendance = (db().counters.teacherAttendance || 0) + 1;
+      const doc = {
+        id: `TATT-${db().counters.teacherAttendance}`, teacherId, teacherName: teacher.name,
+        department: teacher.department || '', date, status, remarks,
+        markedBy: req.actor.id, markedByName: req.actor.name || req.actor.id, markedAt: now,
+        updatedAt: now, history: [],
+      };
+      const r = await records.createTeacherAttendance(doc);
+      if (r.created) { created += 1; changes.push(`${teacher.name} (${teacherId}): ${status}`); }
+      else if (r.record.status !== status || (r.record.remarks || '') !== remarks) {
+        if (isPast && !reason) return res.status(400).json({ ok: false, error: 'Changing teacher attendance for a past date requires a reason.' });
+        await records.updateTeacherAttendance(r.record.id, {
+          status, remarks, updatedAt: now,
+          history: [...(r.record.history || []), { from: r.record.status, to: status, by: req.actor.name || req.actor.id, at: now, reason }],
+        });
+        updated += 1; changes.push(`${teacher.name} (${teacherId}): ${r.record.status} → ${status}`);
+      }
+    } else if (existing.status !== status || (existing.remarks || '') !== remarks) {
+      if (isPast && !reason) return res.status(400).json({ ok: false, error: 'Changing teacher attendance for a past date requires a reason.' });
+      await records.updateTeacherAttendance(existing.id, {
+        status, remarks, updatedAt: now,
+        history: [...(existing.history || []), { from: existing.status, to: status, by: req.actor.name || req.actor.id, at: now, reason }],
+      });
+      updated += 1; changes.push(`${teacher.name} (${teacherId}): ${existing.status} → ${status}`);
+    }
+  }
+  if (changes.length) {
+    await addAudit({
+      type: 'teacher-attendance-mark', ...auditActor(req),
+      reason: `Teacher attendance ${date}: ${changes.join('; ')}${reason ? ` — reason: ${reason}` : ''}`,
+    });
+    store.persist();
+  }
+  res.json({ ok: true, date, created, updated, changed: changes.length });
+}));
+
+app.get('/api/teacher-attendance/mine', ah(async (req, res) => {
+  if (!req.actor || req.actor.role !== 'teacher') {
+    return res.status(403).json({ ok: false, error: 'Only a teacher can view his own teacher attendance.' });
+  }
+  const month = String(req.query.month || todayStr().slice(0, 7));
+  const all = (await records.listTeacherAttendance()).filter((r) => r.teacherId === req.actor.id);
+  const monthRecords = all.filter((r) => r.date.startsWith(month)).sort((a, b) => a.date.localeCompare(b.date));
+  res.json({ ok: true, month, records: monthRecords, summary: teacherAttSummary(monthRecords) });
+}));
+
+app.get('/api/teacher-attendance/summary', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const month = String(req.query.month || todayStr().slice(0, 7));
+  if (!/^\d{4}-\d{2}$/.test(month)) return res.status(400).json({ ok: false, error: 'Month must be YYYY-MM.' });
+  const all = (await records.listTeacherAttendance()).filter((r) => r.date.startsWith(month));
+  const rows = db().teachers.filter((t) => t.active !== false).map((t) => ({
+    teacherId: t.teacherId, name: t.name, department: t.department || '',
+    ...teacherAttSummary(all.filter((r) => r.teacherId === t.teacherId)),
+  }));
+  res.json({ ok: true, month, rows });
+}));
+
+app.get('/api/teacher-attendance/export', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const month = String(req.query.month || todayStr().slice(0, 7));
+  if (!/^\d{4}-\d{2}$/.test(month)) return res.status(400).json({ ok: false, error: 'Month must be YYYY-MM.' });
+  const all = (await records.listTeacherAttendance()).filter((r) => r.date.startsWith(month))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.teacherName.localeCompare(b.teacherName));
+  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = ['Date,Teacher ID,Teacher,Department,Status,Remarks,Marked By'];
+  for (const r of all) lines.push([r.date, r.teacherId, r.teacherName, r.department, r.status, r.remarks || '', r.markedByName || r.markedBy || ''].map(esc).join(','));
+  await addAudit({ type: 'teacher-attendance-export', ...auditActor(req), reason: `Teacher attendance exported for ${month} (${all.length} records)` });
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="rollsync-teacher-attendance-${month}.csv"`);
+  res.send('﻿' + lines.join('\n'));
+}));
+
 /* ------------------- Phase 7: holidays (G-01) --------------------- */
 /* Admin-managed holiday list in the main document. Staff read it
    (Admin sees active + inactive; teachers active only). Creating an

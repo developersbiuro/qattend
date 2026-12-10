@@ -105,6 +105,29 @@ export const GUIDES = {
     ],
     notes: ['Attendance My Lectures se mark hoti hai; ye sirf schedule hai.'],
   },
+  teacherAttendance: {
+    title: 'Teacher Attendance Guide',
+    about: 'HOD/Super Admin har teacher ki rozana attendance lagata hai — Present, Absent, Late ya Leave.',
+    steps: [
+      'Date select karen (default aaj). Saare active teachers ki list aa jayegi.',
+      'Har teacher ke samne Present / Absent / Late / Leave dabayen. Remarks optional hain.',
+      'Sab present hon to "Mark All Present" dabayen, phir jo absent/late hai usay badal den.',
+      '"Save Attendance" dabayen — ek hi dafa saari save ho jati hai.',
+      'Purani date ki attendance badalni ho to date select kar ke wajah (reason) lazmi likhen.',
+      'Neeche Monthly Summary me har teacher ke Present/Absent/Late/Leave aur % dikhta hai; Export CSV se download karen.',
+    ],
+    notes: ['Ek teacher ki ek din me ek hi attendance hoti hai — dobara save karne se wahi record update hota hai.', 'Har mark/change audit log me likha jata hai ke kis ne kab lagayi.'],
+  },
+  myTeacherAttendance: {
+    title: 'My Attendance Guide (Teacher)',
+    about: 'Aap ki apni teacher attendance jo HOD/Super Admin lagata hai. Sirf aap ko dikhti hai.',
+    steps: [
+      'Month select karen — us month ki saari dates, status aur remarks dikhenge.',
+      'Upar Present/Absent/Late/Leave ka total aur percentage hai.',
+      'Koi entry ghalat lage to HOD ko batayen — wohi theek kar sakta hai, wajah ke saath.',
+    ],
+    notes: ['Percentage = (Present + Late) ÷ (Total − Leave).'],
+  },
   lectures: {
     title: 'My Lectures Guide (Lecture-wise)',
     about: 'Aap ke lectures order me: Morning section aur Evening section, 1st Lecture, 2nd Lecture, 3rd Lecture… period number aur time ke saath.',
