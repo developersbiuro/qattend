@@ -80,6 +80,19 @@ function migrate(data) {
   if (!Number.isFinite(Number(data.counters.timetable))) { data.counters.timetable = 0; changed = true; }
   /* Phase 7 (G-01): Admin-managed holidays live in the main document. */
   if (!Array.isArray(data.holidays)) { data.holidays = []; changed = true; }
+  /* Phase 10B: subject offerings. The document array is the
+     demo/rollback copy; in production the records layer migrates it
+     into the offerings collection (initRecords below). Starts empty
+     — no offering is ever invented by migration. */
+  if (!Array.isArray(data.offerings)) { data.offerings = []; changed = true; }
+  if (!data.counters) data.counters = {};
+  if (!Number.isFinite(Number(data.counters.offering))) {
+    data.counters.offering = (data.offerings || []).reduce((m, o) => {
+      const n = Number(String(o.id || '').replace('OFF-', ''));
+      return Number.isFinite(n) && n > m ? n : m;
+    }, 0);
+    changed = true;
+  }
   if (!Number.isFinite(Number(data.counters.holiday))) { data.counters.holiday = 0; changed = true; }
   /* Phase 4: lectures that predate the lifecycle gain its fields in
      the document copy too (status Closed — they were held and marked
@@ -290,7 +303,7 @@ async function initRecords(mongoose) {
     if (backfilled) console.log(`[RollSync] lecture lifecycle backfill: ${backfilled} lecture(s) gained lifecycle fields (status Closed).`);
     const stamp = db.storageMigration;
     const have = await records.counts();
-    if (stamp && stamp.lectures === have.lectures && stamp.attendance === have.attendance && stamp.audit === have.audit) return;
+    if (stamp && stamp.lectures === have.lectures && stamp.attendance === have.attendance && stamp.audit === have.audit && stamp.offerings === have.offerings) return;
     const report = await records.migrateFrom(db);
     const verify = await records.verifyAgainst(db);
     db.storageMigration = {
@@ -298,6 +311,7 @@ async function initRecords(mongoose) {
       lectures: verify.actual.lectures,
       attendance: verify.actual.attendance,
       audit: verify.actual.audit,
+      offerings: verify.actual.offerings,
       report,
       verified: verify.match,
     };

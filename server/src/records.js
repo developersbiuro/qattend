@@ -20,6 +20,8 @@
  *                 existing "already marked" outcome — never a 500,
  *                 never a second record.
  *   auditlogs   — one document per audit entry (append-only writes).
+ *   offerings   — Phase 10B subject offerings (subject x class scope
+ *                 x semester/session), unique active offering key.
  *
  * Everything else (students, teachers, subjects, leaves, settings…)
  * stays in the main document, exactly as before — the approved
@@ -54,6 +56,16 @@ const crypto = require('crypto');
 
 const lectureKeyOf = (l) => [l.date, l.department, l.session, l.shift, l.subject, l.teacherId].join('|');
 const pairOf = (lectureId, studentId) => `${lectureId}|${studentId}`;
+/* Phase 10B: an offering's identity for duplicate prevention — the
+   catalogue subject in one exact class scope for one effective
+   period. The same subject in a different semester / session /
+   group (the owner's "aagey peeche" rule) is a DIFFERENT key and
+   therefore allowed; overlapping-period duplicates with different
+   exact dates are caught one layer up in the API validation. */
+const offeringKeyOf = (o) => [
+  o.subjectId, o.department, o.programme, o.session, o.semester, o.shift,
+  o.groupId || '', o.effectiveFrom || '', o.effectiveTo || '',
+].join('|');
 const seqOf = (doc) => {
   if (Number.isFinite(Number(doc.seq))) return Number(doc.seq);
   const m = /-(\d+)$/.exec(String(doc.id || ''));
@@ -80,6 +92,7 @@ const docBackend = {
     if (!Array.isArray(db.lectures)) db.lectures = [];
     if (!Array.isArray(db.attendance)) db.attendance = [];
     if (!Array.isArray(db.audit)) db.audit = [];
+    if (!Array.isArray(db.offerings)) db.offerings = [];
     return db;
   },
   async list(kind) { return [...this.arrays()[kind]]; },
@@ -148,6 +161,23 @@ const docBackend = {
     db.audit.push(doc); docSource.persist();
     return doc;
   },
+  async getOfferingById(id) { return this.arrays().offerings.find((o) => o.id === id) || null; },
+  async insertOffering(doc) {
+    const db = this.arrays();
+    if (db.offerings.some((o) => o.id === doc.id)) throw dupError('offering id');
+    if (doc.active !== false && db.offerings.some((o) => o.active !== false && offeringKeyOf(o) === offeringKeyOf(doc))) throw dupError('offering key');
+    db.offerings.push(doc); docSource.persist();
+    return doc;
+  },
+  async updateOfferingById(id, patch) {
+    const db = this.arrays();
+    const rec = db.offerings.find((o) => o.id === id);
+    if (!rec) return null;
+    const next = { ...rec, ...patch };
+    if (next.active !== false && db.offerings.some((o) => o.id !== id && o.active !== false && offeringKeyOf(o) === offeringKeyOf(next))) throw dupError('offering key');
+    Object.assign(rec, patch); docSource.persist();
+    return rec;
+  },
   async count(kind) { return this.arrays()[kind].length; },
   async clear(kind) { const db = this.arrays(); db[kind] = []; docSource.persist(); },
 };
@@ -157,6 +187,7 @@ const docBackend = {
 let LectureModel = null;
 let AttendanceModel = null;
 let AuditModel = null;
+let OfferingModel = null;
 
 function bindMongo(mongoose) {
   if (LectureModel) return;
@@ -179,9 +210,23 @@ function bindMongo(mongoose) {
     id: { type: String, unique: true },
     seq: Number,
   }, { ...loose, collection: 'auditlogs' });
+  const offeringSchema = new mongoose.Schema({
+    id: { type: String, unique: true },
+    seq: Number,
+    offeringKey: String,
+  }, { ...loose, collection: 'offerings' });
+  /* Duplicate prevention at the database level for ACTIVE offerings:
+     the same subject in the same class scope for the same effective
+     period can exist once; an inactive (historical) offering never
+     blocks a fresh one, and a different semester/session/group is a
+     different key (owner's aagey-peeche rule). */
+  offeringSchema.index({ offeringKey: 1 }, { unique: true, partialFilterExpression: { active: true } });
+  offeringSchema.index({ subjectId: 1 });
+  offeringSchema.index({ department: 1, programme: 1, session: 1, semester: 1 });
   LectureModel = mongoose.models.RollSyncLecture || mongoose.model('RollSyncLecture', lectureSchema);
   AttendanceModel = mongoose.models.RollSyncAttendance || mongoose.model('RollSyncAttendance', attendanceSchema);
   AuditModel = mongoose.models.RollSyncAudit || mongoose.model('RollSyncAudit', auditSchema);
+  OfferingModel = mongoose.models.RollSyncOffering || mongoose.model('RollSyncOffering', offeringSchema);
 }
 
 const strip = (d) => {
@@ -192,7 +237,7 @@ const strip = (d) => {
 
 const mongoBackend = {
   name: 'mongo',
-  models: () => ({ lectures: LectureModel, attendance: AttendanceModel, audit: AuditModel }),
+  models: () => ({ lectures: LectureModel, attendance: AttendanceModel, audit: AuditModel, offerings: OfferingModel }),
   async list(kind) {
     const docs = await this.models()[kind].find({}).lean();
     return docs.map(strip).sort(bySeq);
@@ -232,6 +277,15 @@ const mongoBackend = {
     return r.deletedCount > 0;
   },
   async insertAudit(doc) { await AuditModel.create({ ...doc, seq: seqOf(doc) }); return doc; },
+  async getOfferingById(id) { return strip(await OfferingModel.findOne({ id }).lean()); },
+  async insertOffering(doc) { await OfferingModel.create({ ...doc, seq: seqOf(doc), offeringKey: offeringKeyOf(doc) }); return doc; },
+  async updateOfferingById(id, patch) {
+    const cur = await OfferingModel.findOne({ id }).lean();
+    if (!cur) return null;
+    const next = { ...strip(cur), ...patch };
+    const d = await OfferingModel.findOneAndUpdate({ id }, { $set: { ...patch, offeringKey: offeringKeyOf(next) } }, { new: true }).lean();
+    return strip(d);
+  },
   async count(kind) { return this.models()[kind].countDocuments(); },
   async clear(kind) { await this.models()[kind].deleteMany({}); },
 };
@@ -268,6 +322,26 @@ const withAttendanceReadDefaults = (a) => (a
 
 async function listAttendance() { return backend().list('attendance'); }
 async function listAudit() { return backend().list('audit'); }
+async function listOfferings() { return backend().list('offerings'); }
+async function getOfferingById(id) { return backend().getOfferingById(id); }
+async function createOffering(doc) {
+  const b = backend();
+  try {
+    await b.insertOffering({ ...doc, offeringKey: offeringKeyOf(doc) });
+    return { offering: doc, created: true };
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const all = await b.list('offerings');
+      const winner = all.find((o) => o.active !== false && offeringKeyOf(o) === offeringKeyOf(doc));
+      if (winner) return { offering: winner, created: false };
+      const retry = { ...doc, id: fallbackId(doc.id) };
+      await b.insertOffering({ ...retry, offeringKey: offeringKeyOf(retry) });
+      return { offering: retry, created: true };
+    }
+    throw err;
+  }
+}
+async function updateOffering(id, patch) { return backend().updateOfferingById(id, patch); }
 
 async function findLectureByKey(fields) { return backend().getLectureByKey(lectureKeyOf(fields)); }
 async function getLectureById(id) { return backend().getLectureById(id); }
@@ -383,23 +457,25 @@ async function counts() {
     lectures: await b.count('lectures'),
     attendance: await b.count('attendance'),
     audit: await b.count('audit'),
+    offerings: await b.count('offerings'),
   };
 }
 
 /* Replace all three record sets (demo reset in mongo mode; restore
    tooling). In doc mode this simply re-points the document arrays. */
-async function replaceAll({ lectures = [], attendance = [], audit = [] }) {
+async function replaceAll({ lectures = [], attendance = [], audit = [], offerings = [] }) {
   const b = backend();
   if (b === docBackend) {
     const db = docSource.getDB();
-    db.lectures = lectures; db.attendance = attendance; db.audit = audit;
+    db.lectures = lectures; db.attendance = attendance; db.audit = audit; db.offerings = offerings;
     docSource.persist();
     return;
   }
-  await b.clear('lectures'); await b.clear('attendance'); await b.clear('audit');
+  await b.clear('lectures'); await b.clear('attendance'); await b.clear('audit'); await b.clear('offerings');
   for (const l of lectures) await b.insertLecture(l);
   for (const a of attendance) { const r = await insertAttendance(a); if (!r.inserted) continue; }
   for (const e of audit) await appendAudit(e);
+  for (const o of offerings) { try { await b.insertOffering({ ...o, offeringKey: offeringKeyOf(o) }); } catch (err) { if (!err || err.code !== 11000) throw err; } }
 }
 
 /* ---------------------------- migration ---------------------------- */
@@ -414,6 +490,7 @@ async function migrateFrom(source) {
     lectures: { in: 0, out: 0, merged: 0 },
     attendance: { in: 0, out: 0, duplicatesResolved: 0, duplicateIds: [] },
     audit: { in: 0, out: 0 },
+    offerings: { in: 0, out: 0 },
   };
   const idRemap = new Map();
   const seenKeys = new Map();
@@ -446,6 +523,21 @@ async function migrateFrom(source) {
     seenPairs.add(pair);
     report.attendance.out++;
   }
+  const seenOfferings = new Set((await b.list('offerings')).map((o) => o.id));
+  for (const o of source.offerings || []) {
+    report.offerings.in++;
+    if (seenOfferings.has(o.id)) { report.offerings.out++; continue; }
+    try {
+      await b.insertOffering({ ...o, offeringKey: offeringKeyOf(o) });
+      seenOfferings.add(o.id);
+      report.offerings.out++;
+    } catch (err) {
+      if (!err || err.code !== 11000) throw err;
+      /* An active duplicate already lives in the collection — the
+         collection copy wins, exactly like attendance pairs. */
+      report.offerings.out++;
+    }
+  }
   const seenAudit = new Set((await b.list('audit')).map((a) => a.id));
   for (const e of source.audit || []) {
     report.audit.in++;
@@ -471,10 +563,12 @@ async function verifyAgainst(source) {
     return pairOf(mapped, a.studentId);
   }));
   const auditIds = new Set((source.audit || []).map((a) => a.id));
+  const offeringIds = new Set((source.offerings || []).map((o) => o.id));
   const expected = {
     lectures: uniqLectures,
     attendance: pairs.size,
     audit: auditIds.size,
+    offerings: offeringIds.size,
   };
   const actual = await counts();
   /* Phase 6 correction: "verified" means every record the document
@@ -485,20 +579,22 @@ async function verifyAgainst(source) {
      go-live and the stamp reported verified:false forever despite a
      sound migration (observed live 2026-12-09 once audit entries
      began accumulating in the collection). */
-  const [colLectures, colAttendance, colAudit] = await Promise.all([b.list('lectures'), b.list('attendance'), b.list('audit')]);
+  const [colLectures, colAttendance, colAudit, colOfferings] = await Promise.all([b.list('lectures'), b.list('attendance'), b.list('audit'), b.list('offerings')]);
   const colLectureKeys = new Set((colLectures || []).map(lectureKeyOf));
   const colPairs = new Set((colAttendance || []).map((a) => pairOf(a.lectureId, a.studentId)));
   const colAuditIds = new Set((colAudit || []).map((a) => a.id));
+  const colOfferingIds = new Set((colOfferings || []).map((o) => o.id));
   const match =
     [...new Set((source.lectures || []).map(lectureKeyOf))].every((k) => colLectureKeys.has(k)) &&
     [...pairs].every((p) => colPairs.has(p)) &&
-    [...auditIds].every((id) => colAuditIds.has(id));
+    [...auditIds].every((id) => colAuditIds.has(id)) &&
+    [...offeringIds].every((id) => colOfferingIds.has(id));
   return { match, expected, actual };
 }
 
 module.exports = {
-  bindDocSource, bindMongo, setLegacyMode, mode, lectureKeyOf,
-  listLectures, listAttendance, listAudit,
+  bindDocSource, bindMongo, setLegacyMode, mode, lectureKeyOf, offeringKeyOf,
+  listLectures, listAttendance, listAudit, listOfferings, getOfferingById, createOffering, updateOffering,
   findLectureByKey, getLectureById, createLecture,
   findAttendance, attendanceForLecture, attendanceForStudent, insertAttendance, updateAttendance, removeAttendance,
   updateLecture, removeLecture, lectureLifecycleDefaults, backfillLectureLifecycle,

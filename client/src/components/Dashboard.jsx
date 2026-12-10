@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { COLLEGE_BUILDING } from '../assets/collegeBuilding.js';
+import { ROLLSYNC_MARK_LIGHT } from '../assets/rollsyncMarkLight.js';
 
 /* ------------------------------------------------------------------ */
 /* Small inline SVG icon set (stroke style, no emoji in the new UI).  */
@@ -123,6 +124,11 @@ export function Hero({ heading, showReports, goTo }) {
         </svg>
       </div>
       <div className="hero-cap" aria-hidden="true">{I.cap(120)}</div>
+      {/* Owner's instruction: RollSync mark as a large, subtle
+          watermark (MALAC silver style) — light recolour of the
+          exact artwork, FULLY inside the hero bounds (kata hua
+          nahi — no bleeding off any edge), behind the text. */}
+      <img className="hero-watermark" src={ROLLSYNC_MARK_LIGHT} alt="" aria-hidden="true" />
     </div>
   );
 }

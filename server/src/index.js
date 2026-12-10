@@ -2246,7 +2246,7 @@ app.post('/api/admin/reset-demo', async (req, res) => {
   store.reset();
   /* Phase 3: the record collections are reset to the seed's records
      too (a no-op in document mode, where the arrays ARE the store). */
-  await records.replaceAll({ lectures: db().lectures, attendance: db().attendance, audit: db().audit });
+  await records.replaceAll({ lectures: db().lectures, attendance: db().attendance, audit: db().audit, offerings: db().offerings || [] });
   /* Phase 7 sweep (G-17): the demo reset itself is a sensitive
      write — it leaves one audit entry in the fresh data saying so. */
   await addAudit({
@@ -4715,6 +4715,346 @@ app.put('/api/students/:id', ah(async (req, res) => {
   res.json({ ok: true, student: safeStudent(st), changed: true });
 }));
 
+/* ================= Phase 10B: Subject Offerings ===================== */
+/* An offering binds ONE catalogue subject to ONE class scope for one
+   batch: department + programme + session + semester + shift
+   (+ optional class group), with academic year, effective dates and
+   status. The catalogue subject itself is never bound to a semester
+   (owner rule): the same subject may be offered in the 2nd semester
+   to the 2022 batch and in the 1st or 3rd to the next batch — two
+   offerings, one catalogue record, neither disturbs the other.
+   Offerings live in their own collection via the records layer
+   (document array in demo/rollback mode), with a database-level
+   unique active key; overlapping-period duplicates are refused
+   here with a clear 409. Writes are Admin/HOD (requireAdmin);
+   teachers and students read only offerings relevant to them. */
+
+const offeringClassLabel = (o) => [
+  o.programme, o.session, o.semester ? `${o.semester} Sem` : '', o.shift,
+  o.groupName ? `Group ${o.groupName}` : '',
+].filter(Boolean).join(' · ');
+
+function offeringView(o) {
+  const sub = (db().subjects || []).find((x) => x.id === o.subjectId) || null;
+  const grp = o.groupId ? academicList('groups').find((g) => g.id === o.groupId) : null;
+  return {
+    ...o,
+    subjectName: sub ? sub.name : (o.subjectName || ''),
+    subjectCode: sub ? (sub.code || '') : (o.subjectCode || ''),
+    subjectType: sub ? (sub.subjectType || 'Theory') : (o.subjectType || 'Theory'),
+    groupName: grp ? grp.name : (o.groupName || ''),
+    classLabel: offeringClassLabel({ ...o, groupName: grp ? grp.name : o.groupName }),
+  };
+}
+
+/* Validate/normalise offering fields (create + edit merge). Returns
+   { fields } or { error, status }. Canonical academic spellings are
+   stored, so scope joins hold however the value was typed. */
+function offeringFields(b, base) {
+  const cur = base || {};
+  const pick = (key, alt) => (b[key] !== undefined ? String(b[key] ?? '').trim()
+    : (alt && b[alt] !== undefined ? String(b[alt] ?? '').trim() : String(cur[key] ?? '').trim()));
+  const canon = (kind, v) => { const r = v ? academicRecord(kind, v) : null; return r ? r.name : v; };
+  const fields = {
+    department: canon('departments', pick('department')),
+    programme: canon('programmes', pick('programme', 'program')),
+    session: canon('sessions', pick('session')),
+    semester: pick('semester'),
+    shift: canonicalShiftName(pick('shift')),
+    academicYear: pick('academicYear'),
+    effectiveFrom: pick('effectiveFrom') || null,
+    effectiveTo: pick('effectiveTo') || null,
+  };
+  for (const [key, label] of [['department', 'Department'], ['programme', 'Programme'], ['session', 'Session'], ['semester', 'Semester'], ['shift', 'Shift']]) {
+    if (!fields[key]) return { error: `${label} is required — an offering belongs to one exact class.` };
+  }
+  if (!SEMESTER_VALUES.includes(fields.semester)) {
+    return { error: `Semester "${fields.semester}" is not a valid semester — use one of ${SEMESTER_VALUES.join(', ')}.` };
+  }
+  /* References must resolve. A value being CHANGED (or newly set)
+     must name an ACTIVE record; an unchanged value whose record was
+     later deactivated may stay — history is never rewritten. */
+  const refCheck = (kind, label, value, curValue) => {
+    if (!academicRecord(kind, value)) return `${label} "${value}" does not exist — add it in Academic Structure first.`;
+    if (value !== curValue && !activeAcademicRecord(kind, value)) {
+      return `${label} "${value}" is deactivated — reactivate it in Academic Structure or choose another.`;
+    }
+    return null;
+  };
+  const refErr = refCheck('departments', 'Department', fields.department, cur.department)
+    || refCheck('programmes', 'Programme', fields.programme, cur.programme)
+    || refCheck('sessions', 'Session', fields.session, cur.session)
+    || (academicList('shifts').length ? refCheck('shifts', 'Shift', fields.shift, cur.shift) : null);
+  if (refErr) return { error: refErr };
+  const cascErr = cascadeError({ department: fields.department, program: fields.programme, semester: fields.semester });
+  if (cascErr) return { error: cascErr };
+  /* Catalogue subject: by id (the UI), or by name within the
+     department (API convenience). */
+  let subject = null;
+  const subjectIdIn = b.subjectId !== undefined ? String(b.subjectId ?? '').trim() : (cur.subjectId || '');
+  const subjectNameIn = b.subjectName !== undefined ? String(b.subjectName ?? '').trim()
+    : (b.subject !== undefined ? String(b.subject ?? '').trim() : '');
+  if (subjectIdIn) subject = (db().subjects || []).find((x) => x.id === subjectIdIn) || null;
+  else if (subjectNameIn) {
+    subject = (db().subjects || []).find((x) => x.name.toLowerCase() === subjectNameIn.toLowerCase() && x.department === fields.department)
+      || (db().subjects || []).find((x) => x.name.toLowerCase() === subjectNameIn.toLowerCase()) || null;
+  }
+  if (!subject) return { error: 'Choose a subject from the catalogue — add it first with "+ Add new subject" if it is not there yet.' };
+  const subjectChanged = !base || subject.id !== cur.subjectId;
+  if (subjectChanged && subject.active === false) {
+    return { error: `Subject "${subject.name}" is deactivated and cannot be offered — reactivate it in Academic Structure first.` };
+  }
+  const applicable = subjectProgrammesOf(subject);
+  if (applicable.length && !applicable.some((p) => p.toLowerCase() === fields.programme.toLowerCase())) {
+    return { error: `Subject "${subject.name}" applies to ${applicable.join(', ')} — not to ${fields.programme}. Update its programme applicability in the catalogue, or choose another subject.` };
+  }
+  if (subject.department !== fields.department && !applicable.some((p) => p.toLowerCase() === fields.programme.toLowerCase())) {
+    return { error: `Subject "${subject.name}" belongs to the ${subject.department} department — to offer it to a ${fields.department} class, first add ${fields.programme} to its programme applicability in the catalogue.` };
+  }
+  fields.subjectId = subject.id;
+  fields.subjectName = subject.name;
+  fields.subjectCode = subject.code || '';
+  fields.subjectType = subject.subjectType || 'Theory';
+  /* Optional class group: must belong to this exact class scope on
+     every dimension the group defines. */
+  const groupIdIn = b.groupId !== undefined ? String(b.groupId ?? '').trim() : (cur.groupId || '');
+  if (!groupIdIn) { fields.groupId = null; fields.groupName = ''; }
+  else {
+    const group = academicList('groups').find((g) => g.id === groupIdIn) || null;
+    if (!group) return { error: `Class group "${groupIdIn}" does not exist — add it in Academic Structure (Groups) first.` };
+    if (group.active === false && group.id !== cur.groupId) {
+      return { error: `Class group "${group.name}" is deactivated and cannot take a new offering.` };
+    }
+    const mismatch = (label, gv, sv) => gv && String(gv).toLowerCase() !== String(sv).toLowerCase()
+      ? `Class group "${group.name}" is for ${label} "${gv}", not "${sv}" — pick a group of this class.` : null;
+    const gErr = mismatch('department', group.department, fields.department)
+      || mismatch('programme', group.programme, fields.programme)
+      || mismatch('session', group.session, fields.session)
+      || mismatch('semester', group.semester, fields.semester)
+      || mismatch('shift', group.shift, fields.shift);
+    if (gErr) return { error: gErr };
+    fields.groupId = group.id;
+    fields.groupName = group.name;
+  }
+  if (fields.academicYear && !/^\d{4}(-\d{2,4})?$/.test(fields.academicYear)) {
+    return { error: `Academic year "${fields.academicYear}" should look like 2026 or 2026-27.` };
+  }
+  for (const [key, label] of [['effectiveFrom', 'Effective start date'], ['effectiveTo', 'Effective end date']]) {
+    if (fields[key] && !isDateStr(fields[key])) return { error: `${label} must be a valid date (YYYY-MM-DD).` };
+  }
+  if (fields.effectiveFrom && fields.effectiveTo && fields.effectiveTo < fields.effectiveFrom) {
+    return { error: 'Effective end date cannot be before the start date.' };
+  }
+  let status = cur.status || 'Active';
+  if (b.status !== undefined) status = String(b.status || '').trim();
+  else if (b.active !== undefined) status = b.active === false ? 'Inactive' : 'Active';
+  if (!['Active', 'Inactive'].includes(status)) return { error: 'Offering status must be Active or Inactive.' };
+  fields.status = status;
+  fields.active = status === 'Active';
+  return { fields };
+}
+
+/* Duplicate prevention: another ACTIVE offering of the same subject
+   in the same class scope whose effective period overlaps. A
+   different semester, session or group is a different offering —
+   explicitly allowed (owner's aagey-peeche rule). */
+async function offeringDuplicate(fields, selfId) {
+  if (fields.active === false) return null;
+  const overlaps = (a, b2) => (!a.effectiveFrom || !b2.effectiveTo || a.effectiveFrom <= b2.effectiveTo)
+    && (!b2.effectiveFrom || !a.effectiveTo || b2.effectiveFrom <= a.effectiveTo);
+  const all = await records.listOfferings();
+  return all.find((o) => o.id !== selfId && o.active !== false
+    && o.subjectId === fields.subjectId
+    && o.department === fields.department && o.programme === fields.programme
+    && o.session === fields.session && o.semester === fields.semester
+    && o.shift === fields.shift && (o.groupId || null) === (fields.groupId || null)
+    && overlaps(o, fields)) || null;
+}
+const offeringDuplicateError = (fields) => ({
+  ok: false,
+  error: `"${fields.subjectName}" is already offered to ${offeringClassLabel(fields)} for an overlapping period — edit that offering instead of adding a duplicate. (A different semester, session or group is allowed.)`,
+});
+
+/* Who may read which offerings: Admin/HOD everything; a teacher the
+   active offerings inside his assigned scopes; a student the active
+   offerings of his own class (whole-class or his group). */
+function offeringVisibleTo(req, o) {
+  if (req.actor.role === 'admin') return true;
+  if (o.active === false) return false;
+  if (req.actor.role === 'teacher') {
+    return scopeAssigned(req.actor.record, {
+      department: o.department, session: o.session, shift: o.shift, subject: o.subjectName,
+    });
+  }
+  const st = req.actor.record;
+  return st.department === o.department && st.program === o.programme
+    && st.session === o.session && st.semester === o.semester && st.shift === o.shift
+    && (!o.groupId || o.groupId === st.groupId);
+}
+
+app.get('/api/offerings', ah(async (req, res) => {
+  const q = req.query || {};
+  let list = (await records.listOfferings()).filter((o) => offeringVisibleTo(req, o));
+  const eq = (v, f) => !f || String(v || '').toLowerCase() === String(f).toLowerCase();
+  list = list.filter((o) =>
+    eq(o.department, q.department) && eq(o.programme, q.programme || q.program)
+    && eq(o.session, q.session) && eq(o.semester, q.semester) && eq(o.shift, q.shift)
+    && eq(o.groupId, q.groupId) && eq(o.subjectId, q.subjectId)
+    && (!q.status || (q.status === 'Inactive' ? o.active === false : o.active !== false)));
+  if (q.search) {
+    const needle = String(q.search).toLowerCase();
+    list = list.filter((o) => `${o.subjectName} ${o.subjectCode || ''} ${offeringClassLabel(o)}`.toLowerCase().includes(needle));
+  }
+  list.sort((a, b2) => offeringClassLabel(a).localeCompare(offeringClassLabel(b2))
+    || String(a.subjectName).localeCompare(String(b2.subjectName)));
+  res.json({ ok: true, offerings: list.map(offeringView) });
+}));
+
+/* Migration dry-run (DP-6 direction): what WOULD be derived from the
+   legacy teacher checkbox assignments + catalogue fields, and why
+   nothing is created automatically. Legacy scopes carry no
+   programme/semester/group/academic-year — deriving those would
+   invent academic facts, so candidates are reported with their
+   blockers and the Admin adds real offerings through the form. */
+app.get('/api/offerings/migration-preview', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const candidates = [];
+  const seen = new Set();
+  const studentsIn = (dept, session, shift) => (db().students || [])
+    .filter((s) => s.department === dept && s.session === session && s.shift === shift);
+  for (const t of db().teachers || []) {
+    for (const a of t.assignments || []) {
+      const subjects = Array.isArray(a.subjects) ? a.subjects : [];
+      if (!subjects.length) {
+        candidates.push({
+          source: 'teacher-assignment', teacherId: t.teacherId, teacherName: t.name,
+          department: a.department, session: a.session, shift: a.shift, subjectName: '(all subjects of the class)',
+          blockers: ['Legacy scope ticks no subjects ("all subjects") — which subjects are actually offered is not recorded.'],
+        });
+        continue;
+      }
+      for (const subjectName of subjects) {
+        const key = `${subjectName}|${a.department}|${a.session}|${a.shift}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const sub = (db().subjects || []).find((x) => x.name === subjectName && x.department === a.department)
+          || (db().subjects || []).find((x) => x.name === subjectName) || null;
+        const studs = studentsIn(a.department, a.session, a.shift);
+        const programmes = [...new Set(studs.map((s) => s.program).filter(Boolean))];
+        const semesters = [...new Set(studs.map((s) => s.semester).filter(Boolean))];
+        const blockers = [
+          'Legacy assignment carries no programme/semester — inferred from current students only, not recorded fact.',
+          'Academic year and effective dates are not recorded anywhere.',
+        ];
+        if (!sub) blockers.push('No catalogue subject record with this name.');
+        else if (sub.active === false) blockers.push('Catalogue subject is deactivated.');
+        else if (sub.department !== a.department) blockers.push(`Catalogue subject belongs to ${sub.department}, not ${a.department}.`);
+        if (programmes.length !== 1) blockers.push(`Programme cannot be derived uniquely (${programmes.length ? programmes.join(', ') : 'no students in scope'}).`);
+        if (semesters.length !== 1) blockers.push(`Semester cannot be derived uniquely (${semesters.length ? semesters.join(', ') : 'no students in scope'}).`);
+        candidates.push({
+          source: 'teacher-assignment', teacherId: t.teacherId, teacherName: t.name,
+          department: a.department, session: a.session, shift: a.shift, subjectName,
+          subjectId: sub ? sub.id : null,
+          inferredProgramme: programmes.length === 1 ? programmes[0] : null,
+          inferredSemester: semesters.length === 1 ? semesters[0] : null,
+          blockers,
+        });
+      }
+    }
+  }
+  res.json({
+    ok: true,
+    applied: false,
+    wouldCreate: 0,
+    existingOfferings: (await records.listOfferings()).length,
+    candidates,
+    note: 'Dry-run only — nothing was created. Legacy scopes do not record programme, semester, group, academic year or effective dates, so deriving offerings would invent academic facts. Add real offerings with the Subject Offerings form; each candidate above shows what the legacy data suggests.',
+  });
+}));
+
+app.post('/api/offerings', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const parsed = offeringFields(req.body || {}, null);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const dup = await offeringDuplicate(parsed.fields, null);
+  if (dup) return res.status(409).json(offeringDuplicateError(parsed.fields));
+  if (!db().counters) db().counters = {};
+  db().counters.offering = (db().counters.offering || 0) + 1;
+  const now = new Date().toISOString();
+  const doc = {
+    id: `OFF-${db().counters.offering}`, ...parsed.fields,
+    createdAt: now, updatedAt: now,
+    createdBy: req.actor.id, createdByName: req.actor.name,
+  };
+  const { offering, created } = await records.createOffering(doc);
+  if (!created) return res.status(409).json(offeringDuplicateError(parsed.fields));
+  await addAudit({
+    type: 'offering-create', ...auditActor(req),
+    reason: `Subject offering created: ${doc.subjectName}${doc.subjectCode ? ` (${doc.subjectCode})` : ''} — ${offeringClassLabel(doc)}`,
+  });
+  store.persist();
+  res.json({ ok: true, offering: offeringView(offering) });
+}));
+
+app.put('/api/offerings/:id', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const cur = await records.getOfferingById(req.params.id);
+  if (!cur) return res.status(404).json({ ok: false, error: 'Subject offering not found.' });
+  const parsed = offeringFields(req.body || {}, cur);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const dup = await offeringDuplicate(parsed.fields, cur.id);
+  if (dup) return res.status(409).json(offeringDuplicateError(parsed.fields));
+  const changes = Object.entries(parsed.fields)
+    .filter(([k, v]) => JSON.stringify(v ?? null) !== JSON.stringify(cur[k] ?? null))
+    .map(([k, v]) => `${k}: ${cur[k] ?? ''} → ${v ?? ''}`);
+  if (!changes.length) return res.json({ ok: true, offering: offeringView(cur), changed: false });
+  let updated;
+  try {
+    updated = await records.updateOffering(cur.id, { ...parsed.fields, updatedAt: new Date().toISOString() });
+  } catch (err) {
+    if (err && err.code === 11000) return res.status(409).json(offeringDuplicateError(parsed.fields));
+    throw err;
+  }
+  await addAudit({
+    type: 'offering-update', ...auditActor(req),
+    reason: `Subject offering updated: ${updated.subjectName} — ${offeringClassLabel(updated)} (${changes.join('; ')})`,
+  });
+  store.persist();
+  res.json({ ok: true, offering: offeringView(updated), changed: true });
+}));
+
+for (const action of ['deactivate', 'reactivate']) {
+  app.post(`/api/offerings/:id/${action}`, ah(async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const cur = await records.getOfferingById(req.params.id);
+    if (!cur) return res.status(404).json({ ok: false, error: 'Subject offering not found.' });
+    const targetActive = action === 'reactivate';
+    if ((cur.active !== false) === targetActive) {
+      return res.json({ ok: true, offering: offeringView(cur), changed: false });
+    }
+    if (targetActive) {
+      const dup = await offeringDuplicate({ ...cur, active: true }, cur.id);
+      if (dup) return res.status(409).json(offeringDuplicateError(cur));
+    }
+    let updated;
+    try {
+      updated = await records.updateOffering(cur.id, {
+        active: targetActive, status: targetActive ? 'Active' : 'Inactive',
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (err && err.code === 11000) return res.status(409).json(offeringDuplicateError(cur));
+      throw err;
+    }
+    await addAudit({
+      type: `offering-${action}`, ...auditActor(req),
+      reason: `Subject offering ${action}d: ${updated.subjectName} — ${offeringClassLabel(updated)} (history preserved)`,
+    });
+    store.persist();
+    res.json({ ok: true, offering: offeringView(updated), changed: true });
+  }));
+}
+
 /* ---------------- Phase 3: academic structure ---------------------- */
 /* GAP-016: Departments, Programmes, Sessions, Semesters and Subjects
    are database-managed records. The Super Admin creates, edits and
@@ -4763,6 +5103,14 @@ async function academicDependencies(kind, rec) {
   }
   if (kind === 'rooms') {
     deps.timetable = timetableList().filter((e) => String(e.room || '').trim().toLowerCase() === String(rec.name).trim().toLowerCase()).length;
+  }
+  /* Phase 10B: subject offerings referencing this record. */
+  {
+    const offerings = await records.listOfferings();
+    const byField = { departments: 'department', programmes: 'programme', sessions: 'session', semesters: 'semester', shifts: 'shift' };
+    if (kind === 'subjects') deps.offerings = offerings.filter((o) => o.subjectId === rec.id).length;
+    else if (kind === 'groups') deps.offerings = offerings.filter((o) => o.groupId === rec.id).length;
+    else if (byField[kind]) deps.offerings = offerings.filter((o) => o[byField[kind]] === rec.name).length;
   }
   return deps;
 }
@@ -5020,6 +5368,16 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
       };
       const cascade = {};
       const lectures = await records.listLectures();
+      /* Phase 10B: offerings carry denormalised scope names; a
+         rename moves them too (subject/group match by stable id). */
+      const renameOfferings = async (field, idField) => {
+        let n = 0;
+        for (const o of await records.listOfferings()) {
+          const hit = idField ? o[idField] === rec.id : o[field] === oldName;
+          if (hit) { await records.updateOffering(o.id, { [field]: next.name }); n++; }
+        }
+        return n;
+      };
       const renameLectures = async (field) => {
         let n = 0;
         for (const l of lectures) {
@@ -5034,6 +5392,7 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         cascade.timetable = renameIn(timetableList(), 'department');
         cascade.teachers = renameIn(db().teachers, 'department');
         cascade.groups = renameIn(academicList('groups'), 'department');
+        cascade.offerings = await renameOfferings('department');
         let memberships = 0;
         (db().teachers || []).forEach((t) => {
           if (Array.isArray(t.departmentMemberships)) {
@@ -5045,10 +5404,12 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         cascade.students = renameIn(db().students, 'program');
         cascade.timetable = renameIn(timetableList(), 'programme');
         cascade.lectures = await renameLectures('programme');
+        cascade.offerings = await renameOfferings('programme');
       } else if (kind === 'sessions') {
         cascade.students = renameIn(db().students, 'session');
         cascade.lectures = await renameLectures('session');
         cascade.timetable = renameIn(timetableList(), 'session');
+        cascade.offerings = await renameOfferings('session');
       } else if (kind === 'semesters') {
         /* Student semester values are '7th'-style while academic
            names may be '7th Semester' — renameIn only moves values
@@ -5056,6 +5417,7 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         cascade.students = renameIn(db().students, 'semester');
         cascade.subjects = renameIn(db().subjects, 'semester');
         cascade.timetable = renameIn(timetableList(), 'semester');
+        cascade.offerings = await renameOfferings('semester');
       } else if (kind === 'subjects') {
         cascade.lectures = await renameLectures('subject');
         cascade.timetable = renameIn(timetableList(), 'subject');
@@ -5068,6 +5430,7 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
           });
         });
         cascade.teacherAssignments = assignmentEntries;
+        cascade.offerings = await renameOfferings('subjectName', 'subjectId');
       } else if (kind === 'shifts') {
         cascade.students = renameIn(db().students, 'shift');
         cascade.teachers = renameIn(db().teachers, 'shift');
@@ -5080,12 +5443,14 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         cascade.teacherAssignments = assignmentEntries;
         cascade.groups = renameIn(academicList('groups'), 'shift');
         cascade.periodTemplates = renameIn(academicList('periodTemplates'), 'shift');
+        cascade.offerings = await renameOfferings('shift');
       } else if (kind === 'rooms') {
         cascade.timetable = renameIn(timetableList(), 'room');
       } else if (kind === 'groups') {
         let n = 0;
         (db().students || []).forEach((x) => { if (x.groupId === rec.id) { x.groupName = next.name; n++; } });
         cascade.students = n;
+        cascade.offerings = await renameOfferings('groupName', 'groupId');
       }
       await addAudit({
         type: 'academic-rename', ...auditActor(req),
@@ -5135,6 +5500,7 @@ app.get('/api/admin/storage', ah(async (req, res) => {
       lectures: (db().lectures || []).length,
       attendance: (db().attendance || []).length,
       audit: (db().audit || []).length,
+      offerings: (db().offerings || []).length,
     },
     collections,
     storageMigration: db().storageMigration || null,

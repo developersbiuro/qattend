@@ -4,6 +4,7 @@ import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView, ChangePass
 import { todayLocal } from './Dashboard.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
 import { NewsSection } from './News.jsx';
+import { OfferingsSection } from './Offerings.jsx';
 
 /* Super Admin: the audit trail — attendance corrections (with old/new
    status and the required reason), card reissues and student
@@ -116,6 +117,10 @@ function AuditLog() {
     'academic-update': 'Academic record updated',
     'academic-deactivate': 'Academic record deactivated',
     'academic-reactivate': 'Academic record reactivated',
+    'offering-create': 'Subject offering created',
+    'offering-update': 'Subject offering updated',
+    'offering-deactivate': 'Subject offering deactivated',
+    'offering-reactivate': 'Subject offering reactivated',
     'audit-export': 'Audit log exported',
     'backup-completed': 'Scheduled backup completed',
     'backup-failed': 'Scheduled backup FAILED',
@@ -1874,6 +1879,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'lectures' && <LecturesView data={data} />}
       {tab === 'timetable' && <TimetableManager data={data} />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} />}
+      {tab === 'offerings' && <OfferingsSection data={data} refresh={refresh} goTo={goTo} />}
       {tab === 'news' && <NewsSection isAdmin />}
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName="Super Admin" isAdmin data={data} />}

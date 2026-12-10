@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 
 const MAIN_COLLECTION = 'qattenddbs'; // mongoose model QAttendDB (store.js) — do not rename
-const RECORD_COLLECTIONS = { lectures: 'lectures', attendance: 'attendance', audit: 'auditlogs' };
+const RECORD_COLLECTIONS = { lectures: 'lectures', attendance: 'attendance', audit: 'auditlogs', offerings: 'offerings' };
 
 /* ------------------------------ counting ------------------------------ */
 
@@ -48,6 +48,9 @@ function countData(data, records) {
     leaves: (d.leaves || []).length,
     audit: r ? r.audit.length : (d.audit || []).length,
     exports: (d.exports || []).length,
+    /* Phase 10B: subject offerings — from the collection when the
+       snapshot carries records, else the document/API copy. */
+    offerings: r && Array.isArray(r.offerings) ? r.offerings.length : (d.offerings || []).length,
   };
 }
 
@@ -84,12 +87,16 @@ async function snapshotFromMongo(uri, dbName) {
     const data = mainDoc.data;
     let records = null;
     const names = await db.listCollections().toArray().then((xs) => xs.map((x) => x.name));
-    if (names.includes(RECORD_COLLECTIONS.attendance) || names.includes(RECORD_COLLECTIONS.lectures) || names.includes(RECORD_COLLECTIONS.audit)) {
+    if (names.includes(RECORD_COLLECTIONS.attendance) || names.includes(RECORD_COLLECTIONS.lectures) || names.includes(RECORD_COLLECTIONS.audit) || names.includes(RECORD_COLLECTIONS.offerings)) {
       const strip = (docs) => docs.map(({ _id, ...rest }) => rest);
+      const readColl = async (name) => (names.includes(name) ? strip(await db.collection(name).find({}).toArray()) : []);
       records = {
-        lectures: strip(await db.collection(RECORD_COLLECTIONS.lectures).find({}).toArray()),
-        attendance: strip(await db.collection(RECORD_COLLECTIONS.attendance).find({}).toArray()),
-        audit: strip(await db.collection(RECORD_COLLECTIONS.audit).find({}).toArray()),
+        lectures: await readColl(RECORD_COLLECTIONS.lectures),
+        attendance: await readColl(RECORD_COLLECTIONS.attendance),
+        audit: await readColl(RECORD_COLLECTIONS.audit),
+        /* Phase 10B: offerings collection (absent on a pre-10B
+           database — reads as empty, never an error). */
+        offerings: await readColl(RECORD_COLLECTIONS.offerings),
       };
     }
     const sessionsCount = names.includes('sessions') ? await db.collection('sessions').countDocuments() : 0;
@@ -173,6 +180,17 @@ async function snapshotFromApi(baseUrl, adminId, password) {
     apiCall(baseUrl, '/api/settings', { token }),
     apiCall(baseUrl, '/api/reports/query', { token }),
   ]);
+  /* Phase 10B: subject offerings are API-visible to the Admin, so
+     the API backup carries them exactly. A pre-10B server has no
+     such route — that is recorded in fidelity, never fatal. */
+  let offerings = [];
+  let offeringsNote = null;
+  try {
+    const offRes = await apiCall(baseUrl, '/api/offerings', { token });
+    offerings = offRes.offerings || [];
+  } catch (err) {
+    offeringsNote = `Subject offerings could not be read from the API (${err.message}) — the snapshot carries none.`;
+  }
   const rows = report.lectures || [];
   const lectureMap = new Map();
   rows.forEach((r) => {
@@ -200,6 +218,7 @@ async function snapshotFromApi(baseUrl, adminId, password) {
     lectures: [...lectureMap.values()],
     attendance,
     leaves: leavesRes.leaves || [],
+    offerings,
     audit: auditRes.audit || [],
     exports: histRes.history || [],
     settings: { defaulterThreshold: settingsRes.defaulterThreshold },
@@ -207,6 +226,7 @@ async function snapshotFromApi(baseUrl, adminId, password) {
       student: maxSeq(students, 'ST'), subject: (boot.subjects || []).length,
       lecture: lectureMap.size, attendance: attSeq,
       leave: maxSeq(leavesRes.leaves || [], 'LV'), audit: (auditRes.audit || []).length,
+      offering: maxSeq(offerings, 'OFF'),
       export: (histRes.history || []).length,
     },
   };
@@ -221,6 +241,8 @@ async function snapshotFromApi(baseUrl, adminId, password) {
       'Lectures with no eligible students do not appear in report rows and are not reconstructed (they carry no attendance).',
       'Sessions and login-attempt counts are not API-visible (null).',
       'Export history is the API-visible recent history (server returns at most 200 entries).',
+      'Subject offerings are exact API values (Admin list, including inactive).',
+      ...(offeringsNote ? [offeringsNote] : []),
     ],
   });
 }

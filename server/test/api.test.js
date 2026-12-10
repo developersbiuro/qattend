@@ -1121,8 +1121,9 @@ function makeFakeRecordsBackend() {
   const attendance = new Map();
   const pairs = new Map();
   const audit = new Map();
+  const offerings = new Map();
   const dup = () => { const e = new Error('duplicate key (fake backend)'); e.code = 11000; return e; };
-  const storeFor = (kind) => (kind === 'lectures' ? lectures : kind === 'attendance' ? attendance : audit);
+  const storeFor = (kind) => (kind === 'lectures' ? lectures : kind === 'attendance' ? attendance : kind === 'offerings' ? offerings : audit);
   return {
     name: 'mongo',
     async list(kind) { return [...storeFor(kind).values()]; },
@@ -1143,10 +1144,26 @@ function makeFakeRecordsBackend() {
     },
     async updateAttendanceById(id, patch) { const r = attendance.get(id); if (!r) return null; Object.assign(r, patch); return r; },
     async insertAudit(doc) { if (audit.has(doc.id)) throw dup(); audit.set(doc.id, doc); return doc; },
+    async getOfferingById(id) { return offerings.get(id) || null; },
+    async insertOffering(doc) {
+      if (offerings.has(doc.id)) throw dup();
+      if (doc.active !== false && [...offerings.values()].some((o) => o.active !== false && recordsLayer.offeringKeyOf(o) === recordsLayer.offeringKeyOf(doc))) throw dup();
+      offerings.set(doc.id, doc);
+      return doc;
+    },
+    async updateOfferingById(id, patch) {
+      const r = offerings.get(id);
+      if (!r) return null;
+      const next = { ...r, ...patch };
+      if (next.active !== false && [...offerings.values()].some((o) => o.id !== id && o.active !== false && recordsLayer.offeringKeyOf(o) === recordsLayer.offeringKeyOf(next))) throw dup();
+      Object.assign(r, patch);
+      return r;
+    },
     async count(kind) { return storeFor(kind).size; },
     async clear(kind) {
       if (kind === 'lectures') { lectures.clear(); lectureKeys.clear(); }
       else if (kind === 'attendance') { attendance.clear(); pairs.clear(); }
+      else if (kind === 'offerings') offerings.clear();
       else audit.clear();
     },
   };
@@ -3999,4 +4016,237 @@ test('phase10a dashboard class-wise + subject-wise attendance matches shared sta
   assert.equal(groupRow.students, 1);
   assert.equal(r3.json.classes.reduce((a, c) => a + c.students, 0), totalStudents);
   assert.equal(r3.json.classes.reduce((a, c) => a + c.eligible, 0), 304);
+});
+
+/* ---------------- Phase 10B: Subject Offerings -------------------- */
+/* A catalogue subject bound to one exact class scope per batch. The
+   owner's aagey-peeche rule is the centrepiece: the SAME subject in
+   a different semester/session/group is a different offering and is
+   allowed; the same subject in the same class scope for an
+   overlapping period is a 409. */
+
+const OFF_BASE = {
+  department: 'Information Technology', programme: 'BS-IT', session: '2023-2027',
+  semester: '7th', shift: 'Evening', subjectId: 'SUB-1', academicYear: '2026-27',
+};
+
+test('phase10b offerings: CRUD, permissions, filters, relevant reads, audit', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+
+  /* Starts empty — nothing seeded or invented. */
+  const empty = await req('GET', '/api/offerings', ADM);
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.json.offerings, [], 'offerings start empty');
+
+  /* Admin creates; class scope rides one readable line. */
+  const made = await req('POST', '/api/offerings', { ...ADM, body: OFF_BASE });
+  assert.equal(made.status, 200, JSON.stringify(made.json));
+  assert.equal(made.json.offering.subjectName, 'Programming Fundamentals');
+  assert.equal(made.json.offering.classLabel, 'BS-IT · 2023-2027 · 7th Sem · Evening');
+  assert.equal(made.json.offering.status, 'Active');
+  const offId = made.json.offering.id;
+
+  /* A second class's offering (different semester) for read scoping. */
+  const other = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, subjectId: 'SUB-2', semester: '5th' } });
+  assert.equal(other.status, 200, JSON.stringify(other.json));
+
+  /* Filters. */
+  const bySem = await req('GET', '/api/offerings?semester=7th', ADM);
+  assert.equal(bySem.json.offerings.length, 1);
+  assert.equal(bySem.json.offerings[0].id, offId);
+  const bySubject = await req('GET', '/api/offerings?subjectId=SUB-2', ADM);
+  assert.equal(bySubject.json.offerings.length, 1);
+  const bySearch = await req('GET', '/api/offerings?search=database', ADM);
+  assert.equal(bySearch.json.offerings.length, 1);
+
+  /* Teacher/student writes refused; relevant reads only. The demo
+     student is BS-IT 2023-2027 7th Evening; T-101 is assigned that
+     scope with Programming Fundamentals ticked. */
+  assert.equal((await req('POST', '/api/offerings', { token: tokens.t101, body: OFF_BASE })).status, 403, 'teacher create refused');
+  assert.equal((await req('POST', '/api/offerings', { token: tokens.student, body: OFF_BASE })).status, 403, 'student create refused');
+  assert.equal((await req('PUT', `/api/offerings/${offId}`, { token: tokens.t101, body: { academicYear: '2027-28' } })).status, 403, 'teacher edit refused');
+  assert.equal((await req('POST', `/api/offerings/${offId}/deactivate`, { token: tokens.student, body: {} })).status, 403, 'student deactivate refused');
+  const studentList = await req('GET', '/api/offerings', { token: tokens.student });
+  assert.deepEqual(studentList.json.offerings.map((o) => o.id), [offId], 'student sees only his own class offering');
+  const teacherList = await req('GET', '/api/offerings', { token: tokens.t101 });
+  assert.ok(teacherList.json.offerings.some((o) => o.id === offId), 'assigned teacher sees the offering');
+
+  /* Edit + deactivate/reactivate lifecycle (never delete). */
+  const edited = await req('PUT', `/api/offerings/${offId}`, { ...ADM, body: { academicYear: '2026-27', effectiveFrom: '2026-09-01', effectiveTo: '2027-01-31' } });
+  assert.equal(edited.status, 200, JSON.stringify(edited.json));
+  assert.equal(edited.json.changed, true);
+  assert.equal(edited.json.offering.effectiveFrom, '2026-09-01');
+  const noChange = await req('PUT', `/api/offerings/${offId}`, { ...ADM, body: { effectiveFrom: '2026-09-01' } });
+  assert.equal(noChange.json.changed, false, 'unchanged edit is a no-op');
+  const deact = await req('POST', `/api/offerings/${offId}/deactivate`, { ...ADM, body: {} });
+  assert.equal(deact.json.offering.status, 'Inactive');
+  const studentAfter = await req('GET', '/api/offerings', { token: tokens.student });
+  assert.equal(studentAfter.json.offerings.length, 0, 'inactive offering hidden from students');
+  const adminInactive = await req('GET', '/api/offerings?status=Inactive', ADM);
+  assert.deepEqual(adminInactive.json.offerings.map((o) => o.id), [offId], 'admin still sees history');
+  const react = await req('POST', `/api/offerings/${offId}/reactivate`, { ...ADM, body: {} });
+  assert.equal(react.json.offering.status, 'Active');
+
+  /* HOD writes like the Super Admin (DP-1 undecided — no scoping). */
+  await req('POST', '/api/admins', { ...ADM, body: { name: 'HOD Offerings', loginId: 'hod-off', department: 'Information Technology', password: 'Hod#1234' } });
+  const hodLogin = await req('POST', '/api/auth/admin-login', { body: { adminId: 'hod-off', password: 'Hod#1234' } });
+  const hod = { token: hodLogin.json.token };
+  await req('POST', '/api/auth/change-password', { ...hod, body: { currentPassword: 'Hod#1234', newPassword: 'Hod#5678' } });
+  const hodMade = await req('POST', '/api/offerings', { ...hod, body: { ...OFF_BASE, subjectId: 'SUB-3' } });
+  assert.equal(hodMade.status, 200, `HOD creates offerings: ${JSON.stringify(hodMade.json)}`);
+
+  /* Every mutation audit-logged. */
+  const audit = await req('GET', '/api/audit?limit=500', ADM);
+  for (const type of ['offering-create', 'offering-update', 'offering-deactivate', 'offering-reactivate']) {
+    assert.ok(audit.json.audit.some((a) => a.type === type), `audit carries ${type}`);
+  }
+  await resetAll();
+});
+
+test('phase10b duplicate prevention: same scope+overlap 409; different semester/session/group allowed', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const first = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, effectiveFrom: '2026-09-01', effectiveTo: '2027-01-31' } });
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+
+  /* Exact duplicate and overlapping-period duplicate both 409. */
+  const exact = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, effectiveFrom: '2026-09-01', effectiveTo: '2027-01-31' } });
+  assert.equal(exact.status, 409, 'exact duplicate refused');
+  assert.match(exact.json.error, /already offered/);
+  const overlap = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, effectiveFrom: '2026-12-01', effectiveTo: '2027-05-31' } });
+  assert.equal(overlap.status, 409, 'overlapping period refused');
+  const unbounded = await req('POST', '/api/offerings', { ...ADM, body: OFF_BASE });
+  assert.equal(unbounded.status, 409, 'unbounded period overlaps everything');
+
+  /* Disjoint effective period in the same scope is allowed. */
+  const disjoint = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, effectiveFrom: '2027-02-01', effectiveTo: '2027-06-30' } });
+  assert.equal(disjoint.status, 200, `disjoint period allowed: ${JSON.stringify(disjoint.json)}`);
+
+  /* OWNER RULE (aagey peeche): same subject, different semester for
+     the next batch — and different session — both allowed, and the
+     original offering is untouched. */
+  const nextBatch = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, session: '2024-2028', semester: '3rd' } });
+  assert.equal(nextBatch.status, 200, `same subject in 3rd semester for next batch: ${JSON.stringify(nextBatch.json)}`);
+  const otherSemester = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, semester: '1st' } });
+  assert.equal(otherSemester.status, 200, 'same subject in another semester, same session, allowed');
+  const catalogue = await req('GET', '/api/bootstrap', ADM);
+  assert.equal(catalogue.json.subjects.filter((s) => s.name === 'Programming Fundamentals').length, 1,
+    'one catalogue record serves every offering — never duplicated');
+
+  /* Different group allowed; whole-class vs group are distinct. */
+  const grp = await req('POST', '/api/academic/groups', { ...ADM, body: { name: '1-3', department: 'Information Technology', programme: 'BS-IT', session: '2023-2027', semester: '7th', shift: 'Evening' } });
+  assert.equal(grp.status, 200, JSON.stringify(grp.json));
+  const groupOffering = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, groupId: grp.json.record.id } });
+  assert.equal(groupOffering.status, 200, `group offering beside whole-class: ${JSON.stringify(groupOffering.json)}`);
+  assert.equal(groupOffering.json.offering.groupName, '1-3');
+
+  /* Inactive history does not block; reactivating into a conflict 409s. */
+  const deact = await req('POST', `/api/offerings/${first.json.offering.id}/deactivate`, { ...ADM, body: {} });
+  assert.equal(deact.status, 200);
+  const replacement = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, effectiveFrom: '2026-09-01', effectiveTo: '2027-01-31' } });
+  assert.equal(replacement.status, 200, 'inactive offering does not block a fresh one');
+  const reactivateClash = await req('POST', `/api/offerings/${first.json.offering.id}/reactivate`, { ...ADM, body: {} });
+  assert.equal(reactivateClash.status, 409, 'reactivating into an active duplicate refused');
+  await resetAll();
+});
+
+test('phase10b validation: cascade, semester range, applicability, group scope, references, dates', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+
+  /* Department -> programme cascade. */
+  const wrongDept = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, department: 'Computer Science' } });
+  assert.equal(wrongDept.status, 400, 'BS-IT under Computer Science refused');
+  /* Semester beyond programme range (ADP = 1st-4th). */
+  const range = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, programme: 'ADP-IT', semester: '7th' } });
+  assert.equal(range.status, 400, '7th semester for ADP refused');
+  /* Missing/invented references. */
+  assert.equal((await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, session: '1999-2003' } })).status, 400, 'unknown session refused');
+  assert.equal((await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, subjectId: 'SUB-999' } })).status, 400, 'unknown subject refused');
+  assert.equal((await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, shift: 'Night' } })).status, 400, 'unknown shift refused');
+  /* Effective range + academic year shape. */
+  assert.equal((await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, effectiveFrom: '2027-02-01', effectiveTo: '2027-01-01' } })).status, 400, 'inverted effective range refused');
+  assert.equal((await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, effectiveFrom: '01-09-2026' } })).status, 400, 'malformed date refused');
+  assert.equal((await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, academicYear: 'year-26' } })).status, 400, 'malformed academic year refused');
+
+  /* Programme applicability: pin SUB-2 to BS-IT, then ADP-IT refuses. */
+  const pin = await req('PUT', '/api/academic/subjects/SUB-2', { ...ADM, body: { programmes: ['BS-IT'] } });
+  assert.equal(pin.status, 200, JSON.stringify(pin.json));
+  const notApplicable = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, subjectId: 'SUB-2', programme: 'ADP-IT', semester: '3rd' } });
+  assert.equal(notApplicable.status, 400, 'subject not applicable to ADP-IT refused');
+  assert.match(notApplicable.json.error, /applies to BS-IT/);
+  const applicable = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, subjectId: 'SUB-2' } });
+  assert.equal(applicable.status, 200, 'applicable programme allowed');
+
+  /* A subject of another department cannot be offered to this class
+     (the Phase 10A catalogue rule also forbids listing another
+     department's programme in its applicability). */
+  const crossRefused = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, subjectId: 'SUB-7' } });
+  assert.equal(crossRefused.status, 400, 'English subject for IT class refused');
+  assert.match(crossRefused.json.error, /belongs to the English department/);
+
+  /* Deactivated subject cannot be newly offered. */
+  await req('POST', '/api/academic/subjects/SUB-3/deactivate', { ...ADM, body: {} });
+  assert.equal((await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, subjectId: 'SUB-3', semester: '3rd' } })).status, 400, 'deactivated subject refused');
+
+  /* Group must belong to the class scope. */
+  const grp = await req('POST', '/api/academic/groups', { ...ADM, body: { name: '4-6', department: 'Information Technology', programme: 'BS-IT', session: '2023-2027', semester: '5th', shift: 'Evening' } });
+  assert.equal(grp.status, 200, JSON.stringify(grp.json));
+  const wrongGroup = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, groupId: grp.json.record.id } });
+  assert.equal(wrongGroup.status, 400, '5th-semester group on a 7th-semester offering refused');
+  assert.equal((await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, groupId: 'GRP-999' } })).status, 400, 'unknown group refused');
+
+  /* Rename cascade keeps offering scope names joined. */
+  const acad = await req('GET', '/api/academic', ADM);
+  const sub2 = acad.json.subjects.find((s) => s.id === 'SUB-2');
+  const renamed = await req('PUT', '/api/academic/subjects/SUB-2', { ...ADM, body: { name: 'Database Systems II' } });
+  assert.equal(renamed.status, 200, JSON.stringify(renamed.json));
+  assert.ok(renamed.json.cascade.offerings >= 1, 'rename cascaded into offerings');
+  const list = await req('GET', '/api/offerings?subjectId=SUB-2', ADM);
+  assert.equal(list.json.offerings[0].subjectName, 'Database Systems II');
+  const deps = await req('GET', '/api/academic/subjects/SUB-2/dependencies', ADM);
+  assert.ok(deps.json.dependencies.offerings >= 1, 'dependency count includes offerings');
+  await resetAll();
+});
+
+test('phase10b migration dry-run creates nothing; backup carries offerings', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+
+  /* Dry-run: candidates + blockers reported, zero created. */
+  const preview = await req('GET', '/api/offerings/migration-preview', ADM);
+  assert.equal(preview.status, 200, JSON.stringify(preview.json));
+  assert.equal(preview.json.applied, false);
+  assert.equal(preview.json.wouldCreate, 0, 'nothing auto-created from ambiguous legacy scopes');
+  assert.ok(preview.json.candidates.length >= 1, 'legacy assignments suggest candidates');
+  preview.json.candidates.forEach((c) => assert.ok(c.blockers.length >= 1, 'every candidate names its blockers'));
+  const after = await req('GET', '/api/offerings', ADM);
+  assert.deepEqual(after.json.offerings, [], 'dry-run created nothing');
+  assert.equal((await req('GET', '/api/offerings/migration-preview', { token: tokens.t101 })).status, 403, 'preview is Admin/HOD only');
+
+  /* Backup: counts + API snapshot carry exact offering records. */
+  const made = await req('POST', '/api/offerings', { ...ADM, body: OFF_BASE });
+  assert.equal(made.status, 200);
+  const snap = backupLib.buildSnapshot({ method: 'test', source: 'store-layer', data: store.getDB() });
+  assert.equal(snap.counts.offerings, 1, 'snapshot counts offerings');
+  const apiSnap = await backupLib.snapshotFromApi(base, 'admin', 'Admin#123');
+  assert.equal(apiSnap.counts.offerings, 1, 'API backup counts offerings');
+  assert.equal(apiSnap.data.offerings[0].id, made.json.offering.id, 'API backup carries the exact offering');
+  assert.ok(apiSnap.fidelity.some((f) => /offerings are exact/i.test(f)), 'fidelity note covers offerings');
+
+  /* Records layer round-trip through the fake collection backend:
+     replaceAll + list + unique active key. */
+  recordsLayer._setBackendForTest(makeFakeRecordsBackend());
+  try {
+    await recordsLayer.replaceAll({ lectures: [], attendance: [], audit: [], offerings: apiSnap.data.offerings });
+    const restored = await recordsLayer.listOfferings();
+    assert.equal(restored.length, 1);
+    assert.equal(restored[0].subjectId, 'SUB-1');
+    const dupTry = await recordsLayer.createOffering({ ...apiSnap.data.offerings[0], id: 'OFF-DUP' });
+    assert.equal(dupTry.created, false, 'unique active offering key resolves to the existing record');
+  } finally {
+    recordsLayer._setBackendForTest(null);
+  }
+  await resetAll();
 });

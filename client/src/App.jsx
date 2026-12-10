@@ -5,7 +5,7 @@ import TeacherPortal from './components/TeacherPortal.jsx';
 import AdminPortal from './components/AdminPortal.jsx';
 import StudentPortal from './components/StudentPortal.jsx';
 import { I } from './components/Dashboard.jsx';
-import { ROLLSYNC_LOGO } from './assets/rollsyncLogo.js';
+import { ROLLSYNC_LOGO_LIGHT } from './assets/rollsyncLogoLight.js';
 import { COLLEGE_BUILDING } from './assets/collegeBuilding.js';
 
 const KEY = 'qattend_session';
@@ -20,6 +20,7 @@ const NAV = {
     { id: 'hods', tab: 'hods', label: 'HODs', icon: 'key' },
     { id: 'students', tab: 'register', kind: 'student', label: 'Register', icon: 'userPlus' },
     { id: 'subjects', tab: 'register', kind: 'subject', label: 'Subjects', icon: 'book' },
+    { id: 'offerings', tab: 'offerings', label: 'Subject Offerings', icon: 'list' },
     { id: 'lectures', tab: 'lectures', label: 'Lectures', icon: 'clock' },
     { id: 'timetable', tab: 'timetable', label: 'Timetable', icon: 'calendar' },
     { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
@@ -190,11 +191,12 @@ export default function App() {
       {drawer && <div className="drawer-overlay no-print" onClick={() => setDrawer(false)} />}
       <aside className={`sidebar no-print ${drawer ? 'open' : ''}`}>
         <div className="side-head">
-          {/* Phase 8 (owner's instruction): the FULL logo lockup on a
-              light panel — the artwork carries the name + tagline
-              itself, so the old mark-only crest and the HTML
-              wordmark/subtitle are gone. */}
-          <div className="side-logo-card"><img src={ROLLSYNC_LOGO} alt="RollSync — Smart University Attendance System" /></div>
+          {/* Owner's instruction (Phase 10B): the FULL logo lockup in
+              its LIGHT theme — the owner's exact artwork recoloured
+              navy -> white with teal accents kept, transparent
+              background directly on the navy sidebar (no white
+              panel). Login screens keep the original artwork. */}
+          <div className="side-logo-card"><img src={ROLLSYNC_LOGO_LIGHT} alt="RollSync — Smart University Attendance System" /></div>
         </div>
         <nav className="side-nav">
           {items.map((item) => (

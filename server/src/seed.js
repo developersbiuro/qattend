@@ -456,8 +456,14 @@ function buildSeed() {
     /* News section: college notices/events published by Admin/HOD.
        Starts EMPTY — no fake news is seeded. */
     news: [],
+    /* Phase 10B: subject offerings (subject x class scope x semester
+       per batch). Starts EMPTY — offerings are real academic data the
+       Admin/HOD adds; nothing is seeded or invented. In production
+       they live in their own collection (records layer); this array
+       is the demo/rollback copy. */
+    offerings: [],
     settings: { defaulterThreshold: 75, lateCountsAsAttended: true, excludeApprovedLeave: true, whatsappAlertsEnabled: false, whatsappShortageTemplate: 'rollsync_attendance_shortage', whatsappWarningTemplate: 'rollsync_attendance_warning' },
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededTemplates.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0, adminResetRequest: 0, news: 0 },
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededTemplates.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0, adminResetRequest: 0, news: 0, offering: 0 },
     /* Phase 10A stamp: the reference period templates were seeded
        with this dataset — migrate() must not re-seed them over an
        Admin's later edits/deactivations. */
