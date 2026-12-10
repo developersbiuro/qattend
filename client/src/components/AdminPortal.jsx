@@ -284,7 +284,7 @@ function TeacherAccessEditor({ teacher, data, onSaved, refresh }) {
               </select></div>
             <div><label>Shift</label>
               <select value={a.shift} onChange={(e) => setRow(i, { shift: e.target.value })}>
-                {SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
+                {academicLists(data).shifts.map((s) => <option key={s} value={s}>{s}</option>)}
               </select></div>
             <div style={{ flex: '0 0 auto' }}>
               <button type="button" className="btn small red" onClick={() => setAssignments((rows) => rows.filter((_, j) => j !== i))}>Remove class</button>
@@ -384,6 +384,31 @@ function TeacherManagement({ data, refresh }) {
   const [reassignTarget, setReassignTarget] = useState('');
   /* Phase 7 (G-07): per-teacher activity (audit) panel state. */
   const [activity, setActivity] = useState(null); // { teacher, rows }
+  /* Phase 10A: teacher profile editor (employee ID, contact,
+     designation, qualification, employment status, department
+     memberships). */
+  const [profile, setProfile] = useState(null); // { teacher, form }
+  function startProfile(t) {
+    setProfile({
+      teacher: t,
+      form: {
+        employeeId: t.employeeId || '', email: t.email || '', phone: t.phone || '',
+        designation: t.designation || '', qualification: t.qualification || '',
+        employmentStatus: t.employmentStatus || '',
+        departmentMemberships: Array.isArray(t.departmentMemberships) && t.departmentMemberships.length ? t.departmentMemberships : [t.department].filter(Boolean),
+      },
+    });
+    setMsg(''); setErr('');
+  }
+  async function saveProfile() {
+    setMsg(''); setErr('');
+    try {
+      await api.put(`/api/teachers/${profile.teacher.teacherId}`, profile.form);
+      setMsg(`Profile updated for ${profile.teacher.name} (${profile.teacher.teacherId}).`);
+      setProfile(null);
+      refresh();
+    } catch (ex) { setErr(ex.message); }
+  }
 
   async function resetPassword(t) {
     const pw = (newPw[t.teacherId] || '').trim();
@@ -563,6 +588,37 @@ function TeacherManagement({ data, refresh }) {
             )}
         </div>
       )}
+      {profile && (
+        <div style={{ background: 'var(--panel2, #f6f8fb)', border: '1px solid var(--line, #dde3ec)', borderRadius: 10, padding: 12, margin: '6px 0 12px' }}>
+          <b>Teacher Profile — {profile.teacher.name} ({profile.teacher.teacherId})</b>
+          <p className="muted" style={{ margin: '4px 0 8px' }}>Home department: {profile.teacher.department}. Tick every department this teacher serves — subject assignment checks these memberships.</p>
+          <div className="row">
+            <div><label>Employee ID</label><input value={profile.form.employeeId} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, employeeId: e.target.value } }))} /></div>
+            <div><label>Email</label><input value={profile.form.email} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, email: e.target.value } }))} /></div>
+            <div><label>Phone</label><input value={profile.form.phone} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, phone: e.target.value } }))} /></div>
+            <div><label>Designation</label><input value={profile.form.designation} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, designation: e.target.value } }))} placeholder="e.g. Lecturer" /></div>
+            <div><label>Qualification</label><input value={profile.form.qualification} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, qualification: e.target.value } }))} placeholder="e.g. MS Computer Science" /></div>
+            <div><label>Employment Status</label>
+              <select value={profile.form.employmentStatus} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, employmentStatus: e.target.value } }))}>
+                <option value="">—</option>
+                {['Permanent', 'Contract', 'Visiting', 'Probation'].map((x) => <option key={x} value={x}>{x}</option>)}
+              </select></div>
+          </div>
+          <div style={{ marginTop: 8 }}><label>Department Memberships</label>
+            <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+              {academicLists(data).departments.map((dept) => (
+                <label key={dept} style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400 }}>
+                  <input type="checkbox" checked={profile.form.departmentMemberships.includes(dept)}
+                    onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, departmentMemberships: e.target.checked ? [...x.form.departmentMemberships, dept] : x.form.departmentMemberships.filter((d) => d !== dept) } }))} /> {dept}
+                </label>
+              ))}
+            </div></div>
+          <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
+            <button className="btn small amber" onClick={saveProfile}>Save Profile</button>
+            <button className="btn small ghost" onClick={() => setProfile(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
       <div className="tbl-wrap">
       <table><thead><tr><th>Teacher</th><th>Teacher ID</th><th>Home Department</th><th>Shift</th><th>Status</th><th>Last Login</th><th>Reset Password</th><th>Actions</th></tr></thead>
         <tbody>{shownTeachers.map((t) => (
@@ -581,6 +637,7 @@ function TeacherManagement({ data, refresh }) {
             <td>
               <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button className="btn small" onClick={() => setOpenId(openId === t.teacherId ? '' : t.teacherId)}>{openId === t.teacherId ? 'Close' : 'Classes & Permissions'}</button>
+                <button className="btn small" onClick={() => startProfile(t)}>Profile</button>
                 <button className="btn small" onClick={() => startReassign(t)}>Reassign future…</button>
                 <button className="btn small" onClick={() => showActivity(t)}>Activity</button>
                 {t.active === false
@@ -851,11 +908,17 @@ const ACADEMIC_KIND_META = [
   { kind: 'programmes', label: 'Programmes' },
   { kind: 'sessions', label: 'Sessions' },
   { kind: 'semesters', label: 'Semesters' },
+  { kind: 'shifts', label: 'Shifts' },
   { kind: 'subjects', label: 'Subjects' },
+  { kind: 'groups', label: 'Class Groups' },
+  { kind: 'rooms', label: 'Rooms' },
+  { kind: 'periodTemplates', label: 'Period Templates' },
 ];
+const TEMPLATE_DAY_LABELS = { standard: 'Mon to Thu (standard)', friday: 'Friday', examination: 'Examination', special: 'Special' };
 function AcademicStructure({ data, refresh }) {
   const [kind, setKind] = useState('departments');
-  const [form, setForm] = useState({ name: '', department: '', code: '', programme: '', semester: '', session: '', teacherId: '' });
+  const blankForm = { name: '', department: '', code: '', programme: '', programmes: [], semester: '', typicalSemester: '', session: '', teacherId: '', creditHours: '', theoryHours: '', practicalHours: '', subjectType: 'Theory', shift: '', rollFrom: '', rollTo: '', type: 'Classroom', dayType: 'standard', periods: [{ number: 1, start: '08:00', end: '08:50' }] };
+  const [form, setForm] = useState(blankForm);
   const [editingId, setEditingId] = useState('');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -868,20 +931,32 @@ function AcademicStructure({ data, refresh }) {
   const rows = (kind === 'subjects' && onlyUnassigned) ? allRows.filter((r) => !r.teacherId) : allRows;
   const teacherById = (id) => (data.teachers || []).find((t) => t.teacherId === id) || null;
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
-  const blank = { name: '', department: '', code: '', programme: '', semester: '', session: '', teacherId: '' };
+  const blank = blankForm;
 
   function switchKind(k) { setKind(k); setEditingId(''); setForm(blank); setMsg(''); setErr(''); setOnlyUnassigned(false); }
   function startEdit(r) {
     setEditingId(r.id);
-    setForm({ name: r.name || '', department: r.department || '', code: r.code || '', programme: r.programme || '', semester: r.semester || '', session: r.session || '', teacherId: r.teacherId || '' });
+    setForm({
+      ...blankForm,
+      name: r.name || '', department: r.department || '', code: r.code || '',
+      programme: r.programme || '', programmes: Array.isArray(r.programmes) ? r.programmes : (r.programme ? [r.programme] : []),
+      semester: r.semester || '', typicalSemester: r.typicalSemester || r.semester || '',
+      session: r.session || '', teacherId: r.teacherId || '',
+      creditHours: r.creditHours ?? '', theoryHours: r.theoryHours ?? '', practicalHours: r.practicalHours ?? '',
+      subjectType: r.subjectType || 'Theory', shift: r.shift || '',
+      rollFrom: r.rollFrom ?? '', rollTo: r.rollTo ?? '',
+      type: r.type || 'Classroom', dayType: r.dayType || 'standard',
+      periods: Array.isArray(r.periods) && r.periods.length ? r.periods.map((x) => ({ ...x })) : blankForm.periods,
+    });
     setMsg(''); setErr('');
   }
   async function submit(e) {
     e.preventDefault();
     setMsg(''); setErr(''); setBusy(true);
     try {
-      if (editingId) { await api.put(`/api/academic/${kind}/${editingId}`, form); setMsg(`"${form.name}" updated.`); }
-      else { await api.post(`/api/academic/${kind}`, form); setMsg(`"${form.name}" added.`); }
+      const payload = { ...form, periods: (form.periods || []).map((x) => ({ number: Number(x.number), start: x.start, end: x.end })) };
+      if (editingId) { await api.put(`/api/academic/${kind}/${editingId}`, payload); setMsg(`"${form.name}" updated.`); }
+      else { await api.post(`/api/academic/${kind}`, payload); setMsg(`"${form.name}" added.`); }
       setEditingId(''); setForm(blank);
       refresh();
     } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
@@ -901,7 +976,7 @@ function AcademicStructure({ data, refresh }) {
         const extra = Object.entries(deps)
           .filter(([k, v]) => !['students', 'studentCount', 'lectures', 'lectureCount'].includes(k) && typeof v === 'number' && v > 0)
           .map(([k, v]) => `${v} ${k}`);
-        const kindLabel = { departments: 'department', programmes: 'programme', sessions: 'session', semesters: 'semester', subjects: 'subject' }[kind] || 'record';
+        const kindLabel = { departments: 'department', programmes: 'programme', sessions: 'session', semesters: 'semester', subjects: 'subject', shifts: 'shift', groups: 'class group', rooms: 'room', periodTemplates: 'period template' }[kind] || 'record';
         const detail = [`${nStudents} students`, `${nLectures} lectures`, ...extra].join(' and ');
         if (!window.confirm(`This ${kindLabel} has ${detail} on record. Deactivate anyway? History is kept.`)) return;
       } catch (ex) { setErr(ex.message); return; }
@@ -919,7 +994,7 @@ function AcademicStructure({ data, refresh }) {
   return (
     <div className="card" style={{ marginTop: 16 }}>
       <h3>Academic Structure</h3>
-      <p className="muted">Departments, programmes, sessions, semesters and subjects are managed here — registration forms, filters and reports read these records. Deactivate a value that is no longer offered; it stays on historical records and is never deleted.</p>
+      <p className="muted">Departments, programmes, sessions, semesters, shifts, subjects, class groups, rooms and period templates are managed here — registration forms, filters and reports read these records. Deactivate a value that is no longer offered; it stays on historical records and is never deleted.</p>
       <div className="tabs">
         {ACADEMIC_KIND_META.map((m) => (
           <button key={m.kind} className={kind === m.kind ? 'active' : ''} onClick={() => switchKind(m.kind)}>{m.label}</button>
@@ -929,27 +1004,113 @@ function AcademicStructure({ data, refresh }) {
       {err && <div className="error">{err}</div>}
       <form onSubmit={submit}>
         <div className="row">
-          <div><label>Name</label><input value={form.name} onChange={(e) => set('name', e.target.value)} required /></div>
+          <div><label>Name</label><input value={form.name} onChange={(e) => set('name', e.target.value)} required
+            placeholder={kind === 'groups' ? 'e.g. 1-3' : kind === 'rooms' ? 'e.g. 24' : kind === 'periodTemplates' ? 'e.g. Evening — Mon to Thu' : kind === 'shifts' ? 'e.g. Evening' : ''} /></div>
           {kind === 'subjects' && (
             <>
               <div><label>Department</label>
-                <select value={form.department} onChange={(e) => set('department', e.target.value)} required>
+                <select value={form.department} onChange={(e) => setForm((f) => ({ ...f, department: e.target.value, programmes: [] }))} required>
                   <option value="">Select…</option>
                   {lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}
                 </select></div>
-              <div><label>Code</label><input value={form.code} onChange={(e) => set('code', e.target.value)} placeholder="e.g. IT-301" /></div>
-              <div><label>Programme</label><input value={form.programme} onChange={(e) => set('programme', e.target.value)} placeholder="e.g. BS-IT" /></div>
-              <div><label>Semester</label>
-                <select value={form.semester} onChange={(e) => set('semester', e.target.value)}>
+              <div><label>Code</label><input value={form.code} onChange={(e) => set('code', e.target.value)} placeholder="e.g. CIT-601" /></div>
+              <div><label>Subject Type</label>
+                <select value={form.subjectType} onChange={(e) => set('subjectType', e.target.value)}>
+                  {['Theory', 'Practical', 'Both'].map((x) => <option key={x} value={x}>{x}</option>)}
+                </select></div>
+              <div><label>Credit Hours</label><input type="number" min="0" max="30" step="0.5" value={form.creditHours} onChange={(e) => set('creditHours', e.target.value)} placeholder="e.g. 3" /></div>
+              <div><label>Theory Hours</label><input type="number" min="0" max="30" step="0.5" value={form.theoryHours} onChange={(e) => set('theoryHours', e.target.value)} /></div>
+              <div><label>Practical Hours</label><input type="number" min="0" max="30" step="0.5" value={form.practicalHours} onChange={(e) => set('practicalHours', e.target.value)} /></div>
+              <div><label>Typical Semester (optional)</label>
+                <select value={form.typicalSemester} onChange={(e) => set('typicalSemester', e.target.value)}>
                   <option value="">—</option>
                   {lists.semesters.map((x) => <option key={x} value={x}>{x}</option>)}
-                </select></div>
-              <div><label>Session</label><input value={form.session} onChange={(e) => set('session', e.target.value)} placeholder="e.g. 2023-2027" /></div>
+                </select>
+                <div className="muted" style={{ fontSize: 12 }}>Only a hint — the same subject can be taught in a different semester to another batch.</div></div>
               <div><label>Assigned Teacher</label>
                 <select value={form.teacherId} onChange={(e) => set('teacherId', e.target.value)}>
                   <option value="">No teacher assigned</option>
                   {(data.teachers || []).map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId}){t.active === false ? ' — deactivated' : ''}</option>)}
                 </select></div>
+              <div style={{ flexBasis: '100%' }}><label>Programmes this subject applies to</label>
+                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                  {programmesForDepartment(data, form.department).map((prog) => (
+                    <label key={prog} style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400 }}>
+                      <input type="checkbox" checked={form.programmes.includes(prog)}
+                        onChange={(e) => set('programmes', e.target.checked ? [...form.programmes, prog] : form.programmes.filter((x) => x !== prog))} /> {prog}
+                    </label>
+                  ))}
+                  {!form.department && <span className="muted">Choose a department first.</span>}
+                  {form.department && programmesForDepartment(data, form.department).length === 0 && <span className="muted">No programmes assigned to this department yet.</span>}
+                </div></div>
+            </>
+          )}
+          {kind === 'groups' && (
+            <>
+              <div><label>Department</label>
+                <select value={form.department} onChange={(e) => setForm((f) => ({ ...f, department: e.target.value, programme: '' }))} required>
+                  <option value="">Select…</option>
+                  {lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}
+                </select></div>
+              <div><label>Programme</label>
+                <select value={form.programme} onChange={(e) => set('programme', e.target.value)}>
+                  <option value="">All programmes</option>
+                  {programmesForDepartment(data, form.department).map((d) => <option key={d} value={d}>{d}</option>)}
+                </select></div>
+              <div><label>Session</label>
+                <select value={form.session} onChange={(e) => set('session', e.target.value)}>
+                  <option value="">All sessions</option>
+                  {lists.sessions.map((d) => <option key={d} value={d}>{d}</option>)}
+                </select></div>
+              <div><label>Semester</label>
+                <select value={form.semester} onChange={(e) => set('semester', e.target.value)}>
+                  <option value="">All semesters</option>
+                  {lists.semesters.map((d) => <option key={d} value={d}>{d}</option>)}
+                </select></div>
+              <div><label>Shift</label>
+                <select value={form.shift} onChange={(e) => set('shift', e.target.value)}>
+                  <option value="">All shifts</option>
+                  {lists.shifts.map((d) => <option key={d} value={d}>{d}</option>)}
+                </select></div>
+              <div><label>Roll No. From (optional)</label><input type="number" min="0" value={form.rollFrom} onChange={(e) => set('rollFrom', e.target.value)} placeholder="e.g. 232838" /></div>
+              <div><label>Roll No. To (optional)</label><input type="number" min="0" value={form.rollTo} onChange={(e) => set('rollTo', e.target.value)} placeholder="e.g. 232860" /></div>
+            </>
+          )}
+          {kind === 'rooms' && (
+            <div><label>Room Type</label>
+              <select value={form.type} onChange={(e) => set('type', e.target.value)}>
+                {['Classroom', 'Lab', 'Hall', 'Other'].map((x) => <option key={x} value={x}>{x}</option>)}
+              </select></div>
+          )}
+          {kind === 'periodTemplates' && (
+            <>
+              <div><label>Day Type</label>
+                <select value={form.dayType} onChange={(e) => set('dayType', e.target.value)}>
+                  {Object.entries(TEMPLATE_DAY_LABELS).map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+                </select></div>
+              <div><label>Shift</label>
+                <select value={form.shift} onChange={(e) => set('shift', e.target.value)}>
+                  <option value="">Any shift</option>
+                  {lists.shifts.map((d) => <option key={d} value={d}>{d}</option>)}
+                </select></div>
+              <div style={{ flexBasis: '100%' }}>
+                <label>Periods — like the paper timetable (number, start, end)</label>
+                {(form.periods || []).map((per, i) => (
+                  <div key={i} className="row" style={{ alignItems: 'end', marginBottom: 6 }}>
+                    <div><label>Period No.</label><input type="number" min="1" max="30" value={per.number}
+                      onChange={(e) => set('periods', form.periods.map((x, j) => (j === i ? { ...x, number: e.target.value } : x)))} /></div>
+                    <div><label>Start</label><input type="time" value={per.start}
+                      onChange={(e) => set('periods', form.periods.map((x, j) => (j === i ? { ...x, start: e.target.value } : x)))} /></div>
+                    <div><label>End</label><input type="time" value={per.end}
+                      onChange={(e) => set('periods', form.periods.map((x, j) => (j === i ? { ...x, end: e.target.value } : x)))} /></div>
+                    <button type="button" className="btn small red" onClick={() => set('periods', form.periods.filter((_, j) => j !== i))} disabled={form.periods.length <= 1}>Remove</button>
+                  </div>
+                ))}
+                <button type="button" className="btn small" onClick={() => {
+                  const last = form.periods[form.periods.length - 1] || { number: 0, end: '08:00' };
+                  set('periods', [...form.periods, { number: Number(last.number || 0) + 1, start: last.end || '08:00', end: last.end || '08:50' }]);
+                }}>+ Add period</button>
+              </div>
             </>
           )}
           {kind === 'programmes' && (
@@ -977,17 +1138,20 @@ function AcademicStructure({ data, refresh }) {
         </p>
       )}
       <div className="tbl-wrap" style={{ marginTop: 12 }}>
-      <table><thead><tr><th>Name</th>{kind === 'subjects' && <><th>Department</th><th>Code</th><th>Programme</th><th>Semester</th><th>Session</th><th>Assigned Teacher</th></>}{kind === 'programmes' && <th>Department</th>}<th>Status</th><th>Actions</th></tr></thead>
+      <table><thead><tr><th>Name</th>{kind === 'subjects' && <><th>Department</th><th>Code</th><th>Type</th><th>Hours (Cr/Th/Pr)</th><th>Programmes</th><th>Typical Sem.</th><th>Assigned Teacher</th></>}{kind === 'programmes' && <th>Department</th>}{kind === 'groups' && <><th>Class</th><th>Roll Range</th></>}{kind === 'rooms' && <th>Type</th>}{kind === 'periodTemplates' && <><th>Day Type</th><th>Shift</th><th>Periods</th></>}<th>Status</th><th>Actions</th></tr></thead>
         <tbody>{rows.map((r) => (
           <tr key={r.id} style={r.active === false ? { opacity: 0.65 } : {}}>
             <td><b>{r.name}</b></td>
-            {kind === 'subjects' && <><td>{r.department}</td><td>{r.code || '—'}</td><td>{r.programme || '—'}</td><td>{r.semester || '—'}</td><td>{r.session || '—'}</td>
+            {kind === 'subjects' && <><td>{r.department}</td><td>{r.code || '—'}</td><td>{r.subjectType || 'Theory'}</td><td>{[r.creditHours, r.theoryHours, r.practicalHours].map((v) => (v === null || v === undefined ? '—' : v)).join(' / ')}</td><td>{(Array.isArray(r.programmes) && r.programmes.length ? r.programmes.join(', ') : r.programme) || '—'}</td><td>{r.typicalSemester || r.semester || '—'}</td>
               <td>{!r.teacherId
                 ? <span className="chip absent">No teacher assigned</span>
                 : (() => { const t = teacherById(r.teacherId); return t
                     ? (t.active === false ? <span className="chip absent">{t.name} — deactivated</span> : <span>{t.name} ({t.teacherId})</span>)
                     : <span className="chip absent">Unknown teacher ({r.teacherId})</span>; })()}</td></>}
             {kind === 'programmes' && <td>{r.department || <span className="chip warn">No department assigned</span>}</td>}
+            {kind === 'groups' && <><td>{[r.department, r.programme, r.session, r.semester && `${r.semester} Sem`, r.shift].filter(Boolean).join(' · ') || '—'}</td><td>{r.rollFrom !== null && r.rollFrom !== undefined ? `${r.rollFrom} – ${r.rollTo ?? '…'}` : '—'}</td></>}
+            {kind === 'rooms' && <td>{r.type || 'Classroom'}</td>}
+            {kind === 'periodTemplates' && <><td>{TEMPLATE_DAY_LABELS[r.dayType] || r.dayType || '—'}</td><td>{r.shift || 'Any'}</td><td>{(r.periods || []).map((x) => `${x.number}: ${x.start}–${x.end}`).join(' · ') || '—'}</td></>}
             <td>{r.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               <button type="button" className="btn small" onClick={() => startEdit(r)}>Edit</button>
@@ -1197,7 +1361,7 @@ function TimetableManager({ data }) {
   const [editing, setEditing] = useState(null); // null | 'new' | entry id
   const blank = () => ({
     department: lists.departments[0] || '', programme: programmesForDepartment(data, lists.departments[0])[0] || '',
-    session: lists.sessions[0] || '', semester: SEMESTER_VALUES[0], shift: SHIFTS[0],
+    session: lists.sessions[0] || '', semester: SEMESTER_VALUES[0], shift: lists.shifts[0] || SHIFTS[0],
     subject: subjectNames[0] || '', teacherId: teachers[0] ? teachers[0].teacherId : '',
     day: 'Monday', startTime: '09:00', endTime: '10:00', room: '',
     effectiveFrom: todayLocal(), effectiveTo: ttPlusDays(90),
@@ -1304,7 +1468,7 @@ function TimetableManager({ data }) {
             <div><label>Semester</label>
               <select value={form.semester} onChange={(e) => set({ semester: e.target.value })}>{semestersForProgramme(SEMESTER_VALUES, form.programme).map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
             <div><label>Shift</label>
-              <select value={form.shift} onChange={(e) => set({ shift: e.target.value })}>{SHIFTS.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+              <select value={form.shift} onChange={(e) => set({ shift: e.target.value })}>{academicLists(data).shifts.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
           </div>
           <div className="row" style={{ alignItems: 'end' }}>
             <div><label>Subject</label>
@@ -1318,7 +1482,8 @@ function TimetableManager({ data }) {
             <div><label>End Time</label>
               <input type="time" value={form.endTime} onChange={(e) => set({ endTime: e.target.value })} /></div>
             <div><label>Room (optional)</label>
-              <input value={form.room} onChange={(e) => set({ room: e.target.value })} placeholder="e.g. Lab 2" /></div>
+              <input value={form.room} onChange={(e) => set({ room: e.target.value })} placeholder="e.g. 24" list="rollsync-rooms" />
+              <datalist id="rollsync-rooms">{lists.rooms.map((r) => <option key={r.id} value={r.name}>{r.type}</option>)}</datalist></div>
           </div>
           <div className="row" style={{ alignItems: 'end' }}>
             <div><label>Effective From</label>
@@ -1369,7 +1534,7 @@ function TimetableManager({ data }) {
               </select></div>
             <div><label>Shift</label>
               <select value={gridClass.shift} onChange={(e) => setGridClassField('shift', e.target.value)}>
-                <option value="">Select…</option>{SHIFTS.map((d) => <option key={d} value={d}>{d}</option>)}
+                <option value="">Select…</option>{academicLists(data).shifts.map((d) => <option key={d} value={d}>{d}</option>)}
               </select></div>
           </div>
         )}

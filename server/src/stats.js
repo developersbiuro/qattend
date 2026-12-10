@@ -320,4 +320,165 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
   };
 }
 
-module.exports = { pct, scopeKey, sameScope, eachDate, buildIndex, isEligible, studentRows, summarise, studentStats, runReportQuery, policyOf };
+/* Phase 10A: class-wise attendance for the dashboard, with a
+   subject-wise breakdown inside every class. A "class" is
+   Department · Programme · Session · Semester · Shift, split further
+   by Class Group when students carry one (group-less students form
+   the whole-class row). Every number comes from the same studentRows
+   + summarise policy as the overview/reports — no second formula.
+   `studentVisible(student)` and `subjectVisible(student, subject)`
+   apply the caller's server-side scoping (a teacher sees only his
+   assigned classes and, within them, his assigned subjects; an empty
+   assignment subject list means all subjects, handled by the
+   caller's predicate). Defaulter = eligible > 0 and percentage
+   strictly below the threshold (exactly at it is NOT a defaulter).
+   Classes sort worst-attendance first (no eligible lectures last),
+   subjects likewise. */
+function classWiseAttendance(db, { threshold = 75, studentVisible = null, subjectVisible = null } = {}) {
+  const idx = buildIndex(db);
+  const policy = policyOf(db);
+  const codeOf = (name, department) => {
+    const s = (db.subjects || []).find((x) => x.name === name && x.department === department)
+      || (db.subjects || []).find((x) => x.name === name);
+    return (s && s.code) || '';
+  };
+  const classes = new Map();
+  /* Deactivated students stay in the aggregation exactly as in the
+     overview/reports (their held lectures are history); isEligible
+     already stops their denominator at the deactivation date. */
+  (db.students || [])
+    .filter((s) => !studentVisible || studentVisible(s))
+    .forEach((s) => {
+      const programme = s.programme || s.program || '';
+      const groupName = s.groupName || '';
+      const key = [s.department, programme, s.session, s.semester || '', s.shift, s.groupId || ''].join('|');
+      if (!classes.has(key)) {
+        classes.set(key, {
+          key, department: s.department, programme, session: s.session,
+          semester: s.semester || '', shift: s.shift, group: groupName,
+          students: 0, rows: [], defaulters: 0, subjects: new Map(),
+        });
+      }
+      const cls = classes.get(key);
+      cls.students++;
+      const rows = studentRows(idx, s, db.lectures || [])
+        .filter((r) => !subjectVisible || subjectVisible(s, r.lecture.subject));
+      cls.rows.push(...rows);
+      const agg = summarise(rows, policy);
+      if (agg.eligible > 0 && agg.percentage < threshold) cls.defaulters++;
+      const bySubject = new Map();
+      rows.forEach((r) => {
+        if (!bySubject.has(r.lecture.subject)) bySubject.set(r.lecture.subject, []);
+        bySubject.get(r.lecture.subject).push(r);
+      });
+      bySubject.forEach((srows, subject) => {
+        if (!cls.subjects.has(subject)) {
+          cls.subjects.set(subject, { subject, code: codeOf(subject, s.department), lectureIds: new Set(), rows: [], defaulters: 0 });
+        }
+        const e = cls.subjects.get(subject);
+        srows.forEach((r) => { e.lectureIds.add(r.lecture.id); e.rows.push(r); });
+        const sagg = summarise(srows, policy);
+        if (sagg.eligible > 0 && sagg.percentage < threshold) e.defaulters++;
+      });
+    });
+  const out = [...classes.values()].map((cls) => {
+    const agg = summarise(cls.rows, policy);
+    return {
+      key: cls.key, department: cls.department, programme: cls.programme,
+      session: cls.session, semester: cls.semester, shift: cls.shift, group: cls.group,
+      students: cls.students, present: agg.present, late: agg.late, absent: agg.absent,
+      leave: agg.leave, eligible: agg.eligible, attended: agg.attended,
+      percentage: agg.percentage, defaulters: cls.defaulters,
+      subjects: [...cls.subjects.values()].map((e) => {
+        const sagg = summarise(e.rows, policy);
+        return {
+          subject: e.subject, code: e.code, lectures: e.lectureIds.size,
+          present: sagg.present, late: sagg.late, absent: sagg.absent, leave: sagg.leave,
+          eligible: sagg.eligible, attended: sagg.attended,
+          percentage: sagg.percentage, defaulters: e.defaulters,
+        };
+      }).sort((a, b) => (a.eligible ? a.percentage : 101) - (b.eligible ? b.percentage : 101) || a.subject.localeCompare(b.subject)),
+    };
+  }).sort((a, b) => (a.eligible ? a.percentage : 101) - (b.eligible ? b.percentage : 101)
+    || a.department.localeCompare(b.department) || a.programme.localeCompare(b.programme));
+  return { threshold, classes: out };
+}
+
+/* Phase 10A: teacher-wise attendance for the dashboard — every
+   teacher, expandable to one row per (subject × class) he teaches
+   (e.g. ICT + CTI to BS-IT, Cloud Computing to BS-CS). Rows are the
+   eligible student-rows of lectures carrying that teacherId, grouped
+   by subject and the student's class; same policy as everywhere.
+   `teacherVisible(teacherId)` applies server scoping (a teacher sees
+   only himself). Teachers with no held lectures still appear with an
+   empty breakdown when visible. */
+function teacherWiseAttendance(db, { threshold = 75, teacherVisible = null } = {}) {
+  const idx = buildIndex(db);
+  const policy = policyOf(db);
+  const codeOf = (name, department) => {
+    const s = (db.subjects || []).find((x) => x.name === name && x.department === department)
+      || (db.subjects || []).find((x) => x.name === name);
+    return (s && s.code) || '';
+  };
+  const teachers = new Map();
+  (db.teachers || [])
+    .filter((t) => t.active !== false)
+    .filter((t) => !teacherVisible || teacherVisible(t.teacherId || t.id))
+    .forEach((t) => {
+      const id = t.teacherId || t.id;
+      teachers.set(id, { teacherId: id, name: t.name, department: t.department || '', rows: [], entries: new Map() });
+    });
+  (db.students || []).forEach((s) => {
+    const perEntry = new Map();
+    studentRows(idx, s, db.lectures || []).forEach((r) => {
+      const t = teachers.get(r.lecture.teacherId);
+      if (!t) return;
+      const programme = s.programme || s.program || '';
+      const semester = r.lecture.semester || s.semester || '';
+      const key = [r.lecture.subject, s.department, programme, s.session, semester, s.shift, s.groupId || ''].join('|');
+      if (!t.entries.has(key)) {
+        t.entries.set(key, {
+          key, subject: r.lecture.subject, code: codeOf(r.lecture.subject, s.department),
+          department: s.department, programme, session: s.session, semester,
+          shift: s.shift, group: s.groupName || '', lectureIds: new Set(), rows: [], defaulters: 0,
+        });
+      }
+      const e = t.entries.get(key);
+      e.lectureIds.add(r.lecture.id);
+      e.rows.push(r);
+      t.rows.push(r);
+      if (!perEntry.has(key)) perEntry.set(key, []);
+      perEntry.get(key).push(r);
+    });
+    perEntry.forEach((rows, key) => {
+      const agg = summarise(rows, policy);
+      if (agg.eligible > 0 && agg.percentage < threshold) {
+        const tid = rows[0].lecture.teacherId;
+        teachers.get(tid).entries.get(key).defaulters++;
+      }
+    });
+  });
+  const out = [...teachers.values()].map((t) => {
+    const agg = summarise(t.rows, policy);
+    return {
+      teacherId: t.teacherId, name: t.name, department: t.department,
+      eligible: agg.eligible, attended: agg.attended, percentage: agg.percentage,
+      entries: [...t.entries.values()].map((e) => {
+        const eagg = summarise(e.rows, policy);
+        return {
+          key: e.key, subject: e.subject, code: e.code, department: e.department,
+          programme: e.programme, session: e.session, semester: e.semester,
+          shift: e.shift, group: e.group, lectures: e.lectureIds.size,
+          present: eagg.present, late: eagg.late, absent: eagg.absent, leave: eagg.leave,
+          eligible: eagg.eligible, attended: eagg.attended,
+          percentage: eagg.percentage, defaulters: e.defaulters,
+        };
+      }).sort((a, b) => (a.eligible ? a.percentage : 101) - (b.eligible ? b.percentage : 101)
+        || a.subject.localeCompare(b.subject) || a.programme.localeCompare(b.programme)),
+    };
+  }).sort((a, b) => (a.eligible ? a.percentage : 101) - (b.eligible ? b.percentage : 101)
+    || a.name.localeCompare(b.name));
+  return { threshold, teachers: out };
+}
+
+module.exports = { pct, scopeKey, sameScope, eachDate, buildIndex, isEligible, studentRows, summarise, studentStats, runReportQuery, policyOf, classWiseAttendance, teacherWiseAttendance };

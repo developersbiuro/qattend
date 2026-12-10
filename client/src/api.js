@@ -162,12 +162,34 @@ export function academicLists(data) {
   const programmes = names(a && a.programmes);
   const sessions = names(a && a.sessions);
   const semesters = names(a && a.semesters);
+  /* Phase 10A: shifts are managed records now — every shift
+     dropdown reads them (the SHIFTS constant is only the fallback
+     for a bootstrap that predates the records). Groups/rooms/
+     period templates are returned as full active records because
+     forms need their scope/period details, not just names. */
+  const shifts = names(a && a.shifts);
+  const activeRecs = (arr) => (Array.isArray(arr) ? arr.filter((r) => r && r.active !== false) : []);
   return {
     departments: departments.length ? departments : DEPARTMENTS,
     programmes: programmes.length ? programmes : PROGRAMS,
     sessions: sessions.length ? sessions : SESSIONS,
     semesters: semesters.length ? semesters : SEMESTER_VALUES,
+    shifts: shifts.length ? shifts : SHIFTS,
+    groups: activeRecs(a && a.groups),
+    rooms: activeRecs(a && a.rooms),
+    periodTemplates: activeRecs(a && a.periodTemplates),
   };
+}
+
+/* Phase 10A: class groups that fit a student's class scope — a
+   group matches when every dimension it defines equals the scope
+   (a department-only group fits every class in that department). */
+export function groupsForScope(data, { department, program, programme, session, semester, shift } = {}) {
+  const prog = programme || program || '';
+  const eq = (gv, sv) => !gv || !sv || String(gv).trim().toLowerCase() === String(sv).trim().toLowerCase();
+  return academicLists(data).groups.filter((g) =>
+    eq(g.department, department) && eq(g.programme, prog) && eq(g.session, session) &&
+    eq(g.semester, semester) && eq(g.shift, shift));
 }
 
 /* Phase 6 (owner item): cascading academic selectors. Choosing a

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import jsQR from 'jsqr';
-import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES, academicLists, programmesForDepartment, semestersForProgramme, semesterMaxForProgramme, fixSemesterFor } from '../api.js';
+import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES, academicLists, groupsForScope, programmesForDepartment, semestersForProgramme, semesterMaxForProgramme, fixSemesterFor } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
 import ReportsCenter from './ReportsCenter.jsx';
@@ -62,7 +62,7 @@ function ScopeFilters({ data, scope, setScope, includeSubject, allowAll }) {
         <label>Shift</label>
         <select value={scope.shift} onChange={(e) => setScope({ ...scope, shift: e.target.value })}>
           {allowAll && <option value="">All Shifts</option>}
-          {SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
+          {academicLists(data).shifts.map((s) => <option key={s} value={s}>{s}</option>)}
         </select>
       </div>
       {includeSubject && (
@@ -74,6 +74,138 @@ function ScopeFilters({ data, scope, setScope, includeSubject, allowAll }) {
           </select>
         </div>
       )}
+    </div>
+  );
+}
+
+/* Phase 10A: class-wise attendance card (owner: "dashboard me class
+   wise attendance ho, phir sb class ki subject wise"). Server-scoped:
+   Admin/HOD see every class, a teacher only his assigned classes and
+   subjects. Worst class first; tapping a class expands its
+   subject-wise breakdown. Numbers come from the one stats policy. */
+function ClassWiseAttendance({ goTo }) {
+  const [data, setData] = useState(null);
+  const [open, setOpen] = useState('');
+  const [view, setView] = useState('class');
+  useEffect(() => {
+    api.get('/api/dashboard/class-attendance').then(setData).catch(() => setData({ classes: [] }));
+  }, []);
+  if (!data) return null;
+  const classes = data.classes || [];
+  const shown = classes.slice(0, 10);
+  const pctCell = (c) => (c.eligible ? `${c.percentage}%` : '—');
+  return (
+    <div className="card">
+      <h3>{view === 'class' ? 'Class-wise Attendance' : 'Teacher-wise Attendance'}</h3>
+      <div className="row" style={{ marginBottom: 8 }}>
+        <button className={`btn small ${view === 'class' ? '' : 'ghost'}`} onClick={() => { setView('class'); setOpen(''); }}>Class-wise</button>
+        <button className={`btn small ${view === 'teacher' ? '' : 'ghost'}`} onClick={() => { setView('teacher'); setOpen(''); }}>Teacher-wise</button>
+      </div>
+      <p className="muted" style={{ marginTop: -6 }}>
+        {view === 'class'
+          ? 'Weakest class first. Tap a class to see its subject-wise attendance.'
+          : 'Tap a teacher to see subject-wise attendance in every class they teach.'}
+        {data.threshold ? ` Defaulter = below ${data.threshold}%.` : ''}
+      </p>
+      {view === 'teacher' ? (
+        !(data.teachers || []).length ? <p className="muted">No teachers yet.</p> : (
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Teacher</th><th>Subjects × Classes</th><th>Attendance</th><th /></tr></thead>
+              <tbody>
+                {(data.teachers || []).map((t) => (
+                  <React.Fragment key={t.teacherId}>
+                    <tr onClick={() => setOpen(open === t.teacherId ? '' : t.teacherId)} style={{ cursor: 'pointer' }}>
+                      <td><strong>{t.name}</strong><div className="muted">{t.department}</div></td>
+                      <td>{t.entries.length}</td>
+                      <td><strong>{t.eligible ? `${t.percentage}%` : '—'}</strong>{t.eligible ? <div className="muted">{t.attended}/{t.eligible}</div> : null}</td>
+                      <td>{open === t.teacherId ? '▾' : '▸'}</td>
+                    </tr>
+                    {open === t.teacherId && (
+                      <tr>
+                        <td colSpan={4} style={{ background: 'var(--surface-2, rgba(127,127,127,0.06))' }}>
+                          {!t.entries.length ? <span className="muted">No lectures held yet.</span> : (
+                            <div className="table-wrap">
+                              <table>
+                                <thead><tr><th>Subject</th><th>Class</th><th>Lectures</th><th>Attendance</th><th>Defaulters</th></tr></thead>
+                                <tbody>
+                                  {t.entries.map((e) => (
+                                    <tr key={e.key}>
+                                      <td>{e.subject}{e.code ? <span className="muted"> ({e.code})</span> : null}</td>
+                                      <td>{[e.programme || e.department, e.session, e.semester ? `${e.semester} Semester` : '', e.shift, e.group ? `Group ${e.group}` : ''].filter(Boolean).join(' · ')}</td>
+                                      <td>{e.lectures}</td>
+                                      <td><strong>{e.eligible ? `${e.percentage}%` : '—'}</strong>{e.eligible ? <span className="muted"> ({e.attended}/{e.eligible})</span> : null}</td>
+                                      <td>{e.defaulters || 0}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      ) : (<>
+      {!classes.length ? <p className="muted">No classes yet.</p> : (
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th>Class</th><th>Students</th><th>Attendance</th><th>Defaulters</th><th /></tr></thead>
+            <tbody>
+              {shown.map((c) => (
+                <React.Fragment key={c.key}>
+                  <tr onClick={() => setOpen(open === c.key ? '' : c.key)} style={{ cursor: 'pointer' }}>
+                    <td>
+                      <strong>{c.programme || c.department}</strong>
+                      <div className="muted">
+                        {[c.department, c.session, c.semester ? `${c.semester} Semester` : '', c.shift, c.group ? `Group ${c.group}` : ''].filter(Boolean).join(' · ')}
+                      </div>
+                    </td>
+                    <td>{c.students}</td>
+                    <td><strong>{pctCell(c)}</strong>{c.eligible ? <div className="muted">{c.attended}/{c.eligible}</div> : null}</td>
+                    <td>{c.defaulters || 0}</td>
+                    <td>{open === c.key ? '▾' : '▸'}</td>
+                  </tr>
+                  {open === c.key && (
+                    <tr>
+                      <td colSpan={5} style={{ background: 'var(--surface-2, rgba(127,127,127,0.06))' }}>
+                        {!c.subjects.length ? <span className="muted">No lectures held for this class yet.</span> : (
+                          <div className="table-wrap">
+                            <table>
+                              <thead><tr><th>Subject</th><th>Lectures</th><th>Attendance</th><th>Defaulters</th></tr></thead>
+                              <tbody>
+                                {c.subjects.map((s) => (
+                                  <tr key={s.subject}>
+                                    <td>{s.subject}{s.code ? <span className="muted"> ({s.code})</span> : null}</td>
+                                    <td>{s.lectures}</td>
+                                    <td><strong>{s.eligible ? `${s.percentage}%` : '—'}</strong>{s.eligible ? <span className="muted"> ({s.attended}/{s.eligible})</span> : null}</td>
+                                    <td>{s.defaulters || 0}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  )}
+                </React.Fragment>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {classes.length > shown.length && (
+        <button className="btn small ghost" style={{ marginTop: 8 }} onClick={() => goTo && goTo('reports')}>
+          View all {classes.length} classes in Reports
+        </button>
+      )}
+      </>)}
     </div>
   );
 }
@@ -229,6 +361,7 @@ export function Dashboard({ data, teacher = null, goTo }) {
         <RecentActivity items={activity} onViewAll={() => goTo && goTo(isAdmin ? 'settings' : 'leaves')} />
       </div>
       <LatestNews goTo={goTo} />
+      <ClassWiseAttendance goTo={goTo} />
 
       <div className="card">
         <h3>College Overview</h3>
@@ -400,7 +533,7 @@ function LifecycleLectures({ teacher = null, data = null }) {
           <div><label>Shift</label>
             <select value={fShift} onChange={(e) => setFShift(e.target.value)}>
               <option value="">All Shifts</option>
-              {SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
+              {academicLists(data).shifts.map((s) => <option key={s} value={s}>{s}</option>)}
             </select></div>
           <div><label>Teacher</label>
             <select value={fTeacher} onChange={(e) => setFTeacher(e.target.value)}>
@@ -507,7 +640,7 @@ function parseCsv(text) {
 }
 
 const CSV_FIELDS = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
-const CSV_OPTIONAL = ['program', 'semester']; // optional columns — program defaults to BS-IT, semester to 7th
+const CSV_OPTIONAL = ['program', 'semester', 'group']; // optional columns — program defaults to BS-IT, semester to 7th, group names the class group
 
 /* Bulk import with PREVIEW: rows are parsed and validated on screen first —
    duplicates (against the system and inside the file) and incomplete rows
@@ -544,7 +677,9 @@ export function CsvImport({ data, refresh, onDone }) {
           CSV_FIELDS.forEach((f) => { values[f] = idx[f] >= 0 ? String(r[idx[f]] ?? '').trim() : ''; });
           CSV_OPTIONAL.forEach((f) => {
             const raw = idx[f] >= 0 ? String(r[idx[f]] ?? '').trim() : '';
-            values[f] = f === 'program' ? raw || DEFAULT_PROGRAM : (SEMESTER_VALUES.includes(raw) ? raw : '7th');
+            values[f] = f === 'program' ? raw || DEFAULT_PROGRAM
+              : f === 'semester' ? (SEMESTER_VALUES.includes(raw) ? raw : '7th')
+              : raw;
           });
           const missing = CSV_FIELDS.filter((f) => !values[f]);
           let error = '';
@@ -617,7 +752,7 @@ export function CsvImport({ data, refresh, onDone }) {
   return (
     <div style={{ marginTop: 22, borderTop: '1px solid var(--border)', paddingTop: 14 }}>
       <h3>Import Students from CSV</h3>
-      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). Optional <b>program</b> (e.g. BS-IT, ADP-CS — defaults to {DEFAULT_PROGRAM}) and <b>semester</b> (1st–8th — defaults to 7th) columns are also accepted. You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
+      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). Optional <b>program</b> (e.g. BS-IT, ADP-CS — defaults to {DEFAULT_PROGRAM}), <b>semester</b> (1st–8th — defaults to 7th) and <b>group</b> (class group name, e.g. 1-3) columns are also accepted. You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
       {err && <div className="error">{err}</div>}
       <div className="row" style={{ gap: 8 }}>
         <label className="btn ghost" style={{ textAlign: 'center', margin: 0, display: 'inline-block' }}>
@@ -644,11 +779,11 @@ export function CsvImport({ data, refresh, onDone }) {
         <div style={{ marginTop: 12 }}>
           <p><b>{readyCount}</b> row(s) ready to import, <b>{badCount}</b> row(s) with errors (these will be skipped).</p>
           <div style={{ maxHeight: 320, overflow: 'auto' }}>
-            <table><thead><tr><th>Row</th><th>Name</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Status</th></tr></thead>
+            <table><thead><tr><th>Row</th><th>Name</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Group</th><th>Status</th></tr></thead>
               <tbody>{preview.map((p) => (
                 <tr key={p.row} style={p.ok ? {} : { background: '#fef2f2' }}>
                   <td>{p.row}</td><td>{p.values.name}</td><td>{p.values.collegeRoll}</td><td>{p.values.gcRoll}</td>
-                  <td>{p.values.department}</td><td>{p.values.program}</td><td>{p.values.semester}</td><td>{p.values.session}</td><td>{p.values.shift}</td>
+                  <td>{p.values.department}</td><td>{p.values.program}</td><td>{p.values.semester}</td><td>{p.values.session}</td><td>{p.values.shift}</td><td>{p.values.group || '—'}</td>
                   <td>{p.ok ? <span className="chip present">Ready</span> : <span className="chip absent">{p.error}</span>}</td>
                 </tr>))}
               </tbody></table>
@@ -675,6 +810,7 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
     name: student.name || '', collegeRoll: student.collegeRoll || '', gcRoll: student.gcRoll || '',
     phone: student.phone || '', department: student.department || '', program: student.program || DEFAULT_PROGRAM,
     semester: student.semester || '7th', session: student.session || '', shift: student.shift || '',
+    groupId: student.groupId || '',
     active: student.active !== false,
   });
   const [err, setErr] = useState('');
@@ -749,7 +885,17 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
             <label>Shift</label>
             <select value={form.shift} onChange={(e) => set('shift', e.target.value)} required>
               <option value="">Select…</option>
-              {SHIFTS.map((x) => <option key={x} value={x}>{x}</option>)}
+              {academicLists(data).shifts.map((x) => <option key={x} value={x}>{x}</option>)}
+            </select>
+          </div>
+          <div>
+            <label>Class Group</label>
+            <select value={form.groupId} onChange={(e) => set('groupId', e.target.value)}>
+              <option value="">No group (whole class)</option>
+              {groupsForScope(data, form).map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+              {student.groupId && !groupsForScope(data, form).some((g) => g.id === student.groupId) && (
+                <option value={student.groupId}>{student.groupName || student.groupId} (current)</option>
+              )}
             </select>
           </div>
           <div>
@@ -837,11 +983,13 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [filter, setFilter] = useState('');
-  const [form, setForm] = useState({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', teacherId: '', password: '' });
+  const blankForm = { name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', groupId: '', teacherId: '', password: '', employeeId: '', email: '', designation: '', qualification: '', employmentStatus: '', departmentMemberships: [] };
+  const [form, setForm] = useState(blankForm);
   /* Phase 3: the student being edited (Super Admin) and the extra
      managed-record fields of the subject form (GAP-016). */
   const [editing, setEditing] = useState(null);
-  const [subExtra, setSubExtra] = useState({ code: '', programme: '', semester: '', session: '', teacherId: '' });
+  const blankSubExtra = { code: '', programme: '', programmes: [], semester: '', typicalSemester: '', session: '', teacherId: '', creditHours: '', theoryHours: '', practicalHours: '', subjectType: 'Theory' };
+  const [subExtra, setSubExtra] = useState(blankSubExtra);
 
   /* Shell navigation presets: the sidebar's Students/Subjects items and the
      topbar search land here with a form kind and/or a student-list filter. */
@@ -929,8 +1077,8 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
     try {
       if (kind === 'student') { await api.post('/api/students', form); setMsg(`Student "${form.name}" registered — QR ID card is ready in the QR Cards tab. The student activates his account on the login page (College Roll + GC Roll) and sets his own password.`); }
       if (kind === 'teacher') { await api.post('/api/teachers', form); setMsg(`Teacher "${form.name}" registered with ID ${form.teacherId}.`); }
-      if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department, code: subExtra.code, programme: subExtra.programme, semester: subExtra.semester, session: subExtra.session, teacherId: subExtra.teacherId || undefined }); setMsg(`Subject "${form.name}" added.`); setSubExtra({ code: '', programme: '', semester: '', session: '', teacherId: '' }); }
-      setForm({ name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', teacherId: '', password: '' });
+      if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department, code: subExtra.code, programmes: subExtra.programmes, typicalSemester: subExtra.typicalSemester, session: subExtra.session, creditHours: subExtra.creditHours, theoryHours: subExtra.theoryHours, practicalHours: subExtra.practicalHours, subjectType: subExtra.subjectType, teacherId: subExtra.teacherId || undefined }); setMsg(`Subject "${form.name}" added.`); setSubExtra(blankSubExtra); }
+      setForm(blankForm);
       refresh();
     } catch (ex) { setErr(ex.message); }
   }
@@ -963,10 +1111,31 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
           </div>
         )}
         {kind === 'teacher' && (
+          <>
           <div className="row">
             <div><label>Teacher ID</label><input value={form.teacherId} onChange={(e) => set('teacherId', e.target.value)} placeholder="e.g. T-104" required /></div>
             <div><label>Password (teacher sets his own)</label><input value={form.password} onChange={(e) => set('password', e.target.value)} required /></div>
+            <div><label>Employee ID (optional)</label><input value={form.employeeId} onChange={(e) => set('employeeId', e.target.value)} /></div>
+            <div><label>Email (optional)</label><input value={form.email} onChange={(e) => set('email', e.target.value)} /></div>
+            <div><label>Phone (optional)</label><input value={form.phone} onChange={(e) => set('phone', e.target.value)} /></div>
+            <div><label>Designation (optional)</label><input value={form.designation} onChange={(e) => set('designation', e.target.value)} placeholder="e.g. Lecturer" /></div>
+            <div><label>Qualification (optional)</label><input value={form.qualification} onChange={(e) => set('qualification', e.target.value)} placeholder="e.g. MS Computer Science" /></div>
+            <div><label>Employment Status</label>
+              <select value={form.employmentStatus} onChange={(e) => set('employmentStatus', e.target.value)}>
+                <option value="">—</option>
+                {['Permanent', 'Contract', 'Visiting', 'Probation'].map((x) => <option key={x} value={x}>{x}</option>)}
+              </select></div>
           </div>
+          <div style={{ marginTop: 8 }}><label>Also serves these departments (optional)</label>
+            <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+              {deptOptions.filter((d) => d !== form.department).map((dept) => (
+                <label key={dept} style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400 }}>
+                  <input type="checkbox" checked={form.departmentMemberships.includes(dept)}
+                    onChange={(e) => set('departmentMemberships', e.target.checked ? [...form.departmentMemberships, dept] : form.departmentMemberships.filter((d) => d !== dept))} /> {dept}
+                </label>
+              ))}
+            </div></div>
+          </>
         )}
         <div className="row">
           <ListDropdown label="Department" value={form.department} onChange={onDeptChange} options={deptOptions} />
@@ -983,14 +1152,31 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
           {kind === 'subject' && (
             <>
               <div><label>Subject Code (optional)</label><input value={subExtra.code} onChange={(e) => setSubExtra((x) => ({ ...x, code: e.target.value }))} placeholder="e.g. IT-301" /></div>
-              <ListDropdown label="Programme (optional)" value={subExtra.programme} onChange={(v) => setSubExtra((x) => ({ ...x, programme: v, semester: fixSemesterFor(v, x.semester) }))} options={programOptions} />
+              <div><label>Subject Type</label>
+                <select value={subExtra.subjectType} onChange={(e) => setSubExtra((x) => ({ ...x, subjectType: e.target.value }))}>
+                  {['Theory', 'Practical', 'Both'].map((x) => <option key={x} value={x}>{x}</option>)}
+                </select></div>
+              <div><label>Credit Hours</label><input type="number" min="0" max="30" step="0.5" value={subExtra.creditHours} onChange={(e) => setSubExtra((x) => ({ ...x, creditHours: e.target.value }))} placeholder="e.g. 3" /></div>
+              <div><label>Theory Hours</label><input type="number" min="0" max="30" step="0.5" value={subExtra.theoryHours} onChange={(e) => setSubExtra((x) => ({ ...x, theoryHours: e.target.value }))} /></div>
+              <div><label>Practical Hours</label><input type="number" min="0" max="30" step="0.5" value={subExtra.practicalHours} onChange={(e) => setSubExtra((x) => ({ ...x, practicalHours: e.target.value }))} /></div>
               <div>
-                <label>Semester (optional)</label>
-                <select value={subExtra.semester} onChange={(e) => setSubExtra((x) => ({ ...x, semester: e.target.value }))}>
+                <label>Typical Semester (optional)</label>
+                <select value={subExtra.typicalSemester} onChange={(e) => setSubExtra((x) => ({ ...x, typicalSemester: e.target.value }))}>
                   <option value="">—</option>
                   {subjectSemesterOptions.map((x) => <option key={x} value={x}>{x} Semester</option>)}
                 </select>
+                <div className="muted" style={{ fontSize: 12 }}>Only a hint — the subject can be taught in a different semester to another batch.</div>
               </div>
+              <div style={{ flexBasis: '100%' }}><label>Programmes this subject applies to</label>
+                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                  {programOptions.map((prog) => (
+                    <label key={prog} style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400 }}>
+                      <input type="checkbox" checked={subExtra.programmes.includes(prog)}
+                        onChange={(e) => setSubExtra((x) => ({ ...x, programmes: e.target.checked ? [...x.programmes, prog] : x.programmes.filter((v) => v !== prog) }))} /> {prog}
+                    </label>
+                  ))}
+                  {!form.department && <span className="muted">Choose a department first.</span>}
+                </div></div>
               <div>
                 <label>Assigned Teacher (optional)</label>
                 <select value={subExtra.teacherId} onChange={(e) => setSubExtra((x) => ({ ...x, teacherId: e.target.value }))}>
@@ -1006,7 +1192,16 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
               <label>Shift</label>
               <select value={form.shift} onChange={(e) => set('shift', e.target.value)} required>
                 <option value="">Select…</option>
-                {SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
+                {academicLists(data).shifts.map((s) => <option key={s} value={s}>{s}</option>)}
+              </select>
+            </div>
+          )}
+          {kind === 'student' && (
+            <div>
+              <label>Class Group (optional)</label>
+              <select value={form.groupId} onChange={(e) => set('groupId', e.target.value)}>
+                <option value="">No group (whole class)</option>
+                {groupsForScope(data, form).map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
               </select>
             </div>
           )}
@@ -1055,11 +1250,11 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
           </select></div>
       </div>
       <div className="tbl-wrap">
-      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Status</th><th>Action</th></tr></thead>
+      <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Group</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>{shownStudents.map((s) => (
           <tr key={s.id} style={s.active === false ? { opacity: 0.65 } : {}}>
             <td><b>{s.name}</b><br /><span className="muted">{s.phone}</span></td>
-            <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.semester || '7th'}</td><td>{s.session}</td><td>{s.shift}</td>
+            <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.semester || '7th'}</td><td>{s.session}</td><td>{s.shift}</td><td>{s.groupName || '—'}</td>
             <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {s.active !== false && <ResetCodeButton student={s} />}
@@ -1089,7 +1284,7 @@ export function PromoteClassPanel({ data, refresh, isAdmin = false, teacher = nu
   const assignments = (!isAdmin && teacher && Array.isArray(teacher.assignments)) ? teacher.assignments : null;
   const deptOptions = assignments ? [...new Set(assignments.map((a) => a.department).filter(Boolean))] : lists.departments;
   const sessionOptions = assignments ? [...new Set(assignments.map((a) => a.session).filter(Boolean))] : lists.sessions;
-  const shiftOptions = assignments ? [...new Set(assignments.map((a) => a.shift).filter(Boolean))] : SHIFTS;
+  const shiftOptions = assignments ? [...new Set(assignments.map((a) => a.shift).filter(Boolean))] : lists.shifts;
   const [sel, setSel] = useState({ department: '', programme: '', session: '', shift: '', fromSemester: '' });
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -1215,7 +1410,7 @@ export function QrCards({ data, refresh, teacher = null }) {
           </select></div>
         <div><label>Shift</label>
           <select value={f.shift} onChange={(e) => setF({ ...f, shift: e.target.value })}>
-            <option value="">All</option>{SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
+            <option value="">All</option>{academicLists(data).shifts.map((s) => <option key={s} value={s}>{s}</option>)}
           </select></div>
       </div>
       <p className="muted" style={{ marginTop: 8 }}>Printing is the student's own action — each student prints his own card from the Student Portal. Every QR code contains only the student's College Roll No.</p>

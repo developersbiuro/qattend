@@ -283,7 +283,7 @@ export default function ReportsCenter({ data }) {
             </select></div>
           <div><label>Shift</label>
             <select value={filters.shift} onChange={(e) => set('shift', e.target.value)}>
-              <option value="">All Shifts</option>{SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
+              <option value="">All Shifts</option>{academicLists(data).shifts.map((s) => <option key={s} value={s}>{s}</option>)}
             </select></div>
           <div><label>Subject</label>
             <select value={filters.subject} onChange={(e) => set('subject', e.target.value)}>

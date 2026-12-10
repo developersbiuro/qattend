@@ -31,6 +31,45 @@ const PROGRAMS = [
 ];
 const SESSIONS_LIST = ['2020-2024', '2021-2025', '2022-2026', '2023-2027', '2024-2028', '2025-2029', '2026-2030', '2027-2031', '2028-2032'];
 const SEMESTER_VALUES_LIST = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
+/* Phase 10A (Foundations): shifts become database-managed records
+   (seeded Morning/Evening + every shift value already present in the
+   data, so existing name-string references keep working), and the
+   college's paper timetable becomes two EDITABLE period-template
+   records — configuration data the Admin can change in Academic
+   Structure, never hardcoded logic. The timings mirror the owner's
+   reference timetable (Govt. Graduate College Samanabad, Evening:
+   periods 7-10; Friday periods are shorter and start earlier). */
+const SHIFTS_LIST = ['Morning', 'Evening'];
+const PERIOD_TEMPLATE_SEEDS = [
+  {
+    name: 'Evening — Mon to Thu', dayType: 'standard', shift: 'Evening',
+    periods: [
+      { number: 7, start: '13:30', end: '14:20' },
+      { number: 8, start: '14:20', end: '15:10' },
+      { number: 9, start: '15:10', end: '16:00' },
+      { number: 10, start: '16:00', end: '16:50' },
+    ],
+  },
+  {
+    name: 'Evening — Friday', dayType: 'friday', shift: 'Evening',
+    periods: [
+      { number: 7, start: '13:20', end: '14:00' },
+      { number: 8, start: '14:00', end: '14:40' },
+      { number: 9, start: '14:40', end: '15:20' },
+      { number: 10, start: '15:20', end: '16:00' },
+    ],
+  },
+];
+/* Build the seeded period templates with ids continuing the shared
+   academic counter. Returns { templates, counter }. */
+function seedPeriodTemplates(counter) {
+  let c = Number.isFinite(Number(counter)) ? Number(counter) : 0;
+  const templates = PERIOD_TEMPLATE_SEEDS.map((t) => ({
+    id: `TPL-${++c}`, name: t.name, dayType: t.dayType, shift: t.shift,
+    periods: t.periods.map((x) => ({ ...x })), active: true,
+  }));
+  return { templates, counter: c };
+}
 
 /* Phase 6 (owner item): which department a programme belongs to,
    inferred from its name and matched against the departments that
@@ -89,6 +128,19 @@ function seedAcademic(data) {
       ...(data.teachers || []).flatMap((t) => (t.assignments || []).map((a) => a.session))]],
     ['semesters', 'SEM', [...SEMESTER_VALUES_LIST,
       ...(data.students || []).map((x) => x.semester)]],
+    /* Phase 10A: shifts seeded from the defaults UNION every shift
+       value already in use (students, teachers, teacher assignment
+       scopes, timetable entries) — an existing 'Evening' string on a
+       record always resolves to a real shift record. */
+    ['shifts', 'SHF', [...SHIFTS_LIST,
+      ...(data.students || []).map((x) => x.shift),
+      ...(data.teachers || []).map((x) => x.shift),
+      ...(data.teachers || []).flatMap((t) => (t.assignments || []).map((a) => a.shift)),
+      ...(data.timetable || []).map((x) => x.shift)]],
+    /* Phase 10A (DP-7): rooms are a lightweight managed entity
+       (name + type), seeded from the free-text room values already
+       on timetable entries so nothing selectable disappears. */
+    ['rooms', 'ROM', [...(data.timetable || []).map((x) => x.room)]],
   ];
   const departmentNames = [...new Set(kinds[0][2].map((v) => String(v == null ? '' : v).trim()).filter(Boolean))];
   /* Phase 7 (S25): if any programme is a commerce/business one and
@@ -108,6 +160,7 @@ function seedAcademic(data) {
       if (!name || have.has(name.toLowerCase())) continue;
       have.add(name.toLowerCase());
       const rec = { id: `${prefix}-${++counter}`, name, active: true };
+      if (kind === 'rooms') rec.type = 'Classroom';
       /* Phase 6: programme records carry their department from birth. */
       if (kind === 'programmes') rec.department = inferProgrammeDepartment(name, departmentNames);
       academic[kind].push(rec);
@@ -123,6 +176,13 @@ function seedAcademic(data) {
       changed = true;
     }
   }
+  /* Phase 10A: class groups and period templates live alongside the
+     other academic kinds. They start EMPTY here — groups are created
+     by the Admin for real classes, and the two reference period
+     templates are seeded once by buildSeed()/store.migrate() under a
+     stamp, so an Admin who deactivates them is never fought. */
+  if (!Array.isArray(academic.groups)) { academic.groups = []; changed = true; }
+  if (!Array.isArray(academic.periodTemplates)) { academic.periodTemplates = []; changed = true; }
   return { academic, counter, changed };
 }
 
@@ -207,6 +267,9 @@ function buildSeed() {
        create path records the first entries; seed records start with
        empty histories rather than invented ones). */
     s.enrollmentHistory = []; s.cardHistory = [];
+    /* Phase 10A: optional class group — demo students stay
+       group-less (whole class) until the Admin assigns groups. */
+    s.groupId = null; s.groupName = '';
     /* Phase 2 student auth (GAP-001): demo students are seeded
        ACTIVATED, with their password set to their GC Roll No. — so the
        published demo login (College Roll + GC Roll number, now entered
@@ -232,6 +295,13 @@ function buildSeed() {
         if (!a.subjects.includes(c.subject)) a.subjects.push(c.subject);
       });
     });
+    /* Phase 10A: teacher profile fields + department memberships.
+       Memberships start as just the home department; the Admin can
+       add more (a teacher may serve several departments — this is
+       what the 10C teaching-assignment validation will read). */
+    t.employeeId = ''; t.email = ''; t.phone = ''; t.designation = '';
+    t.qualification = ''; t.employmentStatus = '';
+    t.departmentMemberships = t.department ? [t.department] : [];
     t.assignments = [...byScope.values()];
     t.permissions = { ...TEACHER_PERMISSIONS };
     t.active = true;
@@ -333,11 +403,28 @@ function buildSeed() {
   /* Phase 3 (GAP-016): subjects are managed records — code (unique
      within department+programme+semester), programme, semester,
      session and an active flag ride along from the start. */
-  subjects.forEach((x) => { x.code = ''; x.programme = ''; x.semester = ''; x.session = ''; x.active = true; });
+  subjects.forEach((x) => {
+    x.code = ''; x.programme = ''; x.semester = ''; x.session = ''; x.active = true;
+    /* Phase 10A Subject Catalogue fields. NOTE (owner rule): a
+       subject is NOT bound to a semester — the same subject may be
+       taught in the 2nd semester to one batch and the 1st/3rd to
+       the next. `typicalSemester` (mirrored into the legacy
+       `semester` field) is informational only; the semester a
+       subject is actually taught in belongs to the Subject
+       Offering (Phase 10B: subject x session/batch x semester).
+       Codes are left blank for the Admin to fill — never invented. */
+    x.creditHours = null; x.theoryHours = null; x.practicalHours = null;
+    x.subjectType = 'Theory'; x.programmes = []; x.typicalSemester = '';
+  });
 
   /* Phase 3 (GAP-016): the database-managed academic structure,
      seeded from the constants + this dataset's own values. */
-  const seededAcademic = seedAcademic({ students, teachers, subjects, counters: { academic: 0 } });
+  const seededAcademic = seedAcademic({ students, teachers, subjects, timetable: [], counters: { academic: 0 } });
+  /* Phase 10A: the two reference period templates (Evening Mon-Thu
+     and Evening Friday, from the college paper timetable) as
+     editable records. */
+  const seededTemplates = seedPeriodTemplates(seededAcademic.counter);
+  seededAcademic.academic.periodTemplates = seededTemplates.templates;
 
   return {
     admins,
@@ -370,8 +457,12 @@ function buildSeed() {
        Starts EMPTY — no fake news is seeded. */
     news: [],
     settings: { defaulterThreshold: 75, lateCountsAsAttended: true, excludeApprovedLeave: true, whatsappAlertsEnabled: false, whatsappShortageTemplate: 'rollsync_attendance_shortage', whatsappWarningTemplate: 'rollsync_attendance_warning' },
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0, adminResetRequest: 0, news: 0 },
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededTemplates.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0, adminResetRequest: 0, news: 0 },
+    /* Phase 10A stamp: the reference period templates were seeded
+       with this dataset — migrate() must not re-seed them over an
+       Admin's later edits/deactivations. */
+    migrations: { periodTemplatesV10A: new Date().toISOString() },
   };
 }
 
-module.exports = { buildSeed, DEPARTMENTS, PROGRAMS, SESSIONS_LIST, SEMESTER_VALUES_LIST, seedAcademic, inferProgrammeDepartment };
+module.exports = { buildSeed, DEPARTMENTS, PROGRAMS, SESSIONS_LIST, SEMESTER_VALUES_LIST, SHIFTS_LIST, PERIOD_TEMPLATE_SEEDS, seedPeriodTemplates, seedAcademic, inferProgrammeDepartment };

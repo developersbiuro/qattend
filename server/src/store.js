@@ -9,7 +9,7 @@
  * restarts. Any Mongo failure falls back to in-memory mode automatically.
  */
 
-const { buildSeed, seedAcademic, inferProgrammeDepartment } = require('./seed');
+const { buildSeed, seedAcademic, seedPeriodTemplates, inferProgrammeDepartment } = require('./seed');
 const { isHashed, hashPassword } = require('./passwords');
 const sessions = require('./sessions');
 const throttle = require('./throttle');
@@ -104,6 +104,12 @@ function migrate(data) {
        event is recorded — history is never backfilled by guesswork). */
     if (!Array.isArray(s.enrollmentHistory)) { s.enrollmentHistory = []; changed = true; }
     if (!Array.isArray(s.cardHistory)) { s.cardHistory = []; changed = true; }
+    /* Phase 10A: optional class group. Existing students stay
+       group-less (whole class) — membership is only ever set
+       explicitly by the Admin (manual assignment wins over any
+       roll-range suggestion, DP-3). */
+    if (s.groupId === undefined) { s.groupId = null; changed = true; }
+    if (typeof s.groupName !== 'string') { s.groupName = ''; changed = true; }
   });
   /* Phase 2 teacher model (GAP-006/GAP-019): assignments, permission
      toggles and an active flag. Existing teachers keep working after
@@ -118,6 +124,16 @@ function migrate(data) {
        change (the live demo teachers keep logging in as before);
        the flag is set only on teacher CREATE and Admin reset. */
     if (t.mustChangePassword === undefined) { t.mustChangePassword = false; changed = true; }
+    /* Phase 10A: teacher profile fields + department memberships.
+       Memberships seed from the teacher's home department; the
+       Admin adds more in Teacher Management. Additive only. */
+    for (const f of ['employeeId', 'email', 'phone', 'designation', 'qualification', 'employmentStatus']) {
+      if (typeof t[f] !== 'string') { t[f] = ''; changed = true; }
+    }
+    if (!Array.isArray(t.departmentMemberships)) {
+      t.departmentMemberships = t.department ? [t.department] : [];
+      changed = true;
+    }
     if (!t.permissions || typeof t.permissions !== 'object') {
       t.permissions = { canRegisterStudents: true, canImportStudents: true, canReissueCards: true, canApproveLeaves: true, canViewReports: true, canCreateLectures: true, canExportReports: true };
       changed = true;
@@ -208,7 +224,36 @@ function migrate(data) {
     if (typeof x.semester !== 'string') { x.semester = ''; changed = true; }
     if (typeof x.session !== 'string') { x.session = ''; changed = true; }
     if (typeof x.active !== 'boolean') { x.active = true; changed = true; }
+    /* Phase 10A Subject Catalogue: credit/theory/practical hours,
+       subject type and programme applicability. The legacy
+       `semester` value becomes `typicalSemester` — INFORMATIONAL
+       ONLY (owner rule: a subject is not bound to a semester; the
+       semester it is taught in belongs to the Subject Offering,
+       Phase 10B). Codes/hours are never invented here. */
+    for (const f of ['creditHours', 'theoryHours', 'practicalHours']) {
+      if (x[f] === undefined) { x[f] = null; changed = true; }
+    }
+    if (typeof x.subjectType !== 'string' || !x.subjectType) { x.subjectType = 'Theory'; changed = true; }
+    if (!Array.isArray(x.programmes)) { x.programmes = x.programme ? [x.programme] : []; changed = true; }
+    if (typeof x.typicalSemester !== 'string') { x.typicalSemester = x.semester || ''; changed = true; }
   });
+  /* Phase 10A — ONE-TIME stamped seeding of the two reference
+     period templates (Evening Mon-Thu + Evening Friday, modelled on
+     the college paper timetable). The stamp guarantees this never
+     re-applies: afterwards the Admin's edits/deactivations of the
+     templates are final. Seeded only into an EMPTY template list —
+     a dataset that already has templates is left alone. */
+  if (!data.migrations || typeof data.migrations !== 'object') data.migrations = {};
+  if (!data.migrations.periodTemplatesV10A) {
+    if (data.academic && Array.isArray(data.academic.periodTemplates) && data.academic.periodTemplates.length === 0) {
+      if (!data.counters) data.counters = {};
+      const seeded = seedPeriodTemplates(data.counters.academic);
+      data.academic.periodTemplates = seeded.templates;
+      data.counters.academic = seeded.counter;
+    }
+    data.migrations.periodTemplatesV10A = new Date().toISOString();
+    changed = true;
+  }
   return changed;
 }
 

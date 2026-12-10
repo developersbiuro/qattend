@@ -1350,7 +1350,8 @@ test('phase3 academic structure: CRUD, duplicate rejection, deactivate-instead-o
   assert.equal((await req('PUT', `/api/academic/departments/${made.json.record.id}`, { token: tokens.admin, body: { name: 'English' } })).status, 409);
 
   // Subjects: duplicate name within department rejected on BOTH
-  // creation paths; code unique within department+programme+semester.
+  // creation paths; code unique within department+programme (Phase 10A:
+  // semester is informational only — the offering carries it per batch).
   assert.equal((await req('POST', '/api/subjects', { token: tokens.admin, body: { name: 'Data Structures', department: 'Computer Science' } })).status, 409);
   const sub = await req('POST', '/api/academic/subjects', {
     token: tokens.admin,
@@ -1365,7 +1366,7 @@ test('phase3 academic structure: CRUD, duplicate rejection, deactivate-instead-o
   assert.equal((await req('POST', '/api/academic/subjects', {
     token: tokens.admin,
     body: { name: 'Deep Learning', department: 'Computer Science', code: 'CS-401', programme: 'BS-CS', semester: '8th' },
-  })).status, 200, 'same code in a different semester context is allowed');
+  })).status, 409, 'same code in a different semester is still the same catalogue subject');
 
   // Deactivate-instead-of-delete: Computer Science has students and
   // lectures depending on it — deactivation succeeds, reports the
@@ -2167,7 +2168,7 @@ test('phase6 csv import: template download, exact imported/duplicate/failed coun
   assert.equal(tpl.status, 200);
   assert.match(tpl.headers.get('content-disposition') || '', /rollsync-student-import-template\.csv/);
   const tplLines = tpl.text.replace(/^\uFEFF/, '').split('\r\n');
-  assert.equal(tplLines[0], 'name,collegeRoll,gcRoll,phone,department,program,semester,session,shift');
+  assert.equal(tplLines[0], 'name,collegeRoll,gcRoll,phone,department,program,semester,session,shift,group');
   assert.equal(tplLines.length, 3, 'header + 2 example rows');
   assert.equal((await req('GET', '/api/students/import-template', { token: tokens.student })).status, 403);
   // Mixed file: 1 valid, 1 duplicate of an existing student, 1 repeat inside the file, 1 missing a field
@@ -3719,4 +3720,283 @@ test('subject assignment: HOD adds new subjects inline; teacher refused; ticked 
   assert.deepEqual(t101.assignments[0].subjects, ['Computer Networks', 'Programming Fundamentals'], 'assignment with the new subject ticked persists');
 
   await resetAll();
+});
+
+/* ---------------- Phase 10A: foundations ------------------------- */
+/* Shifts/groups/rooms/period templates as managed records, Subject
+   Catalogue fields (semester informational only — owner rule),
+   teacher profile + memberships, student class group. Additive:
+   existing flows and totals must be untouched. */
+
+test('phase10a shifts/groups/rooms/templates: seeded records, CRUD, duplicates, validation, permissions', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+
+  /* Seeded foundations ride the bootstrap/academic views. */
+  const acad = await req('GET', '/api/academic', ADM);
+  assert.equal(acad.status, 200);
+  assert.deepEqual(acad.json.shifts.map((x) => x.name), ['Morning', 'Evening'], 'shifts seeded as records');
+  assert.equal(acad.json.groups.length, 0, 'no fake groups seeded');
+  assert.equal(acad.json.rooms.length, 0, 'no fake rooms seeded (production timetable has none)');
+  const friday = acad.json.periodTemplates.find((t) => t.dayType === 'friday');
+  const standard = acad.json.periodTemplates.find((t) => t.dayType === 'standard');
+  assert.ok(standard && friday, 'both reference period templates seeded');
+  assert.deepEqual(standard.periods.map((x) => [x.number, x.start, x.end]),
+    [[7, '13:30', '14:20'], [8, '14:20', '15:10'], [9, '15:10', '16:00'], [10, '16:00', '16:50']],
+    'Mon-Thu Evening periods mirror the college timetable');
+  assert.deepEqual(friday.periods.map((x) => [x.number, x.start, x.end]),
+    [[7, '13:20', '14:00'], [8, '14:00', '14:40'], [9, '14:40', '15:20'], [10, '15:20', '16:00']],
+    'Friday periods are shorter and start earlier');
+
+  /* Teachers/students cannot manage foundations. */
+  assert.equal((await req('POST', '/api/academic/shifts', { token: tokens.t101, body: { name: 'Night' } })).status, 403, 'teacher shift-create refused');
+  assert.equal((await req('POST', '/api/academic/groups', { token: tokens.student, body: { name: '1-3', department: 'Information Technology' } })).status, 403, 'student group-create refused');
+
+  /* Shift CRUD + duplicate. */
+  const night = await req('POST', '/api/academic/shifts', { ...ADM, body: { name: 'Night' } });
+  assert.equal(night.status, 200, JSON.stringify(night.json));
+  assert.equal((await req('POST', '/api/academic/shifts', { ...ADM, body: { name: 'night' } })).status, 409, 'duplicate shift refused');
+
+  /* Group CRUD: scope validation + duplicate-in-scope. */
+  const grp = await req('POST', '/api/academic/groups', { ...ADM, body: { name: '1-3', department: 'Information Technology', programme: 'BS-IT', session: '2023-2027', semester: '7th', shift: 'Evening', rollFrom: 232838, rollTo: 232860 } });
+  assert.equal(grp.status, 200, JSON.stringify(grp.json));
+  assert.equal(grp.json.record.rollFrom, 232838);
+  assert.equal((await req('POST', '/api/academic/groups', { ...ADM, body: { name: '1-3', department: 'Information Technology', programme: 'BS-IT', session: '2023-2027', semester: '7th', shift: 'Evening' } })).status, 409, 'duplicate group in same class refused');
+  const grpOther = await req('POST', '/api/academic/groups', { ...ADM, body: { name: '1-3', department: 'Computer Science', programme: 'BS-CS', session: '2023-2027', semester: '7th', shift: 'Evening' } });
+  assert.equal(grpOther.status, 200, 'same group name in another class is a different group');
+  assert.equal((await req('POST', '/api/academic/groups', { ...ADM, body: { name: 'X', department: 'Information Technology', programme: 'BS-CS' } })).status, 400, 'programme of another department refused');
+  assert.equal((await req('POST', '/api/academic/groups', { ...ADM, body: { name: 'X', department: 'Information Technology', rollFrom: 10, rollTo: 5 } })).status, 400, 'inverted roll range refused');
+  assert.equal((await req('POST', '/api/academic/groups', { ...ADM, body: { name: 'X', department: 'No Such Dept' } })).status, 400, 'unknown department refused');
+
+  /* Room CRUD + type validation + duplicate. */
+  const room = await req('POST', '/api/academic/rooms', { ...ADM, body: { name: '24', type: 'Classroom' } });
+  assert.equal(room.status, 200, JSON.stringify(room.json));
+  assert.equal((await req('POST', '/api/academic/rooms', { ...ADM, body: { name: '24' } })).status, 409, 'duplicate room refused');
+  assert.equal((await req('POST', '/api/academic/rooms', { ...ADM, body: { name: '25', type: 'Castle' } })).status, 400, 'unknown room type refused');
+
+  /* Period template CRUD + period validation. */
+  const tpl = await req('POST', '/api/academic/periodTemplates', { ...ADM, body: { name: 'Morning Standard', dayType: 'standard', shift: 'Morning', periods: [{ number: 2, start: '08:50', end: '09:40' }, { number: 1, start: '08:00', end: '08:50' }] } });
+  assert.equal(tpl.status, 200, JSON.stringify(tpl.json));
+  assert.deepEqual(tpl.json.record.periods.map((x) => x.number), [1, 2], 'periods stored in time order');
+  assert.equal((await req('POST', '/api/academic/periodTemplates', { ...ADM, body: { name: 'Overlap', periods: [{ number: 1, start: '08:00', end: '09:00' }, { number: 2, start: '08:30', end: '09:30' }] } })).status, 400, 'overlapping periods refused');
+  assert.equal((await req('POST', '/api/academic/periodTemplates', { ...ADM, body: { name: 'Empty', periods: [] } })).status, 400, 'empty template refused');
+  assert.equal((await req('POST', '/api/academic/periodTemplates', { ...ADM, body: { name: 'BadDay', dayType: 'sunday', periods: [{ number: 1, start: '08:00', end: '08:50' }] } })).status, 400, 'unknown day type refused');
+
+  /* Edit + deactivate lifecycle (never delete). */
+  const edited = await req('PUT', `/api/academic/rooms/${room.json.record.id}`, { ...ADM, body: { type: 'Lab' } });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.json.record.type, 'Lab');
+  const deact = await req('POST', `/api/academic/shifts/${night.json.record.id}/deactivate`, { ...ADM, body: {} });
+  assert.equal(deact.status, 200);
+  const bootTeacher = await req('GET', '/api/bootstrap', { token: tokens.t101 });
+  assert.ok(!bootTeacher.json.academic.shifts.some((x) => x.name === 'Night'), 'deactivated shift not selectable for teachers');
+  assert.ok(bootTeacher.json.academic.periodTemplates.length >= 2, 'teachers receive active period templates');
+
+  await resetAll();
+});
+
+test('phase10a catalogue: hours/type/programmes; semester informational, never binding', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+
+  /* Seed subjects gained catalogue defaults, codes left blank. */
+  const boot = await req('GET', '/api/bootstrap', ADM);
+  const seedSubj = boot.json.subjects.find((x) => x.name === 'Programming Fundamentals');
+  assert.equal(seedSubj.subjectType, 'Theory');
+  assert.equal(seedSubj.creditHours, null);
+  assert.deepEqual(seedSubj.programmes, []);
+  assert.equal(seedSubj.code, '', 'no invented subject codes');
+
+  const created = await req('POST', '/api/subjects', { ...ADM, body: { name: 'Data Communication', department: 'Information Technology', code: 'CIT-601', programmes: ['BS-IT', 'ADP-IT'], creditHours: 3, theoryHours: 2, practicalHours: 1, subjectType: 'Both', typicalSemester: '2nd' } });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  assert.equal(created.json.subject.creditHours, 3);
+  assert.equal(created.json.subject.subjectType, 'Both');
+  assert.deepEqual(created.json.subject.programmes, ['BS-IT', 'ADP-IT']);
+  assert.equal(created.json.subject.typicalSemester, '2nd');
+  assert.equal(created.json.subject.programme, 'BS-IT', 'legacy programme mirror kept in sync');
+
+  /* Owner rule: the same code in a DIFFERENT semester still clashes
+     (semester is not part of the catalogue scope), while the same
+     code for a non-overlapping programme is a different subject. */
+  assert.equal((await req('POST', '/api/subjects', { ...ADM, body: { name: 'DC Again', department: 'Information Technology', code: 'cit-601', programmes: ['BS-IT'], typicalSemester: '5th' } })).status, 409,
+    'code clash ignores semester — subject is not semester-bound');
+  const otherProg = await req('POST', '/api/academic/subjects', { ...ADM, body: { name: 'DC for SE', department: 'Software Engineering', code: 'CIT-601', programmes: ['BS-SE'], typicalSemester: '3rd' } });
+  assert.equal(otherProg.status, 200, 'same code in another department/programme is allowed');
+
+  /* Validation. */
+  assert.equal((await req('POST', '/api/subjects', { ...ADM, body: { name: 'Bad Type', department: 'Information Technology', subjectType: 'Workshop' } })).status, 400);
+  assert.equal((await req('POST', '/api/subjects', { ...ADM, body: { name: 'Bad Hours', department: 'Information Technology', creditHours: -1 } })).status, 400);
+  assert.equal((await req('POST', '/api/subjects', { ...ADM, body: { name: 'Bad Prog', department: 'Information Technology', programmes: ['BS-CS'] } })).status, 400,
+    'programme of another department refused');
+  assert.equal((await req('POST', '/api/subjects', { ...ADM, body: { name: 'Bad Sem', department: 'Information Technology', typicalSemester: '9th' } })).status, 400);
+
+  /* Edit through Academic Structure moves the typical semester
+     freely — informational only, nothing else breaks. */
+  const moved = await req('PUT', `/api/academic/subjects/${created.json.subject.id}`, { ...ADM, body: { typicalSemester: '3rd', creditHours: 4 } });
+  assert.equal(moved.status, 200, JSON.stringify(moved.json));
+  assert.equal(moved.json.record.typicalSemester, '3rd');
+  assert.equal(moved.json.record.creditHours, 4);
+
+  await resetAll();
+});
+
+test('phase10a teacher profile + memberships; student class group assignment', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+
+  const t = await req('POST', '/api/teachers', { ...ADM, body: { name: 'Profile Teacher', teacherId: 'T-900', department: 'Information Technology', shift: 'Morning', password: 'Test#123', employeeId: 'EMP-900', email: 'profile@college.edu.pk', phone: '0300-1111111', designation: 'Lecturer', qualification: 'MS CS', employmentStatus: 'Contract', departmentMemberships: ['Computer Science'] } });
+  assert.equal(t.status, 200, JSON.stringify(t.json));
+  assert.deepEqual(t.json.teacher.departmentMemberships, ['Information Technology', 'Computer Science'], 'home department always a member');
+  assert.equal(t.json.teacher.designation, 'Lecturer');
+  assert.equal((await req('POST', '/api/teachers', { ...ADM, body: { name: 'Dup Emp', teacherId: 'T-901', department: 'Information Technology', shift: 'Morning', password: 'Test#123', employeeId: 'emp-900' } })).status, 409, 'duplicate employee ID refused');
+  assert.equal((await req('POST', '/api/teachers', { ...ADM, body: { name: 'Bad Email', teacherId: 'T-902', department: 'Information Technology', shift: 'Morning', password: 'Test#123', email: 'not-an-email' } })).status, 400);
+  assert.equal((await req('POST', '/api/teachers', { ...ADM, body: { name: 'Bad Member', teacherId: 'T-903', department: 'Information Technology', shift: 'Morning', password: 'Test#123', departmentMemberships: ['Nowhere'] } })).status, 400);
+
+  const edit = await req('PUT', '/api/teachers/T-900', { ...ADM, body: { designation: 'Assistant Professor', departmentMemberships: ['Software Engineering'] } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.json));
+  assert.deepEqual(edit.json.teacher.departmentMemberships, ['Information Technology', 'Software Engineering']);
+
+  /* Student group: create with group, mismatch refused, edit moves. */
+  const grp = await req('POST', '/api/academic/groups', { ...ADM, body: { name: '4-6', department: 'Information Technology', programme: 'BS-IT', session: '2023-2027', semester: '7th', shift: 'Evening' } });
+  assert.equal(grp.status, 200);
+  const stu = await req('POST', '/api/students', { ...ADM, body: { name: 'Grouped Student', collegeRoll: '999101', gcRoll: '2001', phone: '0300', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'evening', groupId: grp.json.record.id } });
+  assert.equal(stu.status, 200, JSON.stringify(stu.json));
+  assert.equal(stu.json.student.shift, 'Evening', 'shift canonicalised to the managed record spelling');
+  assert.equal(stu.json.student.groupName, '4-6');
+  assert.equal((await req('POST', '/api/students', { ...ADM, body: { name: 'Wrong Group', collegeRoll: '999102', gcRoll: '2002', phone: '0300', department: 'Computer Science', program: 'BS-CS', semester: '7th', session: '2023-2027', shift: 'Evening', groupId: grp.json.record.id } })).status, 400,
+    'group of another class refused');
+  assert.equal((await req('POST', '/api/students', { ...ADM, body: { name: 'Bad Shift', collegeRoll: '999103', gcRoll: '2003', phone: '0300', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'Midnight' } })).status, 400,
+    'unmanaged shift refused');
+
+  const cleared = await req('PUT', `/api/students/${stu.json.student.id}`, { ...ADM, body: { groupId: '' } });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.json.student.groupId, null, 'group can be cleared back to whole class');
+
+  /* CSV import group column resolves by name within the class. */
+  const imp = await req('POST', '/api/students/bulk', { ...ADM, body: { students: [
+    { name: 'Import Grouped', collegeRoll: '999104', gcRoll: '2004', phone: '0300', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'Evening', group: '4-6' },
+    { name: 'Import Bad Group', collegeRoll: '999105', gcRoll: '2005', phone: '0300', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'Evening', group: '9-9' },
+  ] } });
+  assert.equal(imp.status, 200, JSON.stringify(imp.json));
+  assert.equal(imp.json.imported, 1);
+  assert.equal(imp.json.results[0].student.groupName, '4-6');
+  assert.equal(imp.json.results[1].ok, false, 'unknown group row rejected, not silently imported');
+
+  await resetAll();
+});
+
+test('phase10a migration: legacy document gains foundations additively, idempotently', async () => {
+  const store = require('../src/store');
+  const legacy = {
+    admins: [{ id: 'admin', name: 'Super Admin', password: 'Admin#123' }],
+    teachers: [{ id: 'T-1', teacherId: 'T-1', name: 'Legacy Teacher', department: 'Computer Science', shift: 'Evening', password: 'Legacy#1' }],
+    subjects: [{ id: 'SUB-1', name: 'Legacy Subject', department: 'Computer Science', code: 'CS-101', programme: 'BS-CS', semester: '2nd' }],
+    students: [{ id: 'ST-1', name: 'Legacy Student', collegeRoll: '1', gcRoll: '2', department: 'Computer Science', program: 'BS-CS', session: '2023-2027', shift: 'Evening', semester: '7th' }],
+    lectures: [], attendance: [], audit: [], leaves: [], timetable: [{ id: 'TT-1', room: '24', shift: 'Evening' }],
+    counters: { academic: 0 },
+  };
+  store.migrate(legacy);
+  assert.deepEqual(legacy.academic.shifts.map((x) => x.name), ['Morning', 'Evening'], 'shifts seeded incl. in-use values');
+  assert.deepEqual(legacy.academic.rooms.map((x) => x.name), ['24'], 'rooms seeded from free-text timetable values');
+  assert.equal(legacy.academic.periodTemplates.length, 2, 'reference templates seeded once');
+  assert.equal(legacy.subjects[0].typicalSemester, '2nd', 'legacy semester becomes informational typical semester');
+  assert.deepEqual(legacy.subjects[0].programmes, ['BS-CS']);
+  assert.equal(legacy.subjects[0].subjectType, 'Theory');
+  assert.deepEqual(legacy.teachers[0].departmentMemberships, ['Computer Science']);
+  assert.equal(legacy.students[0].groupId, null, 'existing students stay group-less');
+  const stamp = legacy.migrations.periodTemplatesV10A;
+  assert.ok(stamp, 'template seeding stamped');
+  /* Admin deactivates a template; a second migrate must not fight it. */
+  legacy.academic.periodTemplates[0].active = false;
+  store.migrate(legacy);
+  assert.equal(legacy.academic.periodTemplates.length, 2, 'no duplicate templates on re-migrate');
+  assert.equal(legacy.academic.periodTemplates[0].active, false, 'admin deactivation preserved');
+  assert.equal(legacy.migrations.periodTemplatesV10A, stamp, 'stamp unchanged (one-time)');
+});
+
+test('phase10a dashboard class-wise + subject-wise attendance matches shared stats, teacher scoping, threshold boundary', async () => {
+  await resetAll();
+  // Student role gets nothing.
+  assert.equal((await req('GET', '/api/dashboard/class-attendance', { token: tokens.student })).status, 403);
+  const r = await req('GET', '/api/dashboard/class-attendance', { token: tokens.admin });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.threshold, 75);
+  assert.ok(r.json.classes.length >= 1);
+  const cls = r.json.classes.find((c) => c.department === SCOPE.department && c.programme === 'BS-IT' && c.session === SCOPE.session && c.shift === SCOPE.shift);
+  assert.ok(cls, 'main seed class present');
+  assert.equal(cls.department, SCOPE.department);
+  assert.equal(cls.programme, 'BS-IT');
+  assert.equal(cls.session, SCOPE.session);
+  assert.equal(cls.shift, SCOPE.shift);
+  assert.equal(cls.group, '');
+  // Exactly the shared-stats totals every other surface reports.
+  const totalStudents = r.json.classes.reduce((a, c) => a + c.students, 0);
+  assert.ok(totalStudents >= 8);
+  assert.equal(r.json.classes.reduce((a, c) => a + c.eligible, 0), 304);
+  assert.equal(r.json.classes.reduce((a, c) => a + c.attended, 0), 254);
+  assert.equal(r.json.classes.reduce((a, c) => a + c.defaulters, 0), 2);
+  assert.equal(cls.percentage, Math.round((cls.attended / cls.eligible) * 1000) / 10);
+  // Subject-wise breakdown reconciles with the class totals.
+  assert.ok(cls.subjects.length >= 2, 'multiple subjects');
+  assert.equal(cls.subjects.reduce((a, s) => a + s.eligible, 0), cls.eligible);
+  assert.equal(cls.subjects.reduce((a, s) => a + s.attended, 0), cls.attended);
+  cls.subjects.forEach((s) => {
+    assert.ok(s.lectures > 0);
+    assert.equal(s.percentage, Math.round((s.attended / s.eligible) * 1000) / 10);
+  });
+  // Worst subject first.
+  const pcts = cls.subjects.map((s) => s.percentage);
+  assert.deepEqual(pcts, [...pcts].sort((a, b) => a - b));
+  // Teacher sees only assigned classes/subjects (T-101 is assigned this scope).
+  const tr = await req('GET', '/api/dashboard/class-attendance', { token: tokens.t101 });
+  assert.equal(tr.status, 200);
+  assert.ok(tr.json.classes.length >= 1);
+  const adminKeys = new Set(r.json.classes.map((c) => c.key));
+  tr.json.classes.forEach((c) => assert.ok(adminKeys.has(c.key), 'teacher class is a real class'));
+  assert.ok(tr.json.classes.length <= r.json.classes.length);
+  const assigned = new Set(cls.subjects.map((s) => s.subject));
+  const tCls = tr.json.classes.find((c) => c.programme === 'BS-IT');
+  assert.ok(tCls);
+  tCls.subjects.forEach((s) => assert.ok(assigned.has(s.subject)));
+  // Teacher-wise view: every teacher, subject x class entries reconcile.
+  assert.ok(Array.isArray(r.json.teachers) && r.json.teachers.length >= 1);
+  assert.equal(r.json.teachers.reduce((a, t) => a + t.eligible, 0), 304);
+  assert.equal(r.json.teachers.reduce((a, t) => a + t.attended, 0), 254);
+  r.json.teachers.forEach((t) => {
+    assert.equal(t.entries.reduce((a, e) => a + e.eligible, 0), t.eligible);
+    t.entries.forEach((e) => {
+      assert.ok(e.subject && e.lectures > 0);
+      assert.equal(e.percentage, Math.round((e.attended / e.eligible) * 1000) / 10);
+    });
+  });
+  // A teacher sees ONLY his own teacher-wise rows.
+  assert.equal(tr.json.teachers.length, 1);
+  assert.equal(tr.json.teachers[0].teacherId, 'T-101');
+  // Threshold boundary: set the threshold to exactly one student's
+  // percentage — that student must NOT count as a defaulter.
+  const q = await req('GET', '/api/reports/query', { token: tokens.admin });
+  const pctList = q.json.summary.filter((s) => s.eligible > 0).map((s) => s.percentage).sort((a, b) => a - b);
+  const boundary = pctList[2];
+  const expected = pctList.filter((p) => p < boundary).length;
+  const set = await req('POST', '/api/settings', { token: tokens.admin, body: { defaulterThreshold: boundary } });
+  assert.equal(set.status, 200, JSON.stringify(set.json));
+  const r2 = await req('GET', '/api/dashboard/class-attendance', { token: tokens.admin });
+  assert.equal(r2.json.threshold, boundary);
+  assert.equal(r2.json.classes.reduce((a, c) => a + c.defaulters, 0), expected, 'exactly-at-threshold student excluded');
+  // Group split: assigning a group moves the student into a group row.
+  await req('POST', '/api/settings', { token: tokens.admin, body: { defaulterThreshold: 75 } });
+  const g = await req('POST', '/api/academic/groups', { token: tokens.admin, body: { name: '1-3', department: SCOPE.department, programme: 'BS-IT', session: SCOPE.session, semester: '7th', shift: SCOPE.shift } });
+  assert.equal(g.status, 200, JSON.stringify(g.json));
+  const boot = await req('GET', '/api/bootstrap', { token: tokens.admin });
+  const st = boot.json.students[0];
+  const upd = await req('PUT', `/api/students/${st.id}`, { token: tokens.admin, body: { groupId: g.json.record.id } });
+  assert.equal(upd.status, 200, JSON.stringify(upd.json));
+  const r3 = await req('GET', '/api/dashboard/class-attendance', { token: tokens.admin });
+  assert.equal(r3.json.classes.length, r.json.classes.length + 1, 'group row split out');
+  const groupRow = r3.json.classes.find((c) => c.group);
+  assert.equal(groupRow && groupRow.group, '1-3', JSON.stringify(r3.json.classes.map((c) => c.group)));
+  assert.ok(groupRow);
+  assert.equal(groupRow.students, 1);
+  assert.equal(r3.json.classes.reduce((a, c) => a + c.students, 0), totalStudents);
+  assert.equal(r3.json.classes.reduce((a, c) => a + c.eligible, 0), 304);
 });

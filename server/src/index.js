@@ -92,12 +92,18 @@ function academicView(role) {
     return {
       departments: pick(a.departments), programmes: pick(a.programmes),
       sessions: pick(a.sessions), semesters: pick(a.semesters),
+      /* Phase 10A foundations: shifts, class groups, rooms and
+         period templates ride along for every dropdown/builder. */
+      shifts: pick(a.shifts), groups: pick(a.groups),
+      rooms: pick(a.rooms), periodTemplates: pick(a.periodTemplates),
     };
   }
   const act = (arr) => pick(arr).filter((r) => r.active !== false);
   return {
     departments: act(a.departments), programmes: act(a.programmes),
     sessions: act(a.sessions), semesters: act(a.semesters),
+    shifts: act(a.shifts), groups: act(a.groups),
+    rooms: act(a.rooms), periodTemplates: act(a.periodTemplates),
   };
 }
 /* Phase 7 (G-13): ONE "today" for the whole server — the calendar
@@ -194,11 +200,12 @@ const activeAcademicRecord = (kind, name) => {
   return rec && rec.active !== false ? rec : null;
 };
 /* Student/timetable class scope: department, programme and session
-   must each resolve to an existing ACTIVE academic record. (Shift
-   has no academic record kind — it stays a plain value, validated
-   only for presence by the callers; semester keeps its existing
-   value validation.) */
-function scopeRefError({ department, program, session }) {
+   must each resolve to an existing ACTIVE academic record. Phase
+   10A: shift is a managed record too — when a shift value is given
+   and shift records exist, it must resolve to an ACTIVE one
+   (existing name-strings were seeded as records, so they keep
+   working; semester keeps its existing value validation). */
+function scopeRefError({ department, program, session, shift }) {
   if (department && !activeAcademicRecord('departments', department)) {
     return `Department "${department}" is not an existing active department — add or reactivate it in Academic Structure first.`;
   }
@@ -208,7 +215,19 @@ function scopeRefError({ department, program, session }) {
   if (session && !activeAcademicRecord('sessions', session)) {
     return `Session "${session}" is not an existing active session — add or reactivate it in Academic Structure first.`;
   }
+  if (shift && academicList('shifts').length && !activeAcademicRecord('shifts', shift)) {
+    return `Shift "${shift}" is not an existing active shift — add or reactivate it in Academic Structure first.`;
+  }
   return null;
+}
+/* Phase 10A: canonical shift spelling — a value matching a shift
+   record case-insensitively is stored with the record's spelling,
+   so 'evening' from a CSV lands as 'Evening' and scope joins hold. */
+function canonicalShiftName(v) {
+  const raw = String(v || '').trim();
+  if (!raw) return raw;
+  const rec = academicRecord('shifts', raw);
+  return rec ? rec.name : raw;
 }
 /* Subject references: department must exist, a non-empty programme
    must be an existing programme, a non-empty semester must be a
@@ -237,6 +256,9 @@ function assignmentRefError(assignments) {
     if (!academicRecord('sessions', a.session)) {
       return `Assignment session "${a.session}" does not exist — assignments must name a real session.`;
     }
+    if (academicList('shifts').length && !academicRecord('shifts', a.shift)) {
+      return `Assignment shift "${a.shift}" does not exist — assignments must name a real shift.`;
+    }
     /* Assignment SUBJECTS stay name-based scope labels on purpose:
        they predate the subjects table, the Phase 4 flow deliberately
        extends assignments with subjects that have no subject record
@@ -245,6 +267,259 @@ function assignmentRefError(assignments) {
        workflow (phase4 ad-hoc suite codifies it). */
   }
   return null;
+}
+
+/* ---------------- Phase 10A: foundations helpers ------------------- */
+/* Subject Catalogue, class groups, rooms, period templates and
+   teacher profile fields. Everything here is additive: existing
+   records gain defaults in store.migrate(), and no existing flow
+   changes meaning. The shapes are deliberately the ones the next
+   phases build on — offerings (10B) will reference subject + group,
+   teaching assignments (10C) will reference teacher + offering, so
+   "Admin/HOD assigns a subject to a teacher" stays a simple
+   Teacher -> Subject -> Class-scope -> Save flow. */
+
+const SUBJECT_TYPES = ['Theory', 'Practical', 'Both'];
+const ROOM_TYPES = ['Classroom', 'Lab', 'Hall', 'Other'];
+const TEMPLATE_DAY_TYPES = ['standard', 'friday', 'examination', 'special'];
+const EMPLOYMENT_STATUSES = ['Permanent', 'Contract', 'Visiting', 'Probation'];
+
+/* The programmes a catalogue subject applies to: the Phase 10A
+   `programmes[]` set, with the legacy single `programme` string
+   folded in (older records / older clients). Empty = applies
+   wherever the department offers it. */
+function subjectProgrammesOf(x) {
+  const set = new Set();
+  if (Array.isArray(x && x.programmes)) x.programmes.forEach((v) => { const n = String(v || '').trim(); if (n) set.add(n); });
+  const legacy = String((x && x.programme) || '').trim();
+  if (legacy) set.add(legacy);
+  return [...set];
+}
+
+/* Validate/normalise Subject Catalogue fields from a request body.
+   `base` is the existing record on edit (fields absent from the body
+   keep their stored values). Returns { fields } or { error }.
+   OWNER RULE: the catalogue does NOT bind a subject to a semester —
+   `typicalSemester` is informational only (the legacy `semester`
+   field mirrors it for older screens); the semester a subject is
+   actually taught in, per batch/session, belongs to the Subject
+   Offering (Phase 10B). Nothing here validates against semester. */
+function catalogueFields(b, base, department) {
+  const cur = base || {};
+  const hours = (key) => {
+    if (b[key] === undefined) return { value: cur[key] === undefined ? null : cur[key] };
+    if (b[key] === null || String(b[key]).trim() === '') return { value: null };
+    const n = Number(b[key]);
+    if (!Number.isFinite(n) || n < 0 || n > 30) return { error: `${key} must be a number between 0 and 30 (or left blank).` };
+    return { value: n };
+  };
+  const credit = hours('creditHours'); if (credit.error) return credit;
+  const theory = hours('theoryHours'); if (theory.error) return theory;
+  const practical = hours('practicalHours'); if (practical.error) return practical;
+  let subjectType = cur.subjectType || 'Theory';
+  if (b.subjectType !== undefined) {
+    subjectType = String(b.subjectType || '').trim() || 'Theory';
+    if (!SUBJECT_TYPES.includes(subjectType)) {
+      return { error: `Subject type must be one of ${SUBJECT_TYPES.join(', ')}.` };
+    }
+  }
+  let programmes;
+  if (b.programmes !== undefined) {
+    if (!Array.isArray(b.programmes)) return { error: 'Programmes must be a list of programme names.' };
+    programmes = [...new Set(b.programmes.map((v) => String(v || '').trim()).filter(Boolean))];
+  } else if (b.programme !== undefined || b.program !== undefined) {
+    const one = String(b.programme || b.program || '').trim();
+    programmes = one ? [one] : [];
+  } else {
+    programmes = subjectProgrammesOf(cur);
+  }
+  for (const prog of programmes) {
+    if (!academicRecord('programmes', prog)) {
+      return { error: `Programme "${prog}" does not exist — add it in Academic Structure first.` };
+    }
+    const pd = programmeDepartmentOf(prog);
+    if (pd && department && pd.toLowerCase() !== String(department).trim().toLowerCase()) {
+      return { error: `Programme ${prog} belongs to the ${pd} department — a ${department} subject cannot list it.` };
+    }
+  }
+  let typicalSemester = cur.typicalSemester !== undefined ? cur.typicalSemester : (cur.semester || '');
+  if (b.typicalSemester !== undefined) typicalSemester = String(b.typicalSemester || '').trim();
+  else if (b.semester !== undefined) typicalSemester = String(b.semester || '').trim();
+  if (typicalSemester && !SEMESTER_VALUES.includes(typicalSemester)) {
+    return { error: `Typical semester "${typicalSemester}" is not a valid semester — use one of ${SEMESTER_VALUES.join(', ')}, or leave it blank.` };
+  }
+  return {
+    fields: {
+      creditHours: credit.value, theoryHours: theory.value, practicalHours: practical.value,
+      subjectType, programmes,
+      /* Legacy mirrors kept in sync for older screens/clients. */
+      programme: programmes[0] || '', typicalSemester, semester: typicalSemester,
+    },
+  };
+}
+
+/* Resolve a student's class group from groupId (preferred) or a
+   group name (CSV import). Empty input = group-less (whole class),
+   always valid. A named group must exist, be active, and match the
+   student's class scope on every dimension the group defines —
+   manual assignment is explicit; roll ranges never auto-assign. */
+function resolveStudentGroup({ groupId, groupName, department, program, session, semester, shift }, allowInactiveId) {
+  const id = String(groupId || '').trim();
+  const name = String(groupName || '').trim();
+  if (!id && !name) return { group: null };
+  const groups = academicList('groups');
+  let group = null;
+  if (id) group = groups.find((g) => g.id === id) || null;
+  else {
+    const matches = groups.filter((g) => String(g.name || '').toLowerCase() === name.toLowerCase() &&
+      (!department || String(g.department || '').toLowerCase() === String(department).trim().toLowerCase()));
+    group = matches.find((g) => g.active !== false) || matches[0] || null;
+  }
+  if (!group) return { error: `Class group "${id || name}" does not exist — add it in Academic Structure (Groups) first.` };
+  if (group.active === false && group.id !== allowInactiveId) {
+    return { error: `Class group "${group.name}" is deactivated and cannot be assigned.` };
+  }
+  const mismatch = (label, gv, sv) => gv && sv && String(gv).trim().toLowerCase() !== String(sv).trim().toLowerCase()
+    ? `Class group "${group.name}" is for ${label} "${gv}", not "${sv}" — pick the group of this student's class.` : null;
+  const err = mismatch('department', group.department, department)
+    || mismatch('programme', group.programme, program)
+    || mismatch('session', group.session, session)
+    || mismatch('semester', group.semester, semester)
+    || mismatch('shift', group.shift, shift);
+  if (err) return { error: err };
+  return { group };
+}
+
+/* Validate class-group fields (create + edit merge). A group belongs
+   to a department and may narrow to programme/session/semester/
+   shift; the optional roll range is a hint for bulk assignment —
+   a student's manually assigned group always wins (DP-3). */
+function groupFields(b, base) {
+  const cur = base || {};
+  const pick = (key, alt) => (b[key] !== undefined ? String(b[key] ?? '').trim()
+    : (alt && b[alt] !== undefined ? String(b[alt] ?? '').trim() : String(cur[key] ?? '').trim()));
+  const fields = {
+    department: pick('department'), programme: pick('programme', 'program'),
+    session: pick('session'), semester: pick('semester'), shift: canonicalShiftName(pick('shift')),
+  };
+  if (!fields.department) return { error: 'Group department is required.' };
+  if (!activeAcademicRecord('departments', fields.department) && fields.department !== cur.department) {
+    return { error: `Department "${fields.department}" is not an existing active department — add or reactivate it in Academic Structure first.` };
+  }
+  if (fields.programme) {
+    if (!academicRecord('programmes', fields.programme)) {
+      return { error: `Programme "${fields.programme}" does not exist — add it in Academic Structure first.` };
+    }
+    const pd = programmeDepartmentOf(fields.programme);
+    if (pd && pd.toLowerCase() !== fields.department.toLowerCase()) {
+      return { error: `Programme ${fields.programme} belongs to the ${pd} department, not ${fields.department}.` };
+    }
+  }
+  if (fields.session && !academicRecord('sessions', fields.session)) {
+    return { error: `Session "${fields.session}" does not exist — add it in Academic Structure first.` };
+  }
+  if (fields.semester && !SEMESTER_VALUES.includes(fields.semester)) {
+    return { error: `Semester "${fields.semester}" is not a valid semester — use one of ${SEMESTER_VALUES.join(', ')}.` };
+  }
+  if (fields.shift && academicList('shifts').length && !academicRecord('shifts', fields.shift)) {
+    return { error: `Shift "${fields.shift}" does not exist — add it in Academic Structure (Shifts) first.` };
+  }
+  const roll = (key) => {
+    if (b[key] === undefined) return { value: cur[key] === undefined ? null : cur[key] };
+    if (b[key] === null || String(b[key]).trim() === '') return { value: null };
+    const n = Number(b[key]);
+    if (!Number.isInteger(n) || n < 0) return { error: `${key} must be a whole roll number (or left blank).` };
+    return { value: n };
+  };
+  const from = roll('rollFrom'); if (from.error) return from;
+  const to = roll('rollTo'); if (to.error) return to;
+  if (from.value !== null && to.value !== null && to.value < from.value) {
+    return { error: 'Roll range end cannot be before its start.' };
+  }
+  fields.rollFrom = from.value; fields.rollTo = to.value;
+  return { fields };
+}
+
+/* Validate period-template fields. Periods mirror the paper
+   timetable: a period number with start/end times, in order, never
+   overlapping — so adding a template is as easy as reading the
+   printed table across. */
+function periodTemplateFields(b, base) {
+  const cur = base || {};
+  const dayType = b.dayType !== undefined ? String(b.dayType || '').trim() : (cur.dayType || 'standard');
+  if (!TEMPLATE_DAY_TYPES.includes(dayType)) {
+    return { error: `Day type must be one of ${TEMPLATE_DAY_TYPES.join(', ')}.` };
+  }
+  const shift = canonicalShiftName(b.shift !== undefined ? b.shift : (cur.shift || ''));
+  if (shift && academicList('shifts').length && !academicRecord('shifts', shift)) {
+    return { error: `Shift "${shift}" does not exist — add it in Academic Structure (Shifts) first.` };
+  }
+  const rawPeriods = b.periods !== undefined ? b.periods : cur.periods;
+  if (!Array.isArray(rawPeriods) || rawPeriods.length === 0) {
+    return { error: 'A period template needs at least one period (number, start and end time).' };
+  }
+  if (rawPeriods.length > 20) return { error: 'A period template can hold at most 20 periods.' };
+  const isTime = (v) => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v || ''));
+  const periods = [];
+  for (const [i, raw] of rawPeriods.entries()) {
+    const number = Number(raw && raw.number);
+    const start = String((raw && raw.start) || '').trim();
+    const end = String((raw && raw.end) || '').trim();
+    if (!Number.isInteger(number) || number < 1 || number > 30) {
+      return { error: `Period ${i + 1}: period number must be a whole number between 1 and 30.` };
+    }
+    if (!isTime(start) || !isTime(end)) {
+      return { error: `Period ${number}: start and end must be 24-hour HH:MM times.` };
+    }
+    if (end <= start) return { error: `Period ${number}: end time must be after start time.` };
+    periods.push({ number, start, end });
+  }
+  periods.sort((a, b2) => (a.start < b2.start ? -1 : a.start > b2.start ? 1 : a.number - b2.number));
+  for (let i = 1; i < periods.length; i++) {
+    if (periods[i].start < periods[i - 1].end) {
+      return { error: `Periods ${periods[i - 1].number} and ${periods[i].number} overlap — a class cannot be in two periods at once.` };
+    }
+    if (periods[i].number === periods[i - 1].number) {
+      return { error: `Period number ${periods[i].number} is used twice in this template.` };
+    }
+  }
+  return { fields: { dayType, shift, periods } };
+}
+
+/* Validate teacher profile fields + department memberships (create
+   + edit merge). Memberships are the departments a teacher serves;
+   the home department is always a member. Employee ID uniqueness
+   is checked by the caller against the other teachers. */
+function teacherProfileFields(b, base, homeDepartment) {
+  const cur = base || {};
+  const text = (key) => (b[key] !== undefined ? String(b[key] ?? '').trim() : String(cur[key] ?? '').trim());
+  const fields = {
+    employeeId: text('employeeId'), email: text('email'), phone: text('phone'),
+    designation: text('designation'), qualification: text('qualification'),
+    employmentStatus: text('employmentStatus'),
+  };
+  if (fields.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email)) {
+    return { error: `Email "${fields.email}" does not look like a valid email address.` };
+  }
+  if (fields.employmentStatus && !EMPLOYMENT_STATUSES.includes(fields.employmentStatus)) {
+    return { error: `Employment status must be one of ${EMPLOYMENT_STATUSES.join(', ')} (or left blank).` };
+  }
+  let memberships;
+  if (b.departmentMemberships !== undefined) {
+    if (!Array.isArray(b.departmentMemberships)) return { error: 'Department memberships must be a list of department names.' };
+    memberships = [...new Set(b.departmentMemberships.map((v) => String(v || '').trim()).filter(Boolean))];
+  } else {
+    memberships = Array.isArray(cur.departmentMemberships) ? [...cur.departmentMemberships] : [];
+  }
+  for (const dept of memberships) {
+    if (!academicRecord('departments', dept)) {
+      return { error: `Department membership "${dept}" does not exist — add it in Academic Structure first.` };
+    }
+  }
+  const home = String(homeDepartment || cur.department || '').trim();
+  if (home && !memberships.some((d) => d.toLowerCase() === home.toLowerCase())) memberships.unshift(home);
+  fields.departmentMemberships = memberships;
+  return { fields };
 }
 
 /* --------------------- Phase 2: login throttling -------------------- */
@@ -1161,7 +1436,9 @@ app.post('/api/students', async (req, res) => {
     program: String(b.program || '').trim() || 'BS-IT',
     semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th',
     session: String(b.session).trim(),
-    shift: String(b.shift).trim(),
+    shift: canonicalShiftName(b.shift),
+    /* Phase 10A: optional class group (filled after validation). */
+    groupId: null, groupName: '',
     active: true,
     cardVersion: 1,
     /* New students start UNACTIVATED: no password exists until the
@@ -1185,6 +1462,11 @@ app.post('/api/students', async (req, res) => {
      ACTIVE academic records. */
   const createRefErr = scopeRefError(st);
   if (createRefErr) return res.status(400).json({ ok: false, error: createRefErr });
+  /* Phase 10A: an explicitly assigned class group must exist and
+     belong to this student's class scope. */
+  const createGroup = resolveStudentGroup({ ...st, groupId: b.groupId, groupName: b.groupName || b.group });
+  if (createGroup.error) return res.status(400).json({ ok: false, error: createGroup.error });
+  if (createGroup.group) { st.groupId = createGroup.group.id; st.groupName = createGroup.group.name; }
   db().students.push(st);
   /* Phase 6 (§12): student creation is audited, including the first
      issue of the student's QR ID card (version 1 — the card is created
@@ -1244,7 +1526,8 @@ app.post('/api/students/bulk', async (req, res) => {
       program: String(b.program || '').trim() || 'BS-IT', // optional in CSV — defaults to BS-IT
       semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th', // optional in CSV
       session: String(b.session).trim(),
-      shift: String(b.shift).trim(),
+      shift: canonicalShiftName(b.shift),
+      groupId: null, groupName: '',
       active: true,
       cardVersion: 1,
       authStatus: 'unactivated',
@@ -1269,6 +1552,14 @@ app.post('/api/students/bulk', async (req, res) => {
       results.push({ row, collegeRoll: roll, ok: false, error: rowRefErr });
       return;
     }
+    /* Phase 10A: an optional CSV `group` column names the student's
+       class group (matched within his department + class scope). */
+    const rowGroup = resolveStudentGroup({ ...st, groupId: b.groupId, groupName: b.groupName || b.group });
+    if (rowGroup.error) {
+      results.push({ row, collegeRoll: roll, ok: false, error: rowGroup.error });
+      return;
+    }
+    if (rowGroup.group) { st.groupId = rowGroup.group.id; st.groupName = rowGroup.group.name; }
     db().students.push(st);
     imported++;
     results.push({ row, collegeRoll: roll, ok: true, student: safeStudent(st) });
@@ -1357,9 +1648,9 @@ app.get('/api/students/import-template', (req, res) => {
     return res.status(403).json({ ok: false, error: 'CSV import is disabled for your account — contact the Super Admin.' });
   }
   const lines = [
-    'name,collegeRoll,gcRoll,phone,department,program,semester,session,shift',
-    'Example Student One,233001,113601,0300-1111111,Information Technology,BS-IT,1st,2024-2028,Morning',
-    'Example Student Two,233002,113602,0300-2222222,Computer Science,BS-CS,3rd,2023-2027,Evening',
+    'name,collegeRoll,gcRoll,phone,department,program,semester,session,shift,group',
+    'Example Student One,233001,113601,0300-1111111,Information Technology,BS-IT,1st,2024-2028,Morning,',
+    'Example Student Two,233002,113602,0300-2222222,Computer Science,BS-CS,3rd,2023-2027,Evening,1-3',
   ];
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="rollsync-student-import-template.csv"');
@@ -1380,8 +1671,8 @@ app.post('/api/students/import-error-report', (req, res) => {
   const rows = Array.isArray(req.body && req.body.rows) ? req.body.rows : [];
   if (!rows.length) return res.status(400).json({ ok: false, error: 'No rejected rows to report.' });
   if (rows.length > 5000) return res.status(400).json({ ok: false, error: 'Too many rows for one error report.' });
-  const cols = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'program', 'semester', 'session', 'shift'];
-  const header = ['Row', 'Name', 'College Roll No.', 'GC Roll No.', 'Phone', 'Department', 'Program', 'Semester', 'Session', 'Shift', 'Reason'];
+  const cols = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'program', 'semester', 'session', 'shift', 'group'];
+  const header = ['Row', 'Name', 'College Roll No.', 'GC Roll No.', 'Phone', 'Department', 'Program', 'Semester', 'Session', 'Shift', 'Group', 'Reason'];
   const lines = [header.map(exportLib.csvEscape).join(',')];
   for (const r of rows) {
     const v = (r && r.values) || {};
@@ -1712,12 +2003,18 @@ app.post('/api/teachers', ah(async (req, res) => {
   if (assignments === null) return res.status(400).json({ ok: false, error: 'Invalid assignments — each assignment needs a department, session and shift.' });
   const createAssignRefErr = assignmentRefError(assignments);
   if (createAssignRefErr) return res.status(400).json({ ok: false, error: createAssignRefErr });
+  /* Phase 10A: profile fields + department memberships. */
+  const profile = teacherProfileFields(b, null, String(b.department).trim());
+  if (profile.error) return res.status(400).json({ ok: false, error: profile.error });
+  if (profile.fields.employeeId && db().teachers.some((x) => String(x.employeeId || '').toLowerCase() === profile.fields.employeeId.toLowerCase()))
+    return res.status(409).json({ ok: false, error: `Employee ID "${profile.fields.employeeId}" is already used by another teacher.` });
   const t = {
     id: String(b.teacherId).trim(),
     teacherId: String(b.teacherId).trim(),
     name: String(b.name).trim(),
     department: String(b.department).trim(),
-    shift: String(b.shift).trim(),
+    shift: canonicalShiftName(b.shift),
+    ...profile.fields,
     password: hashPassword(String(b.password)),
     active: true,
     lastLogin: null,
@@ -1748,7 +2045,7 @@ function validAssignments(input) {
     out.push({
       department: String(a.department).trim(),
       session: String(a.session).trim(),
-      shift: String(a.shift).trim(),
+      shift: canonicalShiftName(a.shift),
       subjects: Array.isArray(a.subjects) ? a.subjects.map((x) => String(x).trim()).filter(Boolean) : [],
     });
   }
@@ -1775,7 +2072,25 @@ app.put('/api/teachers/:id', async (req, res) => {
   const changed = [];
   if (b.name !== undefined && String(b.name).trim() && String(b.name).trim() !== t.name) { t.name = String(b.name).trim(); changed.push('name'); }
   if (b.department !== undefined && String(b.department).trim() && String(b.department).trim() !== t.department) { t.department = String(b.department).trim(); changed.push('department'); }
-  if (b.shift !== undefined && String(b.shift).trim() && String(b.shift).trim() !== t.shift) { t.shift = String(b.shift).trim(); changed.push('shift'); }
+  if (b.shift !== undefined && String(b.shift).trim() && canonicalShiftName(b.shift) !== t.shift) { t.shift = canonicalShiftName(b.shift); changed.push('shift'); }
+  /* Phase 10A: profile fields + memberships (home department after
+     any department change above is always kept as a member). */
+  if (['employeeId', 'email', 'phone', 'designation', 'qualification', 'employmentStatus', 'departmentMemberships'].some((f) => b[f] !== undefined)) {
+    const profile = teacherProfileFields(b, t, t.department);
+    if (profile.error) return res.status(400).json({ ok: false, error: profile.error });
+    if (profile.fields.employeeId && db().teachers.some((x) => x.teacherId !== t.teacherId && String(x.employeeId || '').toLowerCase() === profile.fields.employeeId.toLowerCase()))
+      return res.status(409).json({ ok: false, error: `Employee ID "${profile.fields.employeeId}" is already used by another teacher.` });
+    for (const f of Object.keys(profile.fields)) {
+      if (JSON.stringify(profile.fields[f]) !== JSON.stringify(t[f] ?? (f === 'departmentMemberships' ? [] : ''))) {
+        t[f] = profile.fields[f]; changed.push(f);
+      }
+    }
+  } else if (b.department !== undefined && Array.isArray(t.departmentMemberships)
+      && !t.departmentMemberships.some((d) => d.toLowerCase() === t.department.toLowerCase())) {
+    /* Home department changed alone: keep it a member. */
+    t.departmentMemberships = [t.department, ...t.departmentMemberships];
+    changed.push('departmentMemberships');
+  }
   if (b.assignments !== undefined) {
     const assignments = validAssignments(b.assignments);
     if (assignments === null) return res.status(400).json({ ok: false, error: 'Invalid assignments — each assignment needs a department, session and shift.' });
@@ -1971,14 +2286,19 @@ app.post('/api/subjects', ah(async (req, res) => {
      its department+programme+semester context, is rejected. */
   if (db().subjects.some((x) => x.department === department && x.name.toLowerCase() === name.toLowerCase()))
     return res.status(409).json({ ok: false, error: `A subject named "${name}" already exists in ${department}.` });
-  if (code && db().subjects.some((x) => x.code && x.department === department && (x.programme || '') === programme && (x.semester || '') === semester && x.code.toLowerCase() === code.toLowerCase()))
-    return res.status(409).json({ ok: false, error: `Subject code "${code}" is already used for this department / programme / semester.` });
+  if (code && subjectCodeClash({ department, code, programme, programmes: Array.isArray(b.programmes) ? b.programmes : undefined }, null))
+    return res.status(409).json({ ok: false, error: `Subject code "${code}" is already used in this department for an overlapping programme.` });
   const teacherErr = subjectTeacherError(b.teacherId);
   if (teacherErr) return res.status(400).json({ ok: false, error: teacherErr });
-  /* Phase 7 (S26): subject references must resolve. */
+  /* Phase 7 (S26): subject references must resolve. Phase 10A: the
+     semester on a catalogue subject is the TYPICAL semester only
+     (informational) — validated as a semester value when present,
+     never a binding constraint. */
   const subRefErr = subjectRefError({ department, programme, semester });
   if (subRefErr) return res.status(400).json({ ok: false, error: subRefErr });
-  const sub = { id: `SUB-${++db().counters.subject}`, name, department, code, programme, semester, session, active: true, teacherId: subjectTeacherIdOf(b) };
+  const catalogue = catalogueFields(b, null, department);
+  if (catalogue.error) return res.status(400).json({ ok: false, error: catalogue.error });
+  const sub = { id: `SUB-${++db().counters.subject}`, name, department, code, session, active: true, teacherId: subjectTeacherIdOf(b), ...catalogue.fields };
   db().subjects.push(sub);
   /* Phase 7 (G-17): subject creation via this Register path is
      audited as 'subject-create', consistent with the Academic
@@ -2127,7 +2447,7 @@ function validateTimetable(b, selfId) {
     programme: String(b.programme || b.program || '').trim(),
     session: String(b.session || '').trim(),
     semester: String(b.semester || '').trim(),
-    shift: String(b.shift || '').trim(),
+    shift: canonicalShiftName(b.shift),
     subject: String(b.subject || '').trim(),
     teacherId: String(b.teacherId || '').trim(),
     day: '',
@@ -2157,7 +2477,7 @@ function validateTimetable(b, selfId) {
     /* Phase 7 (S26): department / programme / session must resolve
        to existing ACTIVE academic records (same legacy exception:
        an edit leaving the combination untouched skips this). */
-    const ttRefErr = scopeRefError({ department: entry.department, program: entry.programme, session: entry.session });
+    const ttRefErr = scopeRefError({ department: entry.department, program: entry.programme, session: entry.session, shift: entry.shift });
     if (ttRefErr) return { status: 400, error: ttRefErr };
   }
   if (!isTimeStr(entry.startTime) || !isTimeStr(entry.endTime)) {
@@ -3181,6 +3501,29 @@ app.post('/api/admin/backup-status', ah(async (req, res) => {
 /* Staff only. All percentages come from the shared stats helper, so the
    overview, defaulters, student summary and reports always agree.
    A teacher's overview is scoped to his own lectures. */
+/* Phase 10A: dashboard class-wise attendance (+ subject-wise inside
+   each class). Admin/HOD see every class; a teacher sees only his
+   assigned classes and, within them, his assigned subjects (empty
+   subject list = all subjects of that class). Students get nothing.
+   All numbers from stats.classWiseAttendance — the one policy. */
+app.get('/api/dashboard/class-attendance', ah(async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const data = await dataView();
+  const teacher = req.actor.role === 'teacher' ? req.actor.record : null;
+  const result = stats.classWiseAttendance(data, {
+    threshold: defaulterThreshold(),
+    studentVisible: teacher ? (s) => studentScopeAssigned(teacher, s) : null,
+    subjectVisible: teacher
+      ? (s, subject) => scopeAssigned(teacher, { department: s.department, session: s.session, shift: s.shift, subject })
+      : null,
+  });
+  const teacherWise = stats.teacherWiseAttendance(data, {
+    threshold: defaulterThreshold(),
+    teacherVisible: teacher ? (id) => id === req.actor.id : null,
+  });
+  res.json({ ok: true, ...result, teachers: teacherWise.teachers });
+}));
+
 app.get('/api/overview', ah(async (req, res) => {
   /* Dashboard data feed, already scoped to the teacher's own lectures
      by the token — not part of the canViewReports toggle. */
@@ -4298,14 +4641,14 @@ app.put('/api/students/:id', ah(async (req, res) => {
     const editRefErr = scopeRefError(nextCombo);
     if (editRefErr) return res.status(400).json({ ok: false, error: editRefErr });
   } else if ((b.session !== undefined && String(b.session).trim() !== st.session) || (b.shift !== undefined && String(b.shift).trim() !== st.shift)) {
-    const editRefErr = scopeRefError({ department: st.department, program: st.program, session: b.session !== undefined ? String(b.session).trim() : st.session });
+    const editRefErr = scopeRefError({ department: st.department, program: st.program, session: b.session !== undefined ? String(b.session).trim() : st.session, shift: b.shift !== undefined ? canonicalShiftName(b.shift) : st.shift });
     if (editRefErr) return res.status(400).json({ ok: false, error: editRefErr });
   }
   const changes = [];
   const fields = [
     ['name', b.name], ['collegeRoll', b.collegeRoll], ['gcRoll', b.gcRoll], ['phone', b.phone],
     ['department', b.department], ['program', b.program !== undefined ? b.program : b.programme],
-    ['session', b.session], ['semester', b.semester], ['shift', b.shift],
+    ['session', b.session], ['semester', b.semester], ['shift', b.shift !== undefined ? canonicalShiftName(b.shift) : undefined],
   ];
   for (const [field, raw] of fields) {
     if (raw === undefined) continue;
@@ -4318,6 +4661,23 @@ app.put('/api/students/:id', ah(async (req, res) => {
       return res.status(409).json({ ok: false, error: `College Roll No. ${v} is already registered to another student.` });
     }
     if (v !== String(st[field] ?? '')) { changes.push({ field, from: st[field] ?? '', to: v }); st[field] = v; }
+  }
+  /* Phase 10A: class-group assignment (explicit; empty clears it).
+     Validated against the student's resulting class scope; keeping
+     an already-assigned group that was later deactivated is allowed
+     (history), assigning a deactivated one afresh is not. */
+  if (b.groupId !== undefined || b.groupName !== undefined || b.group !== undefined) {
+    const resolved = resolveStudentGroup({
+      groupId: b.groupId, groupName: b.groupName || b.group,
+      department: st.department, program: st.program, session: st.session, semester: st.semester, shift: st.shift,
+    }, st.groupId);
+    if (resolved.error) return res.status(400).json({ ok: false, error: resolved.error });
+    const nextId = resolved.group ? resolved.group.id : null;
+    const nextName = resolved.group ? resolved.group.name : '';
+    if (nextId !== (st.groupId ?? null)) {
+      changes.push({ field: 'group', from: st.groupName || '', to: nextName });
+      st.groupId = nextId; st.groupName = nextName;
+    }
   }
   let deactivated = false;
   if (b.active !== undefined && typeof b.active === 'boolean' && b.active !== (st.active !== false)) {
@@ -4369,6 +4729,12 @@ const ACADEMIC_KINDS = {
   sessions: { prefix: 'SES', label: 'Session', studentField: 'session' },
   semesters: { prefix: 'SEM', label: 'Semester', studentField: 'semester' },
   subjects: { prefix: 'SUB', label: 'Subject', studentField: null },
+  /* Phase 10A foundations — same managed-record lifecycle
+     (create/edit/deactivate, never delete, audited). */
+  shifts: { prefix: 'SHF', label: 'Shift', studentField: 'shift' },
+  groups: { prefix: 'GRP', label: 'Class Group', studentField: null },
+  rooms: { prefix: 'ROM', label: 'Room', studentField: null },
+  periodTemplates: { prefix: 'TPL', label: 'Period Template', studentField: null },
 };
 function academicList(kind) {
   if (kind === 'subjects') return db().subjects;
@@ -4388,14 +4754,36 @@ async function academicDependencies(kind, rec) {
   if (kind === 'departments') {
     deps.lectures = (await records.listLectures()).filter((l) => l.department === rec.name).length;
   }
+  if (kind === 'shifts') {
+    deps.teachers = db().teachers.filter((t) => t.shift === rec.name).length;
+    deps.timetable = timetableList().filter((e) => e.shift === rec.name).length;
+  }
+  if (kind === 'groups') {
+    deps.students = db().students.filter((x) => x.groupId === rec.id).length;
+  }
+  if (kind === 'rooms') {
+    deps.timetable = timetableList().filter((e) => String(e.room || '').trim().toLowerCase() === String(rec.name).trim().toLowerCase()).length;
+  }
   return deps;
 }
+/* Phase 10A: a subject code is unique within its academic scope —
+   department + programme applicability. The semester is deliberately
+   NOT part of the scope: a subject is not bound to a semester (it
+   may be taught in the 2nd semester to one batch and the 1st/3rd
+   to the next — that choice lives on the Subject Offering, 10B).
+   An empty programme list applies everywhere in the department, so
+   it overlaps any other use of the code there. */
 function subjectCodeClash(candidate, selfId) {
   if (!candidate.code) return null;
-  return db().subjects.find((x) => x.id !== selfId && x.code &&
-    x.department === candidate.department && (x.programme || '') === (candidate.programme || '') &&
-    (x.semester || '') === (candidate.semester || '') &&
-    x.code.toLowerCase() === candidate.code.toLowerCase()) || null;
+  const candProgs = subjectProgrammesOf(candidate).map((x) => x.toLowerCase());
+  return db().subjects.find((x) => {
+    if (x.id === selfId || !x.code) return false;
+    if (x.department !== candidate.department) return false;
+    if (x.code.toLowerCase() !== String(candidate.code).toLowerCase()) return false;
+    const otherProgs = subjectProgrammesOf(x).map((v) => v.toLowerCase());
+    if (!candProgs.length || !otherProgs.length) return true;
+    return candProgs.some((v) => otherProgs.includes(v));
+  }) || null;
 }
 
 /* Phase 7 (G-04): pre-deactivation dependency check — the counts a
@@ -4438,6 +4826,7 @@ app.post('/api/academic/:kind', ah(async (req, res) => {
     const candidate = {
       department, code: String(b.code || '').trim(),
       programme: String(b.programme || b.program || '').trim(),
+      programmes: Array.isArray(b.programmes) ? b.programmes : undefined,
       semester: String(b.semester || '').trim(), session: String(b.session || '').trim(),
       teacherId: subjectTeacherIdOf(b),
     };
@@ -4445,11 +4834,46 @@ app.post('/api/academic/:kind', ah(async (req, res) => {
     if (teacherErr) return res.status(400).json({ ok: false, error: teacherErr });
     const acadSubRefErr = subjectRefError(candidate);
     if (acadSubRefErr) return res.status(400).json({ ok: false, error: acadSubRefErr });
-    if (subjectCodeClash(candidate, null))
-      return res.status(409).json({ ok: false, error: `Subject code "${candidate.code}" is already used for this department / programme / semester.` });
-    const rec = { id: `SUB-${++db().counters.subject}`, name, ...candidate, active: true };
+    const catalogue = catalogueFields(b, null, department);
+    if (catalogue.error) return res.status(400).json({ ok: false, error: catalogue.error });
+    if (subjectCodeClash({ ...candidate, programmes: catalogue.fields.programmes }, null))
+      return res.status(409).json({ ok: false, error: `Subject code "${candidate.code}" is already used in this department for an overlapping programme.` });
+    const rec = { id: `SUB-${++db().counters.subject}`, name, department, code: candidate.code, session: candidate.session, teacherId: candidate.teacherId, ...catalogue.fields, active: true };
     list.push(rec);
     await addAudit({ type: 'academic-create', ...auditActor(req), reason: `Subject created: ${name} (${department})` });
+    store.persist();
+    return res.json({ ok: true, record: rec });
+  }
+  /* Phase 10A kinds with their own fields + duplicate scope. */
+  if (kind === 'groups' || kind === 'rooms' || kind === 'periodTemplates') {
+    let fields;
+    if (kind === 'groups') {
+      const g = groupFields(b, null);
+      if (g.error) return res.status(400).json({ ok: false, error: g.error });
+      fields = g.fields;
+      const dup = list.some((x) => x.name.toLowerCase() === name.toLowerCase() &&
+        (x.department || '') === fields.department && (x.programme || '') === fields.programme &&
+        (x.session || '') === fields.session && (x.semester || '') === fields.semester &&
+        (x.shift || '') === fields.shift);
+      if (dup) return res.status(409).json({ ok: false, error: `A class group named "${name}" already exists for this class.` });
+    } else if (kind === 'rooms') {
+      const type = String(b.type || '').trim() || 'Classroom';
+      if (!ROOM_TYPES.includes(type)) return res.status(400).json({ ok: false, error: `Room type must be one of ${ROOM_TYPES.join(', ')}.` });
+      if (list.some((x) => x.name.toLowerCase() === name.toLowerCase()))
+        return res.status(409).json({ ok: false, error: `A room named "${name}" already exists.` });
+      fields = { type };
+    } else {
+      const t = periodTemplateFields(b, null);
+      if (t.error) return res.status(400).json({ ok: false, error: t.error });
+      if (list.some((x) => x.name.toLowerCase() === name.toLowerCase()))
+        return res.status(409).json({ ok: false, error: `A period template named "${name}" already exists.` });
+      fields = t.fields;
+    }
+    if (!db().counters) db().counters = {};
+    db().counters.academic = (db().counters.academic || 0) + 1;
+    const rec = { id: `${meta.prefix}-${db().counters.academic}`, name, ...fields, active: true };
+    list.push(rec);
+    await addAudit({ type: 'academic-create', ...auditActor(req), reason: `${meta.label} created: ${name}` });
     store.persist();
     return res.json({ ok: true, record: rec });
   }
@@ -4493,8 +4917,12 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
   if (!rec) return res.status(404).json({ ok: false, error: `${meta.label} not found.` });
   const b = req.body || {};
   const changes = [];
+  /* Phase 10A: catalogue/group/room/template fields merge through
+     their validators below; the plain string loop handles the rest.
+     A subject's programme/semester inputs go through catalogueFields
+     (programmes[] applicability + informational typical semester). */
   const editable = kind === 'subjects'
-    ? ['name', 'department', 'code', 'programme', 'semester', 'session', 'teacherId']
+    ? ['name', 'department', 'code', 'session', 'teacherId']
     : (kind === 'programmes' ? ['name', 'department'] : ['name']);
   const next = { ...rec };
   for (const f of editable) {
@@ -4530,19 +4958,50 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
       return res.status(400).json({ ok: false, error: `Department "${String(b.department).trim()}" is not an existing active department — a programme's department must name a real department record.` });
     }
   }
+  /* Phase 10A merged-field validation (runs even when only the new
+     fields changed — the plain loop above cannot see them). */
+  const mergeFields = (fields) => {
+    for (const [f, v] of Object.entries(fields)) {
+      if (JSON.stringify(v) !== JSON.stringify(rec[f] ?? null)) {
+        changes.push({ field: f, from: Array.isArray(rec[f]) ? `${rec[f].length} item(s)` : (rec[f] ?? ''), to: Array.isArray(v) ? `${v.length} item(s)` : (v ?? '') });
+        next[f] = v;
+      }
+    }
+  };
+  if (kind === 'subjects') {
+    const catalogue = catalogueFields(b, rec, next.department);
+    if (catalogue.error) return res.status(400).json({ ok: false, error: catalogue.error });
+    mergeFields(catalogue.fields);
+  } else if (kind === 'groups') {
+    const g = groupFields(b, rec);
+    if (g.error) return res.status(400).json({ ok: false, error: g.error });
+    mergeFields(g.fields);
+  } else if (kind === 'rooms' && b.type !== undefined) {
+    const type = String(b.type || '').trim() || 'Classroom';
+    if (!ROOM_TYPES.includes(type)) return res.status(400).json({ ok: false, error: `Room type must be one of ${ROOM_TYPES.join(', ')}.` });
+    mergeFields({ type });
+  } else if (kind === 'periodTemplates') {
+    const t = periodTemplateFields(b, rec);
+    if (t.error) return res.status(400).json({ ok: false, error: t.error });
+    mergeFields(t.fields);
+  }
   if (kind === 'subjects' && changes.length) {
     const updRefErr = subjectRefError(next);
     if (updRefErr) return res.status(400).json({ ok: false, error: updRefErr });
   }
   if (changes.length) {
-    if (next.name !== rec.name || (kind === 'subjects' && next.department !== rec.department)) {
+    if (next.name !== rec.name || (kind === 'subjects' && next.department !== rec.department) || kind === 'groups') {
       const clash = list.some((x) => x.id !== rec.id &&
         (kind === 'subjects' ? (x.department === next.department && x.name.toLowerCase() === next.name.toLowerCase())
+          : kind === 'groups' ? (x.name.toLowerCase() === next.name.toLowerCase() &&
+              (x.department || '') === (next.department || '') && (x.programme || '') === (next.programme || '') &&
+              (x.session || '') === (next.session || '') && (x.semester || '') === (next.semester || '') &&
+              (x.shift || '') === (next.shift || ''))
                              : x.name.toLowerCase() === next.name.toLowerCase()));
       if (clash) return res.status(409).json({ ok: false, error: `Another ${meta.label.toLowerCase()} with that name already exists in this context.` });
     }
     if (kind === 'subjects' && subjectCodeClash(next, rec.id))
-      return res.status(409).json({ ok: false, error: `Subject code "${next.code}" is already used for this department / programme / semester.` });
+      return res.status(409).json({ ok: false, error: `Subject code "${next.code}" is already used in this department for an overlapping programme.` });
     const oldName = rec.name;
     Object.assign(rec, next);
     await addAudit({
@@ -4573,6 +5032,15 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
         cascade.subjects = renameIn(db().subjects, 'department');
         cascade.lectures = await renameLectures('department');
         cascade.timetable = renameIn(timetableList(), 'department');
+        cascade.teachers = renameIn(db().teachers, 'department');
+        cascade.groups = renameIn(academicList('groups'), 'department');
+        let memberships = 0;
+        (db().teachers || []).forEach((t) => {
+          if (Array.isArray(t.departmentMemberships)) {
+            t.departmentMemberships = t.departmentMemberships.map((d) => { if (d === oldName) { memberships++; return next.name; } return d; });
+          }
+        });
+        cascade.teacherMemberships = memberships;
       } else if (kind === 'programmes') {
         cascade.students = renameIn(db().students, 'program');
         cascade.timetable = renameIn(timetableList(), 'programme');
@@ -4600,6 +5068,24 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
           });
         });
         cascade.teacherAssignments = assignmentEntries;
+      } else if (kind === 'shifts') {
+        cascade.students = renameIn(db().students, 'shift');
+        cascade.teachers = renameIn(db().teachers, 'shift');
+        cascade.lectures = await renameLectures('shift');
+        cascade.timetable = renameIn(timetableList(), 'shift');
+        let assignmentEntries = 0;
+        (db().teachers || []).forEach((t) => {
+          (t.assignments || []).forEach((a) => { if (a.shift === oldName) { a.shift = next.name; assignmentEntries++; } });
+        });
+        cascade.teacherAssignments = assignmentEntries;
+        cascade.groups = renameIn(academicList('groups'), 'shift');
+        cascade.periodTemplates = renameIn(academicList('periodTemplates'), 'shift');
+      } else if (kind === 'rooms') {
+        cascade.timetable = renameIn(timetableList(), 'room');
+      } else if (kind === 'groups') {
+        let n = 0;
+        (db().students || []).forEach((x) => { if (x.groupId === rec.id) { x.groupName = next.name; n++; } });
+        cascade.students = n;
       }
       await addAudit({
         type: 'academic-rename', ...auditActor(req),
