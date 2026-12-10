@@ -61,15 +61,17 @@ function NewsCard({ item, isAdmin, actions }) {
 /* Compact latest-news card for the Admin / Teacher / Student
    dashboards — the newest live items for this reader, linking to
    the full News page. Archived/expired items never show here. */
-export function LatestNews({ goTo }) {
-  const [items, setItems] = useState(null);
+export function LatestNews({ goTo, items: itemsProp = null }) {
+  const [items, setItems] = useState(itemsProp);
+  useEffect(() => { if (itemsProp) setItems(itemsProp); }, [itemsProp]);
   useEffect(() => {
+    if (itemsProp) return undefined; // dashboard home payload already carries them
     let cancelled = false;
     api.get('/api/news')
       .then((r) => { if (!cancelled) setItems((r.news || []).filter((n) => !n.archived && !n.expired).slice(0, 3)); })
       .catch(() => { if (!cancelled) setItems([]); });
     return () => { cancelled = true; };
-  }, []);
+  }, [itemsProp]);
   return (
     <div className="card dash-card news-latest">
       <div className="dash-head">

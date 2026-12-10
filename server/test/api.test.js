@@ -4926,3 +4926,31 @@ test('phase10d+ teacher attendance: HOD marks, unique per day, past-date reason,
   assert.equal(apiSnap.counts.teacherAttendance, snap.counts.teacherAttendance, 'API backup counts teacher attendance');
   await resetAll();
 });
+
+/* Perf (2026-12-10): one dashboard request. The home payload must
+   agree EXACTLY with the individual endpoints it replaces (totals
+   cannot move), stay role-scoped, and never ship the whole audit
+   log to the dashboard. */
+test('perf dashboard/home: one payload, identical totals, role-scoped, audit capped', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const home = await req('GET', '/api/dashboard/home', ADM);
+  assert.equal(home.status, 200);
+  const ov = await req('GET', '/api/overview', ADM);
+  assert.deepEqual(home.json.overview, (({ ok, ...rest }) => rest)(ov.json), 'overview identical to /api/overview');
+  const ca = await req('GET', '/api/dashboard/class-attendance', ADM);
+  assert.deepEqual(home.json.classAttendance, (({ ok, ...rest }) => rest)(ca.json), 'class-attendance identical');
+  assert.equal(home.json.overview.overall.percentage, 83.6, 'overall percentage unchanged (seed baseline)');
+  assert.ok(Array.isArray(home.json.todayLectures), 'today lectures present');
+  assert.ok(Array.isArray(home.json.series.week) && Array.isArray(home.json.series.month), 'series week+month');
+  assert.ok(home.json.news.length <= 3, 'news capped at 3');
+  assert.ok(home.json.activity.audit.length <= 3, 'recent audit capped at 3');
+  assert.ok(home.json.activity.leaves.length <= 4, 'recent leaves capped at 4');
+  const absent = await req('GET', '/api/reports/absent-today', ADM);
+  assert.equal(home.json.absentToday, (absent.json.absent || []).length, 'absent-today count identical');
+  const tHome = await req('GET', '/api/dashboard/home', { token: tokens.t101 });
+  assert.equal(tHome.status, 200, 'teacher home ok');
+  assert.deepEqual(tHome.json.activity.audit, [], 'teacher gets no audit activity');
+  assert.ok(tHome.json.todayLectures.every((l) => l.teacherId === 'T-101'), 'teacher lectures own only');
+  assert.equal((await req('GET', '/api/dashboard/home', { token: tokens.student })).status, 403, 'student refused');
+});

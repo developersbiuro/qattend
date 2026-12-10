@@ -1,9 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { api } from './api.js';
 import Login from './components/Login.jsx';
-import TeacherPortal from './components/TeacherPortal.jsx';
-import AdminPortal from './components/AdminPortal.jsx';
-import StudentPortal from './components/StudentPortal.jsx';
+/* Perf: portals are code-split — the login/first paint no longer
+   downloads and parses every section of every portal (the single
+   bundle was ~477 KB gzipped). Each portal chunk loads on first
+   use and is then served from the immutable asset cache. */
+const TeacherPortal = lazy(() => import('./components/TeacherPortal.jsx'));
+const AdminPortal = lazy(() => import('./components/AdminPortal.jsx'));
+const StudentPortal = lazy(() => import('./components/StudentPortal.jsx'));
 import { I } from './components/Dashboard.jsx';
 import { ROLLSYNC_LOGO_LIGHT } from './assets/rollsyncLogoLight.js';
 import { ROLLSYNC_MARK } from './assets/rollsyncMark.js';
@@ -75,7 +79,9 @@ export default function App() {
       return s;
     } catch { return null; }
   });
-  const [data, setData] = useState({ students: [], teachers: [], subjects: [] });
+  /* Perf: reload renders instantly from the persisted bootstrap
+     cache; the refresh below revalidates in the background. */
+  const [data, setData] = useState(() => api.peek('/api/bootstrap') || { students: [], teachers: [], subjects: [] });
   const [nav, setNav] = useState({ tab: 'dashboard', preset: null });
   const [drawer, setDrawer] = useState(false);
   /* Phase 5: the bell is the REAL notifications system — the count
@@ -114,6 +120,26 @@ export default function App() {
     if (session && !session.token) { localStorage.removeItem(KEY); setSession(null); }
   }, [session]);
   useEffect(() => { if (session) refresh(); }, [session, refresh]);
+  useEffect(() => {
+    const onUpdated = (e) => {
+      if (e.detail && e.detail.path === '/api/bootstrap') {
+        const fresh = api.peek('/api/bootstrap');
+        if (fresh) setData(fresh);
+      }
+    };
+    window.addEventListener('rollsync-cache-updated', onUpdated);
+    return () => window.removeEventListener('rollsync-cache-updated', onUpdated);
+  }, []);
+  /* Perf: warm the dashboard + news caches shortly after sign-in so
+     the first dashboard paint is already populated. */
+  useEffect(() => {
+    if (!session) return undefined;
+    const t = setTimeout(() => {
+      if (session.type !== 'student') api.get('/api/dashboard/home').catch(() => {});
+      api.get('/api/news').catch(() => {});
+    }, 600);
+    return () => clearTimeout(t);
+  }, [session]);
 
   const loadUnread = useCallback(() => {
     if (!session) { setUnread(0); return; }
@@ -178,6 +204,21 @@ export default function App() {
   const roleLabel = session.type === 'teacher' ? `Teacher • ${who.teacherId}` : session.type === 'admin' ? (who.role === 'hod' ? 'HOD' : 'Super Admin') : `Student • ${who.collegeRoll}`;
   const items = (NAV[session.type] || []).filter((item) => item.id !== 'hods' || (session.type === 'admin' && who.role === 'superadmin'));
 
+  /* Perf: hovering a nav item warms that section's data cache, so
+     the click renders instantly (api.js dedupes + SWR-caches). */
+  const prefetchSection = (tab) => {
+    const map = {
+      dashboard: session.type === 'student' ? null : '/api/dashboard/home',
+      teachers: '/api/admin/teachers', hods: '/api/admins',
+      offerings: '/api/offerings', teaching: '/api/teaching-assignments',
+      timetable: '/api/timetable', news: '/api/news', leaves: '/api/leaves',
+      'teacher-attendance': '/api/teacher-attendance', settings: '/api/settings',
+      lectures: '/api/lectures/mine',
+    };
+    const path = map[tab];
+    if (path) api.get(path).catch(() => {});
+  };
+
   const goTo = (tab, preset = null) => {
     setNav({ tab, preset });
     setDrawer(false);
@@ -206,6 +247,7 @@ export default function App() {
         <nav className="side-nav">
           {items.map((item) => (
             <button key={item.id} className={`side-item ${isActive(item) ? 'active' : ''}`}
+              onMouseEnter={() => prefetchSection(item.tab)}
               onClick={() => goTo(item.tab, item.kind ? { kind: item.kind } : null)}>
               <span className="side-ic">{I[item.icon](20)}</span>
               <span>{item.label}</span>
@@ -277,6 +319,7 @@ export default function App() {
         )}
 
         <div className="page">
+          <Suspense fallback={<div className="card">Loading…</div>}>
           {session.type === 'teacher' && (
             <TeacherPortal teacher={session.teacher} data={data} refresh={refresh}
               tab={nav.tab} preset={nav.preset} goTo={goTo} />
@@ -288,6 +331,7 @@ export default function App() {
           {session.type === 'student' && (
             <StudentPortal student={session.student} tab={nav.tab} goTo={goTo} />
           )}
+          </Suspense>
         </div>
       </div>
     </div>

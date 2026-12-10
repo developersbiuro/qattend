@@ -23,7 +23,72 @@ const SESSION_ERROR = /not signed in|session no longer valid/i;
    to the login screen with a visible "session expired" notice. */
 function expireSession() {
   try { localStorage.removeItem(SESSION_KEY); } catch { /* ignore */ }
+  clearApiCache();
   window.dispatchEvent(new CustomEvent('rollsync-session-expired'));
+}
+
+/* ------------------------------------------------------------------ */
+/* Perf (2026-12-10, owner: "website hr section fast ho, reload hone
+   me data fetch hone me time na lage"): stale-while-revalidate GET
+   cache. Every API request costs ~0.6-1.4 s of serverless + session
+   + Atlas latency even warm, so re-fetching on every section switch
+   and every reload made the whole site feel slow. Now:
+   - a section already visited renders INSTANTLY from cache;
+   - entries younger than FRESH_MS are served as-is, older ones are
+     served instantly too and revalidated in the background (a
+     'rollsync-cache-updated' event fires when fresh data differs,
+     and the next render/navigation shows it);
+   - the cache persists in sessionStorage, so a page RELOAD renders
+     the shell + last data immediately, then revalidates;
+   - identical in-flight GETs are deduped to one request;
+   - ANY mutation (POST/PUT/DELETE) clears the whole cache, so
+     create/edit/delete/mark-attendance always reflects at once;
+   - entries are scoped to the session token, cleared on logout /
+     session expiry, and large/sensitive payloads (audit log,
+     exports) are never persisted. Staleness bound: FRESH_MS plus
+     one background revalidation; attendance marked in this browser
+     is never stale (mutation clears), marked elsewhere appears
+     within ~10 s or on the next navigation. */
+const CACHE_STORE_KEY = 'rollsync_get_cache_v1';
+const FRESH_MS = 10000;
+const NO_CACHE = /^\/api\/(auth\/|audit|exports|admin\/storage|admin\/demo-data)/;
+let getCache = null; // Map key -> { at, data }
+const inflight = new Map();
+function cacheScope() {
+  const sess = storedSession();
+  if (!sess || !sess.token) return 'anon';
+  let h = 0;
+  const t = String(sess.token);
+  for (let i = 0; i < t.length; i++) h = ((h << 5) - h + t.charCodeAt(i)) | 0;
+  return `s${h}`;
+}
+function loadCache() {
+  if (getCache) return getCache;
+  getCache = new Map();
+  try {
+    const raw = sessionStorage.getItem(CACHE_STORE_KEY);
+    if (raw) Object.entries(JSON.parse(raw)).forEach(([k, v]) => { if (v && v.data) getCache.set(k, v); });
+  } catch { /* cache is best-effort */ }
+  return getCache;
+}
+function persistCache() {
+  try {
+    const out = {};
+    loadCache().forEach((v, k) => {
+      const json = JSON.stringify(v);
+      if (json.length < 60000) out[k] = v;
+    });
+    sessionStorage.setItem(CACHE_STORE_KEY, JSON.stringify(out));
+  } catch { /* quota/private mode — memory cache still works */ }
+}
+export function clearApiCache() {
+  getCache = new Map();
+  inflight.clear();
+  try { sessionStorage.removeItem(CACHE_STORE_KEY); } catch { /* ignore */ }
+}
+function peekCache(path) {
+  const hit = loadCache().get(`${cacheScope()} ${path}`);
+  return hit ? hit.data : null;
 }
 
 /* One silent retry for a session 401 on ANY api call while a session
@@ -54,7 +119,7 @@ async function withSessionRetry(path, doFetch) {
   return res;
 }
 
-async function call(path, options = {}) {
+async function rawCall(path, options = {}) {
   const doFetch = () => fetch(path, {
     ...options,
     headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(options.headers || {}) },
@@ -68,6 +133,38 @@ async function call(path, options = {}) {
     throw err;
   }
   return data;
+}
+
+function fetchAndCache(path, key) {
+  if (inflight.has(key)) return inflight.get(key);
+  const promise = rawCall(path).then((data) => {
+    const prev = loadCache().get(key);
+    loadCache().set(key, { at: Date.now(), data });
+    persistCache();
+    if (!prev || JSON.stringify(prev.data) !== JSON.stringify(data)) {
+      try { window.dispatchEvent(new CustomEvent('rollsync-cache-updated', { detail: { path } })); } catch { /* ignore */ }
+    }
+    return data;
+  }).finally(() => { inflight.delete(key); });
+  inflight.set(key, promise);
+  return promise;
+}
+
+async function call(path, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  if (method !== 'GET') {
+    const data = await rawCall(path, options);
+    clearApiCache(); // mutation: nothing cached may survive it
+    return data;
+  }
+  if (NO_CACHE.test(path)) return rawCall(path, options);
+  const key = `${cacheScope()} ${path}`;
+  const hit = loadCache().get(key);
+  if (hit) {
+    if (Date.now() - hit.at > FRESH_MS) fetchAndCache(path, key).catch(() => {});
+    return hit.data;
+  }
+  return fetchAndCache(path, key);
 }
 
 /* Authenticated file download (server-side exports). Returns the blob
@@ -88,6 +185,7 @@ async function download(path) {
 /* Authenticated download whose parameters travel in a POST body
    (e.g. the CSV import error report, whose rows are the payload). */
 async function downloadPost(path, body) {
+  clearApiCache();
   const doFetch = () => fetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -106,6 +204,10 @@ async function downloadPost(path, body) {
 
 export const api = {
   get: (path) => call(path),
+  /* Synchronous cache read (reload/instant render + cache-updated
+     event handling); null when nothing is cached for this session. */
+  peek: (path) => peekCache(path),
+  clearCache: clearApiCache,
   post: (path, body) => call(path, { method: 'POST', body: JSON.stringify(body || {}) }),
   put: (path, body) => call(path, { method: 'PUT', body: JSON.stringify(body || {}) }),
   del: (path) => call(path, { method: 'DELETE' }),

@@ -61,7 +61,7 @@ export function monthDates() {
   return out;
 }
 
-const dayLabel = (dateStr) => {
+export const dayLabel = (dateStr) => {
   const d = new Date(`${dateStr}T12:00:00`);
   return {
     l1: d.toLocaleDateString('en', { weekday: 'short' }),

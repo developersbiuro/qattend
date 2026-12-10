@@ -589,7 +589,12 @@ async function backfillLectureLifecycle() {
   const b = backend();
   if (typeof b.updateLectureById !== 'function') return 0;
   let patched = 0;
-  for (const l of await b.list('lectures')) {
+  /* Perf: on Mongo, ask only for lectures missing lifecycle status
+     instead of listing the whole collection on every cold start. */
+  const candidates = (b === mongoBackend && LectureModel)
+    ? (await LectureModel.find({ status: { $exists: false } }).lean()).map(strip)
+    : await b.list('lectures');
+  for (const l of candidates) {
     const patch = lectureLifecycleDefaults(l);
     if (Object.keys(patch).length) { await b.updateLectureById(l.id, patch); patched++; }
   }
@@ -613,14 +618,24 @@ async function appendAudit(entry) {
 
 async function counts() {
   const b = backend();
-  return {
-    lectures: await b.count('lectures'),
-    attendance: await b.count('attendance'),
-    audit: await b.count('audit'),
-    offerings: await b.count('offerings'),
-    teachingAssignments: await b.count('teachingAssignments'),
-    teacherAttendance: await b.count('teacherAttendance'),
-  };
+  /* Perf (2026-12-10): parallel — this runs on every cold start, and
+     six sequential Atlas round trips were pure added latency. */
+  const [lectures, attendance, audit, offerings, teachingAssignments, teacherAttendance] = await Promise.all([
+    b.count('lectures'), b.count('attendance'), b.count('audit'),
+    b.count('offerings'), b.count('teachingAssignments'), b.count('teacherAttendance'),
+  ]);
+  return { lectures, attendance, audit, offerings, teachingAssignments, teacherAttendance };
+}
+
+/* Perf: newest N audit entries without loading the whole collection
+   (the dashboard activity feed needs 3; listAudit() shipped all). */
+async function listRecentAudit(limit = 3) {
+  const b = backend();
+  if (b === mongoBackend && AuditModel) {
+    const docs = await AuditModel.find({}).sort({ seq: -1 }).limit(limit).lean();
+    return docs.map(strip);
+  }
+  return (await b.list('audit')).slice().reverse().slice(0, limit);
 }
 
 /* Replace all three record sets (demo reset in mongo mode; restore
@@ -794,7 +809,7 @@ async function verifyAgainst(source) {
 
 module.exports = {
   bindDocSource, bindMongo, setLegacyMode, mode, lectureKeyOf, offeringKeyOf, teachingAssignmentKeyOf, ensureLectureGroupIndex,
-  listLectures, listAttendance, listAudit, listOfferings, getOfferingById, createOffering, updateOffering,
+  listLectures, listAttendance, listAudit, listRecentAudit, listOfferings, getOfferingById, createOffering, updateOffering,
   listTeachingAssignments, getTeachingAssignmentById, createTeachingAssignment, updateTeachingAssignment, removeRecordsByIds,
   listTeacherAttendance, getTeacherAttendance, createTeacherAttendance, updateTeacherAttendance, teacherAttendanceKeyOf,
   findLectureByKey, getLectureById, createLecture,

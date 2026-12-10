@@ -363,7 +363,11 @@ async function initRecords(mongoose) {
   }
   try {
     records.bindMongo(mongoose);
-    await records.ensureLectureGroupIndex(mongoose);
+    /* Perf: the group-index migration + counts verify only need to
+       run until the storage stamp exists; afterwards a cold start
+       goes straight to serving (backfill below is a targeted
+       missing-status query, near-free when nothing is missing). */
+    if (!db.storageMigration) await records.ensureLectureGroupIndex(mongoose);
     /* Phase 4: every stored lecture gains the lifecycle fields
        (pre-lifecycle lectures become Closed). Idempotent — after the
        first boot there is nothing left to patch. Runs BEFORE the
@@ -397,7 +401,7 @@ async function initRecords(mongoose) {
    retry policy. */
 async function connectAndLoad(uri) {
   const mongoose = require('mongoose');
-  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000, maxPoolSize: 5 });
   const schema = new mongoose.Schema({ key: String, data: Object }, { strict: false });
   DocModel = mongoose.models.QAttendDB || mongoose.model('QAttendDB', schema);
   const existing = await DocModel.findOne({ key: 'main' }).lean();

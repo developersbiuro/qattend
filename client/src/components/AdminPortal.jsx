@@ -1,14 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { HelpButton } from './Help.jsx';
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists, programmesForDepartment, semestersForProgramme, fixSemesterFor } from '../api.js';
 import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView, ChangePassword } from './TeacherPortal.jsx';
 import { todayLocal } from './Dashboard.jsx';
-import ReportsCenter from './ReportsCenter.jsx';
+const ReportsCenter = lazy(() => import('./ReportsCenter.jsx'));
 import { NewsSection } from './News.jsx';
-import { OfferingsSection } from './Offerings.jsx';
-import { TeachingAssignmentsSection } from './TeachingAssignments.jsx';
-import { TimetableBuilder } from './TimetableBuilder.jsx';
-import { TeacherAttendanceSection } from './TeacherAttendance.jsx';
+const OfferingsSection = lazy(() => import('./Offerings.jsx').then((m) => ({ default: m.OfferingsSection })));
+const TeachingAssignmentsSection = lazy(() => import('./TeachingAssignments.jsx').then((m) => ({ default: m.TeachingAssignmentsSection })));
+const TimetableBuilder = lazy(() => import('./TimetableBuilder.jsx').then((m) => ({ default: m.TimetableBuilder })));
+const TeacherAttendanceSection = lazy(() => import('./TeacherAttendance.jsx').then((m) => ({ default: m.TeacherAttendanceSection })));
 
 /* Super Admin: the audit trail — attendance corrections (with old/new
    status and the required reason), card reissues and student
@@ -1711,6 +1711,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
 
   return (
     <div key={epoch}>
+      <Suspense fallback={<div className="card">Loading…</div>}>
       {tab === 'dashboard' && <Dashboard data={data} goTo={goTo} />}
       {tab === 'scanner' && <AdminScanner data={data} />}
       {tab === 'teachers' && <TeacherManagement data={data} refresh={refresh} />}
@@ -1726,6 +1727,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName="Super Admin" isAdmin data={data} />}
       {tab === 'settings' && <Settings onReset={resetDemo} msg={msg} data={data} refresh={refresh} />}
+      </Suspense>
     </div>
   );
 }

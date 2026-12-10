@@ -53,6 +53,17 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '2mb' }));
 
+/* Perf: any mutation invalidates the dataView cache (before handling
+   and again when the response finishes, so a read racing the write
+   cannot re-cache pre-mutation data for the TTL window). */
+app.use((req, res, next) => {
+  if (req.method !== 'GET') {
+    invalidateDataView();
+    res.on('finish', invalidateDataView);
+  }
+  next();
+});
+
 /* Standard security headers on every API response (Spec 3 Part 3).
    The API serves JSON only — no framing, no sniffing, no referrer
    leakage. (Transport security is Vercel's TLS.) */
@@ -72,9 +83,30 @@ const db = () => store.getDB();
    whole dataset (stats, reports, exports) receive this assembled
    view — the main document for everything else, the records layer
    for the three record kinds. */
+/* Perf (2026-12-10, owner: dashboard sections sat on "Loading..."
+   for 20-30 s): every stats/report request used to re-list the whole
+   lectures + attendance collections from Atlas. Within one warm
+   instance the assembled view is now reused for up to 4 s and
+   concurrent callers share ONE in-flight load (single-flight), so a
+   dashboard burst costs one pair of queries, not thirteen. The TTL
+   is the staleness bound across instances; attendance/lecture
+   mutations on THIS instance invalidate immediately (see
+   invalidateDataView calls in the marking/lifecycle handlers), and
+   the client clears its own cache on every mutation, so a user who
+   just marked attendance never sees pre-mark numbers. */
+let dataViewCache = null; // { at, promise }
+const DATA_VIEW_TTL_MS = 4000;
+function invalidateDataView() { dataViewCache = null; }
 async function dataView() {
-  const [lectures, attendance] = await Promise.all([records.listLectures(), records.listAttendance()]);
-  return { ...db(), lectures, attendance };
+  const now = Date.now();
+  if (dataViewCache && now - dataViewCache.at < DATA_VIEW_TTL_MS) return dataViewCache.promise;
+  const promise = (async () => {
+    const [lectures, attendance] = await Promise.all([records.listLectures(), records.listAttendance()]);
+    return { ...db(), lectures, attendance };
+  })();
+  dataViewCache = { at: now, promise };
+  promise.catch(() => { if (dataViewCache && dataViewCache.promise === promise) dataViewCache = null; });
+  return promise;
 }
 
 /* Async route wrapper: Express 4 does not catch rejected promises,
@@ -2922,6 +2954,7 @@ app.get('/api/timetable/mine', ah(async (req, res) => {
    lectures generate, affected teachers get ONE in-app notification
    each, and a publication record + audit entry are preserved. */
 app.post('/api/timetable/publish', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireAdmin(req, res)) return;
   const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids.map(String) : null;
   const drafts = timetableList().filter((e) => e.active !== false && !entryPublished(e)
@@ -3313,6 +3346,7 @@ async function loadLectureForAction(req, res) {
 }
 
 app.post('/api/lectures/:id/open', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireStaff(req, res)) return;
   const lecture = await loadLectureForAction(req, res);
   if (!lecture) return;
@@ -3333,6 +3367,7 @@ app.post('/api/lectures/:id/open', ah(async (req, res) => {
 }));
 
 app.post('/api/lectures/:id/close', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireStaff(req, res)) return;
   const lecture = await loadLectureForAction(req, res);
   if (!lecture) return;
@@ -3397,6 +3432,7 @@ app.post('/api/lectures/:id/close', ah(async (req, res) => {
 }));
 
 app.post('/api/lectures/:id/cancel', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireAdmin(req, res)) return;
   const lecture = await records.getLectureById(req.params.id);
   if (!lecture) return res.status(404).json({ ok: false, error: 'Lecture not found' });
@@ -3417,6 +3453,7 @@ app.post('/api/lectures/:id/cancel', ah(async (req, res) => {
 }));
 
 app.post('/api/lectures/:id/reopen', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireAdmin(req, res)) return;
   const lecture = await records.getLectureById(req.params.id);
   if (!lecture) return res.status(404).json({ ok: false, error: 'Lecture not found' });
@@ -3445,6 +3482,7 @@ app.post('/api/lectures/:id/reopen', ah(async (req, res) => {
    exist, be active, and be ASSIGNED to the lecture's class scope
    (subject included when his assignment names subjects). */
 app.post('/api/lectures/:id/reassign', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireAdmin(req, res)) return;
   const lecture = await records.getLectureById(req.params.id);
   if (!lecture) return res.status(404).json({ ok: false, error: 'Lecture not found' });
@@ -3641,6 +3679,7 @@ app.post('/api/lectures/roster', ah(async (req, res) => {
 }));
 
 app.post('/api/attendance/mark', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireStaff(req, res)) return;
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
@@ -3733,6 +3772,7 @@ app.post('/api/attendance/mark', ah(async (req, res) => {
    deactivated rolls are rejected; a second scan in the same lecture
    reports "already marked" and never creates a duplicate record. */
 app.post('/api/attendance/scan', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireStaff(req, res)) return;
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
@@ -3799,6 +3839,7 @@ app.post('/api/attendance/scan', ah(async (req, res) => {
 }));
 
 app.post('/api/attendance/mark-all-absent', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireStaff(req, res)) return;
   const teacherId = markingTeacherId(req, res);
   if (!teacherId) return;
@@ -3948,9 +3989,7 @@ app.post('/api/admin/backup-status', ah(async (req, res) => {
    assigned classes and, within them, his assigned subjects (empty
    subject list = all subjects of that class). Students get nothing.
    All numbers from stats.classWiseAttendance — the one policy. */
-app.get('/api/dashboard/class-attendance', ah(async (req, res) => {
-  if (!requireStaff(req, res)) return;
-  const data = await dataView();
+async function classAttendancePayload(req, data) {
   const teacher = req.actor.role === 'teacher' ? req.actor.record : null;
   const dashboardTeachingAssignments = teacher ? await loadTeachingAssignments() : [];
   const result = stats.classWiseAttendance(data, {
@@ -3964,25 +4003,22 @@ app.get('/api/dashboard/class-attendance', ah(async (req, res) => {
     threshold: defaulterThreshold(),
     teacherVisible: teacher ? (id) => id === req.actor.id : null,
   });
-  res.json({ ok: true, ...result, teachers: teacherWise.teachers });
-}));
+  return { ...result, teachers: teacherWise.teachers };
+}
 
-app.get('/api/overview', ah(async (req, res) => {
-  /* Dashboard data feed, already scoped to the teacher's own lectures
-     by the token — not part of the canViewReports toggle. */
+app.get('/api/dashboard/class-attendance', ah(async (req, res) => {
   if (!requireStaff(req, res)) return;
   const data = await dataView();
-  const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
-  const subject = req.query.subject || '';
-  const teacherId = req.actor.role === 'teacher' ? req.actor.id : '';
+  res.json({ ok: true, ...(await classAttendancePayload(req, data)) });
+}));
+
+function overviewPayload(data, { f, subject = '', teacherId = '', from = '', to = '' }) {
   const idx = stats.buildIndex(data);
   const students = data.students.filter((x) => inScope(x, f));
   /* Phase 7 (G-08): optional from/to range — when present, the
      lecture set behind overall / byDepartment / bySubject is
      restricted to lectures inside it. The 'today' block always
      stays literal today, range or not. */
-  const from = String(req.query.from || '');
-  const to = String(req.query.to || '');
   const lecturesAll = data.lectures.filter((l) => inScope(l, f) && (!subject || l.subject === subject) && (!teacherId || l.teacherId === teacherId));
   const lectures = (from || to)
     ? lecturesAll.filter((l) => (!from || l.date >= from) && (!to || l.date <= to))
@@ -4023,8 +4059,7 @@ app.get('/api/overview', ah(async (req, res) => {
   const subjectsCount = (f.department || subject)
     ? data.subjects.filter((x) => (!f.department || x.department === f.department) && (!subject || x.name === subject)).length
     : data.subjects.length;
-  res.json({
-    ok: true,
+  return {
     counts: {
       students: students.length,
       teachers: teachersCount,
@@ -4036,6 +4071,121 @@ app.get('/api/overview', ah(async (req, res) => {
     today: todayAgg,
     byDepartment: groupSummary((l) => l.department, [...new Set(data.lectures.map((l) => l.department))]),
     bySubject: groupSummary((l) => l.subject, [...new Set(data.lectures.map((l) => l.subject))]),
+  };
+}
+
+app.get('/api/overview', ah(async (req, res) => {
+  /* Dashboard data feed, already scoped to the teacher's own lectures
+     by the token — not part of the canViewReports toggle. */
+  if (!requireStaff(req, res)) return;
+  const data = await dataView();
+  const f = { department: req.query.department || '', session: req.query.session || '', shift: req.query.shift || '' };
+  res.json({
+    ok: true,
+    ...overviewPayload(data, {
+      f,
+      subject: req.query.subject || '',
+      teacherId: req.actor.role === 'teacher' ? req.actor.id : '',
+      from: String(req.query.from || ''),
+      to: String(req.query.to || ''),
+    }),
+  });
+}));
+
+/* Perf (2026-12-10): ONE dashboard request instead of thirteen.
+   The staff dashboard used to fire overview x2, class-attendance,
+   absent-today, register(today), register x5 (chart series), leaves,
+   audit (whole log!), news — each paying serverless + session +
+   Atlas latency, queued six-at-a-time by the browser; the sections
+   at the bottom (Latest News, College Overview) filled in last,
+   20-30 s later on a cold start (owner's screen recording). This
+   endpoint assembles the same payloads from ONE dataView load.
+   Scoping/permissions mirror the individual endpoints exactly:
+   teacher = own lectures/classes, audit activity admin-only,
+   absent-today honours the canViewReports toggle. */
+app.get('/api/dashboard/home', ah(async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const data = await dataView();
+  const isTeacher = req.actor.role === 'teacher';
+  const teacherId = isTeacher ? req.actor.id : '';
+  const today = todayStr();
+  const attByLecture = new Map();
+  data.attendance.forEach((a) => {
+    if (!attByLecture.has(a.lectureId)) attByLecture.set(a.lectureId, []);
+    attByLecture.get(a.lectureId).push(a);
+  });
+  const rosterOf = (lecture) => {
+    const recs = attByLecture.get(lecture.id) || [];
+    const byStudent = new Map(recs.map((a) => [a.studentId, a]));
+    return data.students
+      .filter((x) => stats.sameScope(lecture, x) || byStudent.has(x.id))
+      .map((x) => {
+        const rec = byStudent.get(x.id);
+        const row = { ...x, status: rec ? rec.status : null };
+        return isTeacher ? safeStudent(row, { gcRoll: false }) : safeStudent(row);
+      });
+  };
+  const todayLectures = data.lectures
+    .filter((l) => l.date === today && (!teacherId || l.teacherId === teacherId))
+    .sort((a, b) => a.subject.localeCompare(b.subject))
+    .map((l) => ({ ...l, roster: rosterOf(l) }));
+  const canReports = !isTeacher || actorCan(req, 'canViewReports');
+  let absentToday = null;
+  if (canReports) {
+    const ids = new Set(todayLectures.map((l) => l.id));
+    const seen = new Set();
+    data.attendance.forEach((a) => {
+      if (ids.has(a.lectureId) && a.status === 'Absent') seen.add(a.studentId);
+    });
+    absentToday = seen.size;
+  }
+  /* Daily present-% series (week Mon-Fri + month-to-date), computed
+     here from the same load — replaces one register request per day. */
+  const seriesFor = (dates) => dates.map((date) => {
+    let present = 0; let marked = 0;
+    data.lectures.forEach((l) => {
+      if (l.date !== date || (teacherId && l.teacherId !== teacherId)) return;
+      (attByLecture.get(l.id) || []).forEach((a) => {
+        if (a.status) { marked++; if (a.status === 'Present' || a.status === 'Late') present++; }
+      });
+    });
+    return { date, present, marked, pct: marked ? Math.round((present / marked) * 1000) / 10 : null };
+  }).filter((d) => d.marked > 0);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const fmt = (d) => `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+  const todayDate = new Date(`${today}T12:00:00Z`);
+  const monday = new Date(todayDate); monday.setUTCDate(todayDate.getUTCDate() - ((todayDate.getUTCDay() + 6) % 7));
+  const weekDates = [];
+  for (let i = 0; i < 5; i++) {
+    const d = new Date(monday); d.setUTCDate(monday.getUTCDate() + i);
+    if (fmt(d) <= today) weekDates.push(fmt(d));
+  }
+  const monthDates = [];
+  for (let day = 1; day <= todayDate.getUTCDate(); day++) {
+    monthDates.push(fmt(new Date(Date.UTC(todayDate.getUTCFullYear(), todayDate.getUTCMonth(), day))));
+  }
+  const role = req.actor.role;
+  const newsItems = (role === 'admin' ? newsList() : newsList().filter((n) => newsVisibleTo(role, n)));
+  const news = newsSorted(newsItems).map(newsView).filter((n) => !n.archived && !n.expired).slice(0, 3);
+  let leaves = db().leaves || [];
+  if (isTeacher) {
+    const tas = await loadTeachingAssignments();
+    leaves = leaves.filter((l) => studentScopeAssigned(req.actor.record, studentById(l.studentId), tas))
+      .map((l) => (({ gcRoll, ...rest }) => rest)(l));
+  }
+  const recentLeaves = leaves.slice()
+    .sort((a, b) => String(b.signedAt || b.appliedOn || '').localeCompare(String(a.signedAt || a.appliedOn || '')))
+    .slice(0, 4);
+  const recentAudit = role === 'admin' ? await records.listRecentAudit(3) : [];
+  res.json({
+    ok: true,
+    overview: overviewPayload(data, { f: { department: '', session: '', shift: '' }, teacherId }),
+    classAttendance: await classAttendancePayload(req, data),
+    absentToday,
+    todayLectures,
+    series: { week: seriesFor(weekDates), month: seriesFor(monthDates) },
+    news,
+    activity: { leaves: recentLeaves, audit: recentAudit },
   });
 }));
 
@@ -4053,8 +4203,7 @@ app.get('/api/reports/register', ah(async (req, res) => {
   const lectures = (await records.listLectures())
     .filter((l) => l.date === date && inScope(l, f) && (!subject || l.subject === subject) && (!teacherId || l.teacherId === teacherId))
     .sort((a, b) => a.subject.localeCompare(b.subject));
-  const out = [];
-  for (const l of lectures) out.push({ ...l, roster: await scopeRosterForActor(l, req.actor.role) });
+  const out = await Promise.all(lectures.map(async (l) => ({ ...l, roster: await scopeRosterForActor(l, req.actor.role) })));
   res.json({ ok: true, date, lectures: out });
 }));
 
@@ -4525,6 +4674,7 @@ async function reverseLeaveApprovalEffects(req, leave) {
 }
 
 app.post('/api/leaves/:id/decision', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireStaff(req, res)) return;
   const leave = db().leaves.find((l) => l.id === req.params.id);
   if (!leave) return res.status(404).json({ ok: false, error: 'Leave not found' });
@@ -4589,6 +4739,7 @@ app.post('/api/leaves/:id/decision', ah(async (req, res) => {
    it. Teachers keep the double-decision 409 above — this endpoint
    is the single exception path. */
 app.post('/api/leaves/:id/override', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireAdmin(req, res)) return;
   const leave = db().leaves.find((l) => l.id === req.params.id);
   if (!leave) return res.status(404).json({ ok: false, error: 'Leave not found' });
@@ -4984,6 +5135,7 @@ app.get('/api/disputes', (req, res) => {
 });
 
 app.post('/api/disputes/:id/decision', ah(async (req, res) => {
+  invalidateDataView();
   if (!requireStaff(req, res)) return;
   const dispute = disputesList().find((d) => d.id === req.params.id);
   if (!dispute) return res.status(404).json({ ok: false, error: 'Correction request not found' });

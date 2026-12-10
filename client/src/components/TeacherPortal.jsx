@@ -1,16 +1,18 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { HelpButton } from './Help.jsx';
-import jsQR from 'jsqr';
+/* Perf: jsQR (~130 KB) loads only when the scanner opens. */
+let jsQRPromise = null;
+const loadJsQR = () => (jsQRPromise ||= import('jsqr').then((m) => m.default));
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES, academicLists, groupsForScope, programmesForDepartment, semestersForProgramme, semesterMaxForProgramme, fixSemesterFor } from '../api.js';
-import QrCard from './QrCard.jsx';
+const QrCard = lazy(() => import('./QrCard.jsx'));
 import LeaveLetter from './LeaveLetter.jsx';
-import ReportsCenter from './ReportsCenter.jsx';
+const ReportsCenter = lazy(() => import('./ReportsCenter.jsx'));
 import { NewsSection, LatestNews } from './News.jsx';
-import { MyTimetable } from './TimetableBuilder.jsx';
-import { MyTeacherAttendance } from './TeacherAttendance.jsx';
+const MyTimetable = lazy(() => import('./TimetableBuilder.jsx').then((m) => ({ default: m.MyTimetable })));
+const MyTeacherAttendance = lazy(() => import('./TeacherAttendance.jsx').then((m) => ({ default: m.MyTeacherAttendance })));
 import {
   I, HeroRow, StatCard, AttendanceChart, QuickActions, TodayLectures, RecentActivity,
-  fetchDailySeries, weekDates, monthDates, todayLocal, lectureProgress, relDay,
+  todayLocal, lectureProgress, relDay, dayLabel,
 } from './Dashboard.jsx';
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -86,13 +88,15 @@ function ScopeFilters({ data, scope, setScope, includeSubject, allowAll }) {
    Admin/HOD see every class, a teacher only his assigned classes and
    subjects. Worst class first; tapping a class expands its
    subject-wise breakdown. Numbers come from the one stats policy. */
-function ClassWiseAttendance({ goTo }) {
-  const [data, setData] = useState(null);
+function ClassWiseAttendance({ goTo, data: dataProp = null }) {
+  const [data, setData] = useState(dataProp);
   const [open, setOpen] = useState('');
   const [view, setView] = useState('class');
+  useEffect(() => { if (dataProp) setData(dataProp); }, [dataProp]);
   useEffect(() => {
+    if (dataProp) return; // dashboard home payload already carries it
     api.get('/api/dashboard/class-attendance').then(setData).catch(() => setData({ classes: [] }));
-  }, []);
+  }, [dataProp]);
   if (!data) return null;
   const classes = data.classes || [];
   const shown = classes.slice(0, 10);
@@ -226,87 +230,85 @@ export function Dashboard({ data, teacher = null, goTo }) {
      when set, the server restricts the overview's lecture set to it. */
   const [ovRange, setOvRange] = useState({ from: '', to: '' });
   const [ov, setOv] = useState(null);
-  const [ovAll, setOvAll] = useState(null);
-  const [absentToday, setAbsentToday] = useState(0);
-  const [todayLecs, setTodayLecs] = useState([]);
-  const [series, setSeries] = useState([]);
   const [range, setRange] = useState('week');
   const [activity, setActivity] = useState([]);
+  /* Perf (2026-12-10): ONE /api/dashboard/home request replaces the
+     thirteen dashboard fetches (overview x2, class-attendance,
+     absent-today, register today + per-day series, leaves, audit,
+     news) that queued behind each other and left Latest News /
+     College Overview on "Loading..." for 20-30 s on cold starts.
+     The api.js SWR cache makes revisits/reloads render instantly;
+     the cache-updated event swaps in revalidated data silently. */
+  const [home, setHome] = useState(() => api.peek('/api/dashboard/home'));
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/api/dashboard/home').then((r) => { if (!cancelled) setHome(r); }).catch(() => {});
+    const onUpdated = (e) => {
+      if (e.detail && e.detail.path === '/api/dashboard/home') {
+        const fresh = api.peek('/api/dashboard/home');
+        if (fresh) setHome(fresh);
+      }
+    };
+    window.addEventListener('rollsync-cache-updated', onUpdated);
+    return () => { cancelled = true; window.removeEventListener('rollsync-cache-updated', onUpdated); };
+  }, [teacher, data]);
+  const ovAll = home ? home.overview : null;
+  const absentToday = home && home.absentToday != null ? home.absentToday : 0;
+  const todayLecs = home ? (home.todayLectures || []) : [];
+  const series = home && home.series
+    ? (home.series[range] || []).map((d) => ({ ...d, ...dayLabel(d.date) }))
+    : [];
 
   useEffect(() => {
+    const scoped = scope.department || scope.session || scope.shift || scope.subject || ovRange.from || ovRange.to;
+    if (!scoped) { setOv(home ? home.overview : null); return; }
     const p = new URLSearchParams(scope);
     if (ovRange.from) p.set('from', ovRange.from);
     if (ovRange.to) p.set('to', ovRange.to);
     api.get(`/api/overview?${p.toString()}`).then(setOv).catch(() => setOv(null));
-  }, [scope.department, scope.session, scope.shift, scope.subject, ovRange.from, ovRange.to]);
+  }, [scope.department, scope.session, scope.shift, scope.subject, ovRange.from, ovRange.to, home]);
 
   useEffect(() => {
-    api.get('/api/overview').then(setOvAll).catch(() => {});
-    api.get('/api/reports/absent-today').then((r) => setAbsentToday((r.absent || []).length)).catch(() => {});
-    api.get(`/api/reports/register?date=${todayLocal()}`).then((r) => {
-      let lectures = r.lectures || [];
-      if (teacher) lectures = lectures.filter((l) => l.teacherId === teacher.teacherId);
-      setTodayLecs(lectures);
-    }).catch(() => {});
-  }, [teacher, data]);
-
-  useEffect(() => {
-    fetchDailySeries(range === 'week' ? weekDates() : monthDates(), teacher ? teacher.teacherId : null)
-      .then(setSeries).catch(() => setSeries([]));
-  }, [range, teacher, data]);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const items = [];
-      try {
-        const r = await api.get('/api/leaves');
-        (r.leaves || []).slice()
-          .sort((a, b) => String(b.signedAt || b.appliedOn || '').localeCompare(String(a.signedAt || a.appliedOn || '')))
-          .slice(0, 4)
-          .forEach((l) => items.push({
-            id: `lv-${l.id}`,
-            color: l.status === 'Pending' ? 'gold' : l.status === 'Approved' ? 'green' : 'red',
-            icon: I.send(16),
-            text: `${l.studentName} — leave ${String(l.status).toLowerCase()}`,
-            sub: `${relDay(l.signedAt || (l.appliedOn ? `${l.appliedOn}T09:00:00` : ''))} • ${l.leaveType} • ${l.reason}`,
-            ts: new Date(l.signedAt || l.appliedOn || 0).getTime() || 0,
-          }));
-      } catch { /* leaves feed is optional */ }
-      if (isAdmin) {
-        const label = {
-          'attendance-correction': 'Attendance corrected',
-          'card-reissue': 'Card reissued',
-          'student-deactivate': 'Student deactivated',
-          'student-reactivate': 'Student reactivated',
-          'leave-decision': 'Leave decided',
-          'leave-conversion': 'Absent converted to Leave',
-          'mark-all-absent': 'Lecture closed (mark all absent)',
-        };
-        try {
-          const r = await api.get('/api/audit');
-          (r.audit || []).slice(0, 3).forEach((a) => items.push({
-            id: `au-${a.id}`, color: 'navy', icon: I.info(16),
-            text: `${label[a.type] || a.type}${a.studentName ? ` — ${a.studentName}` : ''}`,
-            sub: `${relDay(a.at)}${a.actorName ? ` • by ${a.actorName}` : ''}`,
-            ts: new Date(a.at).getTime() || 0,
-          }));
-        } catch { /* audit feed is admin-only and optional */ }
-      }
-      todayLecs.forEach((l) => {
-        const p = lectureProgress(l);
-        if (p.marked > 0) items.push({
-          id: `lec-${l.id}`, color: p.status === 'Completed' ? 'teal' : 'navy', icon: I.checkCircle(16),
-          text: `${l.subject} — ${p.present}/${p.total} present`,
-          sub: `Today • ${l.teacherName || ''} • ${p.status}`,
-          ts: 0,
-        });
+    const items = [];
+    const leaves = (home && home.activity && home.activity.leaves) || [];
+    leaves.forEach((l) => items.push({
+      id: `lv-${l.id}`,
+      color: l.status === 'Pending' ? 'gold' : l.status === 'Approved' ? 'green' : 'red',
+      icon: I.send(16),
+      text: `${l.studentName} — leave ${String(l.status).toLowerCase()}`,
+      sub: `${relDay(l.signedAt || (l.appliedOn ? `${l.appliedOn}T09:00:00` : ''))} • ${l.leaveType} • ${l.reason}`,
+      ts: new Date(l.signedAt || l.appliedOn || 0).getTime() || 0,
+    }));
+    if (isAdmin) {
+      const label = {
+        'attendance-correction': 'Attendance corrected',
+        'card-reissue': 'Card reissued',
+        'student-deactivate': 'Student deactivated',
+        'student-reactivate': 'Student reactivated',
+        'leave-decision': 'Leave decided',
+        'leave-conversion': 'Absent converted to Leave',
+        'mark-all-absent': 'Lecture closed (mark all absent)',
+      };
+      const audit = (home && home.activity && home.activity.audit) || [];
+      audit.forEach((a) => items.push({
+        id: `au-${a.id}`, color: 'navy', icon: I.info(16),
+        text: `${label[a.type] || a.type}${a.studentName ? ` — ${a.studentName}` : ''}`,
+        sub: `${relDay(a.at)}${a.actorName ? ` • by ${a.actorName}` : ''}`,
+        ts: new Date(a.at).getTime() || 0,
+      }));
+    }
+    todayLecs.forEach((l) => {
+      const p = lectureProgress(l);
+      if (p.marked > 0) items.push({
+        id: `lec-${l.id}`, color: p.status === 'Completed' ? 'teal' : 'navy', icon: I.checkCircle(16),
+        text: `${l.subject} — ${p.present}/${p.total} present`,
+        sub: `Today • ${l.teacherName || ''} • ${p.status}`,
+        ts: 0,
       });
-      items.sort((a, b) => b.ts - a.ts);
-      if (!cancelled) setActivity(items.slice(0, 6));
-    })();
-    return () => { cancelled = true; };
-  }, [todayLecs, isAdmin]);
+    });
+    items.sort((a, b) => b.ts - a.ts);
+    setActivity(items.slice(0, 6));
+  }, [home, isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const lectureRows = todayLecs.map((l) => ({ ...l, ...lectureProgress(l) }));
   const classStudents = new Set();
@@ -363,8 +365,8 @@ export function Dashboard({ data, teacher = null, goTo }) {
         <TodayLectures lectures={lectureRows} onViewAll={() => goTo && goTo('lectures')} />
         <RecentActivity items={activity} onViewAll={() => goTo && goTo(isAdmin ? 'settings' : 'leaves')} />
       </div>
-      <LatestNews goTo={goTo} />
-      <ClassWiseAttendance goTo={goTo} />
+      <LatestNews goTo={goTo} items={home ? home.news : null} />
+      <ClassWiseAttendance goTo={goTo} data={home ? home.classAttendance : null} />
 
       <div className="card">
         <h3>College Overview</h3>
@@ -1580,6 +1582,7 @@ export function Scanner({ data, teacher }) {
   async function startCamera() {
     setErr('');
     try {
+      const jsQR = await loadJsQR();
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
       streamRef.current = stream;
       setCamOn(true);
@@ -1618,7 +1621,8 @@ export function Scanner({ data, teacher }) {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     const img = new Image();
-    img.onload = () => {
+    img.onload = async () => {
+      const jsQR = await loadJsQR();
       const canvas = document.createElement('canvas');
       canvas.width = img.width; canvas.height = img.height;
       const ctx = canvas.getContext('2d');
@@ -2163,6 +2167,7 @@ export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard
   }
   return (
     <div>
+      <Suspense fallback={<div className="card">Loading…</div>}>
       {tab === 'dashboard' && <Dashboard data={data} teacher={teacher} goTo={goTo} />}
       {tab === 'register' && <Register data={data} refresh={refresh} role="teacher" preset={preset} teacher={teacher} />}
       {tab === 'cards' && <QrCards data={data} refresh={refresh} teacher={teacher} />}
@@ -2175,6 +2180,7 @@ export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName={teacher.name} data={data} />}
       {tab === 'account' && <MyAccount teacher={teacher} />}
+      </Suspense>
     </div>
   );
 }
