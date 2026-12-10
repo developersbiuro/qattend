@@ -4954,3 +4954,129 @@ test('perf dashboard/home: one payload, identical totals, role-scoped, audit cap
   assert.ok(tHome.json.todayLectures.every((l) => l.teacherId === 'T-101'), 'teacher lectures own only');
   assert.equal((await req('GET', '/api/dashboard/home', { token: tokens.student })).status, 403, 'student refused');
 });
+
+/* Phase 10F: role interfaces + Teachers-screen split. The new
+   server surface is Assign Teacher & Schedule (atomic assignment +
+   timetable entries) and teacher names on offerings (Student
+   My Subjects). Legacy checkbox scopes must keep working. */
+test('phase10f assign-and-schedule: assignment + Mon-Wed entries in one flow, draft invisible, audit', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const off = await req('POST', '/api/offerings', { ...ADM, body: OFF_BASE });
+  assert.equal(off.status, 200, JSON.stringify(off.json));
+  const offeringId = off.json.offering.id;
+  const body = {
+    teacherId: 'T-101', offeringId, room: '24', lectureType: 'Theory',
+    effectiveFrom: p4today(), effectiveTo: p4plus(40), status: 'draft',
+    schedule: [
+      { day: 'Monday', period: 7, startTime: '13:30', endTime: '14:20' },
+      { day: 'Tuesday', period: 7, startTime: '13:30', endTime: '14:20' },
+      { day: 'Wednesday', period: 7, startTime: '13:30', endTime: '14:20' },
+    ],
+  };
+  /* Permissions: teacher/student cannot run the flow. */
+  assert.equal((await req('POST', '/api/assign-and-schedule', { token: tokens.t101, body })).status, 403);
+  assert.equal((await req('POST', '/api/assign-and-schedule', { token: tokens.student, body })).status, 403);
+  const r = await req('POST', '/api/assign-and-schedule', { ...ADM, body });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.equal(r.json.assignmentCreated, true, 'assignment created in the same flow');
+  assert.equal(r.json.assignment.teacherId, 'T-101');
+  assert.equal(r.json.entries.length, 3, 'three day-block entries');
+  assert.ok(r.json.entries.every((e) => e.teachingAssignmentId === r.json.assignment.id && e.offeringId === offeringId && e.status === 'draft' && e.room === '24'), 'entries linked + draft');
+  assert.equal(r.json.generation.created, 0, 'draft entries generate nothing');
+  const studentMine = await req('GET', '/api/timetable/mine', { token: tokens.student });
+  assert.equal(studentMine.json.timetable.length, 0, 'draft invisible to student');
+  const audit = await req('GET', '/api/audit?limit=200', ADM);
+  for (const type of ['teaching-assignment-create', 'timetable-create', 'assign-and-schedule']) {
+    assert.ok(audit.json.audit.some((x) => x.type === type), `audit carries ${type}`);
+  }
+  /* Re-running with a new period reuses the assignment, never duplicates it. */
+  const again = await req('POST', '/api/assign-and-schedule', {
+    ...ADM,
+    body: { ...body, status: 'published', schedule: [{ day: 'Thursday', period: 8, startTime: '14:20', endTime: '15:10' }] },
+  });
+  assert.equal(again.status, 200, JSON.stringify(again.json));
+  assert.equal(again.json.assignmentCreated, false, 'existing assignment reused');
+  assert.equal(again.json.assignment.id, r.json.assignment.id);
+  assert.ok(again.json.generation.created > 0, 'published entry generates lectures');
+  const assignments = await req('GET', '/api/teaching-assignments', ADM);
+  assert.equal(assignments.json.assignments.filter((a) => a.teacherId === 'T-101' && a.offeringId === offeringId).length, 1, 'exactly one assignment record');
+  await resetAll();
+});
+
+test('phase10f assign-and-schedule conflict: nothing created on teacher/class/room clash', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const off1 = await req('POST', '/api/offerings', { ...ADM, body: OFF_BASE });
+  const off2 = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, subjectId: 'SUB-2' } });
+  assert.equal(off1.status, 200); assert.equal(off2.status, 200);
+  const first = await req('POST', '/api/assign-and-schedule', {
+    ...ADM,
+    body: {
+      teacherId: 'T-101', offeringId: off1.json.offering.id, room: '24',
+      effectiveFrom: p4today(), effectiveTo: p4plus(40), status: 'published',
+      schedule: [{ day: 'Monday', period: 7, startTime: '13:30', endTime: '14:20' }],
+    },
+  });
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  /* Same class + same slot, different subject/teacher: class conflict.
+     The would-be assignment for T-103 must NOT be created. */
+  const clash = await req('POST', '/api/assign-and-schedule', {
+    ...ADM,
+    body: {
+      teacherId: 'T-103', offeringId: off2.json.offering.id, room: '25',
+      effectiveFrom: p4today(), effectiveTo: p4plus(40), status: 'published',
+      schedule: [{ day: 'Monday', period: 7, startTime: '13:30', endTime: '14:20' }],
+    },
+  });
+  assert.equal(clash.status, 409, JSON.stringify(clash.json));
+  assert.match(clash.json.error, /Class conflict/);
+  const assignments = await req('GET', '/api/teaching-assignments', ADM);
+  assert.ok(!assignments.json.assignments.some((a) => a.teacherId === 'T-103'), 'conflict created no assignment');
+  const tt = await req('GET', '/api/timetable', ADM);
+  assert.equal(tt.json.timetable.length, 1, 'conflict created no timetable entry');
+  /* Intra-request overlap is refused before anything is created. */
+  const selfClash = await req('POST', '/api/assign-and-schedule', {
+    ...ADM,
+    body: {
+      teacherId: 'T-103', offeringId: off2.json.offering.id, room: '25',
+      effectiveFrom: p4today(), effectiveTo: p4plus(40), status: 'draft',
+      schedule: [
+        { day: 'Tuesday', period: 7, startTime: '13:30', endTime: '14:20' },
+        { day: 'Tuesday', period: 7, startTime: '14:00', endTime: '14:50' },
+      ],
+    },
+  });
+  assert.equal(selfClash.status, 409);
+  assert.match(selfClash.json.error, /inside this request/);
+  const assignments2 = await req('GET', '/api/teaching-assignments', ADM);
+  assert.ok(!assignments2.json.assignments.some((a) => a.teacherId === 'T-103'), 'self-clash created no assignment');
+  await resetAll();
+});
+
+test('phase10f my subjects: student sees own class offerings with teacher names only; legacy scope intact', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const mine = await req('POST', '/api/offerings', { ...ADM, body: OFF_BASE });
+  const other = await req('POST', '/api/offerings', { ...ADM, body: { ...OFF_BASE, subjectId: 'SUB-2', semester: '5th' } });
+  assert.equal(mine.status, 200); assert.equal(other.status, 200);
+  const assign = await req('POST', '/api/teaching-assignments', {
+    ...ADM, body: { teacherId: 'T-101', offeringId: mine.json.offering.id },
+  });
+  assert.equal(assign.status, 200, JSON.stringify(assign.json));
+  const studentList = await req('GET', '/api/offerings', { token: tokens.student });
+  assert.deepEqual(studentList.json.offerings.map((o) => o.id), [mine.json.offering.id], 'student My Subjects = own class only');
+  assert.deepEqual(studentList.json.offerings[0].teachers.map((t) => t.teacherName), ['Prof. Ayesha Khan'], 'teacher name rides the offering');
+  /* Teacher My Classes source: own assignments only. */
+  const teacherMine = await req('GET', '/api/teaching-assignments/mine', { token: tokens.t101 });
+  assert.equal(teacherMine.json.assignments.length, 1);
+  assert.equal(teacherMine.json.assignments[0].offeringId, mine.json.offering.id);
+  assert.equal((await req('GET', '/api/teaching-assignments/mine', { token: tokens.student })).status, 403, 'student has no teaching assignments');
+  /* Legacy checkbox scope still grants the demo students (10C union
+     untouched by the 10F UI split). */
+  const boot = await req('GET', '/api/bootstrap', { token: tokens.t101 });
+  assert.ok(boot.json.students.length > 0, 'legacy-scoped teacher still sees students');
+  const overview = await req('GET', '/api/overview', ADM);
+  assert.equal(overview.json.overall.percentage, 83.6, 'totals unchanged');
+  await resetAll();
+});

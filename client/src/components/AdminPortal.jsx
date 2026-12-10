@@ -199,167 +199,74 @@ const PERMISSION_LABELS = {
   canExportReports: 'Export Reports',
 };
 
-/* Phase 2 (GAP-006): one teacher's assigned classes + permission
-   toggles. A teacher only sees / marks / manages students inside his
-   assigned classes (Department + Session + Shift, optionally limited
-   to the listed subjects — empty subjects = all subjects of the
-   class). Saved through PUT /api/teachers/:id (Super Admin only). */
-function TeacherAccessEditor({ teacher, data, onSaved, refresh }) {
-  /* Phase 3 (GAP-016): assignment dropdowns read the database-managed
-     academic structure delivered in the bootstrap. */
-  const deptList = academicLists(data).departments;
-  const sessList = academicLists(data).sessions;
-  const [assignments, setAssignments] = useState(() => (teacher.assignments || []).map((a) => ({ ...a, subjects: [...(a.subjects || [])] })));
+/* Phase 10F (Teachers-screen split): Faculty Management now holds
+   teacher records + profile + permission toggles + lifecycle only.
+   Subject assignment lives in Teaching Assignments (Teacher ->
+   Subject -> Class -> Save). The legacy checkbox class scopes are
+   shown READ-ONLY here with a clear label: they keep granting access
+   server-side (10C dual-scope union — Prof. Ayesha/Bilal unaffected),
+   and each row offers the path to convert it into a proper teaching
+   assignment. No new checkbox scopes are created from this screen. */
+function TeacherPermissionsEditor({ teacher, onSaved }) {
   const [permissions, setPermissions] = useState(() => ({ ...(teacher.permissions || {}) }));
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  /* Inline subject creation (owner request, 2026-12-10): the Admin/HOD
-     can add a NEW subject right inside this form — the seed list is
-     only a handful per department, and leaving for Register / Academic
-     Structure mid-assignment was the complaint. The subject is created
-     through the existing Admin-only API (HOD included), merged into
-     the checkbox source immediately, and ticked in the row it was
-     added from. */
-  const [extraSubjects, setExtraSubjects] = useState([]);
-  const [addFor, setAddFor] = useState(-1); // class-row index with the inline form open
-  const [newSub, setNewSub] = useState({ name: '', code: '', programme: '' });
-  const [addBusy, setAddBusy] = useState(false);
-  const [addErr, setAddErr] = useState('');
-  const allSubjects = [
-    ...(data.subjects || []),
-    ...extraSubjects.filter((x) => !(data.subjects || []).some((s) => s.id === x.id)),
-  ];
-  /* Checkbox list for one class row: the department's subjects PLUS
-     unassigned subjects (no department) — the old exact-department
-     filter silently hid those, so existing subjects could be
-     invisible in assignment. A ticked name that is not in the list
-     (subject moved department, or a legacy name with no record) still
-     renders, so nothing ticked is ever invisible. "None ticked = all
-     subjects of this class" semantics are unchanged. */
-  function rowSubjects(a) {
-    const list = allSubjects.filter((s) => s.department === a.department || !String(s.department || '').trim());
-    const names = new Set(list.map((s) => s.name));
-    const orphans = (a.subjects || []).filter((n) => !names.has(n)).map((n) => {
-      const rec = allSubjects.find((s) => s.name === n);
-      return { id: `ticked-${n}`, name: n, department: rec ? rec.department : '', note: rec ? rec.department : 'no subject record' };
-    });
-    return [...list, ...orphans];
-  }
-  async function addSubject(i) {
-    const a = assignments[i];
-    const name = newSub.name.trim();
-    if (!name) { setAddErr('Type the new subject name first.'); return; }
-    setAddBusy(true); setAddErr('');
-    try {
-      const r = await api.post('/api/subjects', { name, department: a.department, code: newSub.code.trim(), programme: newSub.programme });
-      const sub = r.subject;
-      setExtraSubjects((xs) => [...xs, sub]);
-      setAssignments((rows) => rows.map((row, j) => (j === i && !row.subjects.includes(sub.name) ? { ...row, subjects: [...row.subjects, sub.name] } : row)));
-      setAddFor(-1); setNewSub({ name: '', code: '', programme: '' });
-      setErr('');
-      setMsg(`Subject "${sub.name}" added to ${a.department} and ticked for this class — press Save Assignments & Permissions to apply.`);
-      if (refresh) refresh();
-    } catch (ex) { setAddErr(ex.message); } finally { setAddBusy(false); }
-  }
-
-  function setRow(i, patch) { setAssignments((rows) => rows.map((r, j) => (j === i ? { ...r, ...patch } : r))); }
-  function toggleSubject(i, name) {
-    setAssignments((rows) => rows.map((r, j) => {
-      if (j !== i) return r;
-      const has = r.subjects.includes(name);
-      return { ...r, subjects: has ? r.subjects.filter((s) => s !== name) : [...r.subjects, name] };
-    }));
-  }
   async function save() {
     setMsg(''); setErr(''); setBusy(true);
     try {
-      const r = await api.put(`/api/teachers/${teacher.teacherId}`, { assignments, permissions });
+      const r = await api.put(`/api/teachers/${teacher.teacherId}`, { permissions });
       onSaved(r.teacher);
-      setMsg(`Saved — ${teacher.name} now has ${r.teacher.assignments.length} assigned class(es).`);
+      setMsg(`Permissions saved for ${teacher.name}.`);
     } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
   }
-
   return (
     <div style={{ background: 'var(--panel2, #f6f8fb)', border: '1px solid var(--line, #dde3ec)', borderRadius: 10, padding: 12, margin: '6px 0' }}>
-      <b>Assigned Classes</b>
-      <p className="muted" style={{ margin: '2px 0 8px' }}>{teacher.name} can only view, mark and manage students in these classes. No class assigned = no student access.</p>
-      {assignments.map((a, i) => (
-        <div key={i} style={{ borderTop: '1px dashed var(--line, #dde3ec)', padding: '8px 0' }}>
-          <div className="row" style={{ alignItems: 'end' }}>
-            <div><label>Department</label>
-              <select value={a.department} onChange={(e) => setRow(i, { department: e.target.value, subjects: [] })}>
-                {deptList.map((d) => <option key={d} value={d}>{d}</option>)}
-              </select></div>
-            <div><label>Session</label>
-              <select value={a.session} onChange={(e) => setRow(i, { session: e.target.value })}>
-                {sessList.map((s) => <option key={s} value={s}>{s}</option>)}
-              </select></div>
-            <div><label>Shift</label>
-              <select value={a.shift} onChange={(e) => setRow(i, { shift: e.target.value })}>
-                {academicLists(data).shifts.map((s) => <option key={s} value={s}>{s}</option>)}
-              </select></div>
-            <div style={{ flex: '0 0 auto' }}>
-              <button type="button" className="btn small red" onClick={() => setAssignments((rows) => rows.filter((_, j) => j !== i))}>Remove class</button>
-            </div>
-          </div>
-          <div style={{ marginTop: 6 }}>
-            <span className="muted">Subjects (none ticked = all subjects of this class): </span>
-            {rowSubjects(a).map((s) => (
-              <label key={s.id} style={{ display: 'inline-flex', gap: 4, alignItems: 'center', marginRight: 12, fontWeight: 400 }}>
-                <input type="checkbox" checked={a.subjects.includes(s.name)} onChange={() => toggleSubject(i, s.name)} /> {s.name}
-                {!String(s.department || '').trim() && !s.note && <span className="muted">(no department)</span>}
-                {s.note && <span className="muted">({s.note})</span>}
-                {s.active === false && <span className="muted">(inactive)</span>}
-              </label>
-            ))}
-            {rowSubjects(a).length === 0 && <span className="muted">no subjects in this department yet — add one below</span>}
-          </div>
-          <div style={{ marginTop: 6 }}>
-            {addFor === i ? (
-              <>
-                <div className="row" style={{ alignItems: 'end' }}>
-                  <div><label>New subject name</label>
-                    <input value={newSub.name} autoFocus placeholder="e.g. Computer Networks"
-                      onChange={(e) => setNewSub((v) => ({ ...v, name: e.target.value }))}
-                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addSubject(i); } }} /></div>
-                  <div><label>Code (optional)</label>
-                    <input value={newSub.code} placeholder="e.g. CS-301"
-                      onChange={(e) => setNewSub((v) => ({ ...v, code: e.target.value }))} /></div>
-                  <div><label>Programme (optional)</label>
-                    <select value={newSub.programme} onChange={(e) => setNewSub((v) => ({ ...v, programme: e.target.value }))}>
-                      <option value="">— none —</option>
-                      {programmesForDepartment(data, a.department).map((p) => <option key={p} value={p}>{p}</option>)}
-                    </select></div>
-                  <div style={{ flex: '0 0 auto', display: 'flex', gap: 6 }}>
-                    <button type="button" className="btn small" onClick={() => addSubject(i)} disabled={addBusy}>{addBusy ? 'Adding…' : `Add to ${a.department}`}</button>
-                    <button type="button" className="btn small ghost" onClick={() => { setAddFor(-1); setAddErr(''); }} disabled={addBusy}>Cancel</button>
-                  </div>
-                </div>
-                {addErr && <div className="error">{addErr}</div>}
-              </>
-            ) : (
-              <button type="button" className="btn small ghost" onClick={() => { setAddFor(i); setNewSub({ name: '', code: '', programme: '' }); setAddErr(''); }}>+ Add new subject</button>
-            )}
-          </div>
-        </div>
-      ))}
-      <button type="button" className="btn small" onClick={() => setAssignments((rows) => [...rows, { department: teacher.department || deptList[0], session: sessList[3] || sessList[0], shift: teacher.shift || 'Morning', subjects: [] }])}>+ Add a class</button>
-
-      <div style={{ marginTop: 12 }}>
-        <b>Permissions</b>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 18px', marginTop: 4 }}>
-          {Object.entries(PERMISSION_LABELS).map(([key, label]) => (
-            <label key={key} style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400 }}>
-              <input type="checkbox" checked={permissions[key] !== false} onChange={(e) => setPermissions((p) => ({ ...p, [key]: e.target.checked }))} /> {label}
-            </label>
-          ))}
-        </div>
+      <b>Permissions</b>
+      <p className="muted" style={{ margin: '2px 0 8px' }}>What {teacher.name} is allowed to do inside his/her assigned classes.</p>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 18px' }}>
+        {Object.entries(PERMISSION_LABELS).map(([key, label]) => (
+          <label key={key} style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400 }}>
+            <input type="checkbox" checked={permissions[key] !== false} onChange={(e) => setPermissions((p) => ({ ...p, [key]: e.target.checked }))} /> {label}
+          </label>
+        ))}
       </div>
-
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
-      <button type="button" className="btn amber" style={{ marginTop: 10 }} onClick={save} disabled={busy}>{busy ? 'Saving…' : 'Save Assignments & Permissions'}</button>
+      <button type="button" className="btn amber" style={{ marginTop: 10 }} onClick={save} disabled={busy}>{busy ? 'Saving…' : 'Save Permissions'}</button>
+    </div>
+  );
+}
+
+function LegacyScopeView({ teacher, goTo }) {
+  const scopes = Array.isArray(teacher.assignments) ? teacher.assignments : [];
+  return (
+    <div style={{ background: '#fff8e6', border: '1px dashed #e5c15c', borderRadius: 10, padding: 12, margin: '6px 0' }}>
+      <b>Legacy class scope (read-only)</b>
+      <p className="muted" style={{ margin: '2px 0 8px' }}>
+        Purana checkbox tareeqa — ye classes ab bhi access deti hain, kisi ki access khatam nahi hui.
+        Nayi assignment ab <b>Teaching Assignments</b> se hoti hai (Teacher → Subject → Class).
+        Har row ko wahan proper assignment me convert kar sakte hain; convert karne ke baad bhi
+        legacy scope chalta rahega jab tak Admin usay server se na hataye.
+      </p>
+      {scopes.length === 0 && <p className="muted" style={{ margin: 0 }}>No legacy class scope — this teacher's access comes from Teaching Assignments only.</p>}
+      {scopes.map((a, i) => (
+        <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '6px 0', borderTop: i ? '1px dashed var(--line, #dde3ec)' : 'none' }}>
+          <span><b>{a.department}</b> · {a.session} · {a.shift} · {Array.isArray(a.subjects) && a.subjects.length ? a.subjects.join(', ') : 'All subjects'}</span>
+          {goTo && (
+            <button type="button" className="btn small ghost"
+              onClick={() => goTo('teaching', { convertScope: { department: a.department, session: a.session, shift: a.shift, teacherId: teacher.teacherId } })}>
+              Convert to Teaching Assignment →
+            </button>
+          )}
+        </div>
+      ))}
+      {goTo && (
+        <button type="button" className="btn small" style={{ marginTop: 8 }}
+          onClick={() => goTo('teaching', { teacherId: teacher.teacherId })}>
+          Assign a subject to {teacher.name} →
+        </button>
+      )}
     </div>
   );
 }
@@ -367,7 +274,7 @@ function TeacherAccessEditor({ teacher, data, onSaved, refresh }) {
 /* Super Admin — teacher management: list, assignments + permission
    toggles, reset password, deactivate/reactivate, remove.
    (Adding a teacher is done from the Register tab, same as for teachers.) */
-function TeacherManagement({ data, refresh }) {
+function TeacherManagement({ data, refresh, goTo }) {
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [newPw, setNewPw] = useState({});
@@ -526,8 +433,8 @@ function TeacherManagement({ data, refresh }) {
 
   return (
     <div className="card">
-      <h3>Manage Teachers — {shownTeachers.length} <HelpButton guide="teachers" /></h3>
-      <p className="muted">Add a new teacher from the <b>Register</b> tab. Here you manage each teacher's <b>assigned classes</b> and <b>permissions</b>, reset passwords, reassign future work, view activity, or deactivate/reactivate accounts. Teachers are never deleted — deactivation keeps their history.</p>
+      <h3>Faculty Management — {shownTeachers.length} <HelpButton guide="teachers" /></h3>
+      <p className="muted">Teacher records, profile, permissions aur account lifecycle yahan hai. Add a new teacher from the <b>Student Register</b> tab. Subject assign karna ab <b>Teaching Assignments</b> se hota hai (Teacher → Subject → Class) — purani checkbox classes neeche read-only dikhti hain aur ab bhi access deti hain. Teachers are never deleted — deactivation keeps their history.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
       <div className="row no-print" style={{ alignItems: 'end', marginBottom: 10 }}>
@@ -649,7 +556,7 @@ function TeacherManagement({ data, refresh }) {
             </td>
             <td>
               <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <button className="btn small" onClick={() => setOpenId(openId === t.teacherId ? '' : t.teacherId)}>{openId === t.teacherId ? 'Close' : 'Classes & Permissions'}</button>
+                <button className="btn small" onClick={() => setOpenId(openId === t.teacherId ? '' : t.teacherId)}>{openId === t.teacherId ? 'Close' : 'Permissions & Legacy Scope'}</button>
                 <button className="btn small" onClick={() => startProfile(t)}>Profile</button>
                 <button className="btn small" onClick={() => startReassign(t)}>Reassign future…</button>
                 <button className="btn small" onClick={() => showActivity(t)}>Activity</button>
@@ -660,7 +567,7 @@ function TeacherManagement({ data, refresh }) {
             </td>
           </tr>
           {openId === t.teacherId && (
-            <tr><td colSpan={8}><TeacherAccessEditor teacher={t} data={data} refresh={refresh} onSaved={() => refresh()} /></td></tr>
+            <tr><td colSpan={8}><TeacherPermissionsEditor teacher={t} onSaved={() => refresh()} /><LegacyScopeView teacher={t} goTo={goTo} /></td></tr>
           )}
           </React.Fragment>))}
         </tbody></table>
@@ -1358,7 +1265,6 @@ function Settings({ onReset, msg, data, refresh }) {
       <WhatsAppAlertsCard />
       <SystemHealthCard />
       <AnnouncementCard />
-      <AcademicStructure data={data} refresh={refresh} />
       <ChangePassword />
       <AuditLog />
     </div>
@@ -1714,7 +1620,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       <Suspense fallback={<div className="card">Loading…</div>}>
       {tab === 'dashboard' && <Dashboard data={data} goTo={goTo} />}
       {tab === 'scanner' && <AdminScanner data={data} />}
-      {tab === 'teachers' && <TeacherManagement data={data} refresh={refresh} />}
+      {tab === 'teachers' && <TeacherManagement data={data} refresh={refresh} goTo={goTo} />}
       {tab === 'hods' && <HodManagement data={data} />}
       {tab === 'register' && <Register data={data} refresh={refresh} role="admin" preset={preset} />}
       {tab === 'lectures' && <LecturesView data={data} />}
@@ -1726,6 +1632,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'news' && <NewsSection isAdmin />}
       {tab === 'reports' && <ReportsCenter data={data} />}
       {tab === 'leaves' && <Leaves approverName="Super Admin" isAdmin data={data} />}
+      {tab === 'academic' && <AcademicStructure data={data} refresh={refresh} />}
       {tab === 'settings' && <Settings onReset={resetDemo} msg={msg} data={data} refresh={refresh} />}
       </Suspense>
     </div>

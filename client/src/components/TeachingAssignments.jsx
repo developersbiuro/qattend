@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { HelpButton } from './Help.jsx';
-import { api } from '../api.js';
+import { api, academicLists } from '../api.js';
 
 /* Phase 10C: Teaching Assignments. Owner's field rule (from his date
    sheet): every column is its OWN labelled field — Department,
@@ -22,8 +22,20 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
   const [search, setSearch] = useState('');
   const [cls, setCls] = useState(BLANK_CLASS);
   const [form, setForm] = useState({
-    teacherId: '', offeringId: preset?.offeringId || '',
+    teacherId: preset?.teacherId || preset?.convertScope?.teacherId || '', offeringId: preset?.offeringId || '',
     startDate: '', endDate: '', status: 'Active',
+  });
+  /* Phase 10F: "Assign Teacher & Schedule" — same class/subject/
+     teacher fields, plus day-block + period + room, saved in one
+     atomic server call (conflict = nothing created). */
+  const [mode, setMode] = useState(preset?.schedule ? 'schedule' : 'assign');
+  const today = new Date().toISOString().slice(0, 10);
+  const [sched, setSched] = useState({
+    dayBlock: 'Mon-Wed', singleDay: 'Monday', period: '',
+    room: '', lectureType: 'Theory',
+    effectiveFrom: today,
+    effectiveTo: new Date(Date.now() + 120 * 86400000).toISOString().slice(0, 10),
+    status: 'draft',
   });
 
   const teachers = useMemo(
@@ -58,6 +70,11 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
   useEffect(() => {
     if (preset?.offeringId && offerings.length) {
       applyOffering(offerings.find((o) => o.id === preset.offeringId));
+    }
+    if (preset?.convertScope) {
+      const c = preset.convertScope;
+      setCls({ department: c.department || '', programme: '', session: c.session || '', semester: '', shift: c.shift || '', groupId: '' });
+      setMsg(`Legacy scope convert kar rahe hain: ${c.department} · ${c.session} · ${c.shift}. Programme, Semester, Group aur Subject select kar ke Assign karen — legacy access waisa hi chalta rahega.`);
     }
   }, [preset?.offeringId, offerings.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -115,6 +132,58 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
         if (window.confirm(`${ex.message}\n\nAssign anyway?`)) {
           setBusy(false);
           return save(null, true);
+        }
+      } else setErr(ex.message);
+    } finally { setBusy(false); }
+    return undefined;
+  }
+
+  /* Period options from the managed templates for the chosen shift
+     (Morning Period 1-6, Evening Period 7-9). Friday rows take the
+     Friday template's times for the same period number. */
+  const templates = academicLists(data).periodTemplates || [];
+  const stdTemplate = templates.find((t) => t.shift === cls.shift && t.dayType !== 'friday')
+    || templates.find((t) => t.shift === cls.shift);
+  const friTemplate = templates.find((t) => t.shift === cls.shift && t.dayType === 'friday');
+  const periodOptions = (stdTemplate?.periods || []).slice().sort((a, b) => a.number - b.number);
+  const DAY_BLOCKS = {
+    'Mon-Wed': ['Monday', 'Tuesday', 'Wednesday'],
+    'Thu-Sat': ['Thursday', 'Friday', 'Saturday'],
+    'Mon-Fri': ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
+    single: null,
+  };
+  function scheduleRows() {
+    const days = sched.dayBlock === 'single' ? [sched.singleDay] : DAY_BLOCKS[sched.dayBlock];
+    const period = periodOptions.find((p) => String(p.number) === String(sched.period));
+    if (!days || !period) return null;
+    return days.map((day) => {
+      const src = day === 'Friday' && friTemplate
+        ? (friTemplate.periods || []).find((p) => p.number === period.number) || period
+        : period;
+      return { day, period: period.number, startTime: src.start, endTime: src.end };
+    });
+  }
+
+  async function saveSchedule(workloadOverride = false) {
+    const rows = scheduleRows();
+    if (!rows) { setErr('Period select karen — period list class ki Shift se aati hai (Morning 1-6, Evening 7-9).'); return; }
+    setBusy(true); setErr(''); setMsg('');
+    try {
+      const r = await api.post('/api/assign-and-schedule', {
+        teacherId: form.teacherId, offeringId: form.offeringId,
+        startDate: form.startDate || null, endDate: form.endDate || null,
+        workloadOverride,
+        schedule: rows, room: sched.room.trim(), lectureType: sched.lectureType,
+        effectiveFrom: sched.effectiveFrom, effectiveTo: sched.effectiveTo,
+        status: sched.status,
+      });
+      setMsg(`Ho gaya — ${r.assignment.teacherName} ko ${r.assignment.subjectLabel} assign ${r.assignmentCreated ? 'kar diya' : '(pehle se assigned tha)'} aur ${r.entries.length} timetable entr${r.entries.length === 1 ? 'y' : 'ies'} ${sched.status === 'published' ? 'publish' : 'draft'} save ho gayin (${r.entries.map((e) => `${e.day} ${e.startTime}`).join(', ')}).${sched.status === 'draft' ? ' Publish karne ke liye Timetable Builder kholen.' : ''}`);
+      await load();
+    } catch (ex) {
+      if (ex.code === 'WORKLOAD_WARNING' || /Workload warning/.test(ex.message || '')) {
+        if (window.confirm(`${ex.message}\n\nAssign anyway?`)) {
+          setBusy(false);
+          return saveSchedule(true);
         }
       } else setErr(ex.message);
     } finally { setBusy(false); }
@@ -240,10 +309,95 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
               </select>
             </div>
           </div>
+          {!editingId && (
+            <div style={{ marginTop: 14, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <b>Mode:</b>
+              <button type="button" className={`btn small ${mode === 'assign' ? '' : 'ghost'}`} onClick={() => setMode('assign')}>Sirf Assign</button>
+              <button type="button" className={`btn small ${mode === 'schedule' ? '' : 'ghost'}`} onClick={() => setMode('schedule')}>Assign &amp; Schedule (timetable bhi)</button>
+            </div>
+          )}
+          {!editingId && mode === 'schedule' && (
+            <div style={{ marginTop: 10 }}>
+              <div className="row">
+                <div>
+                  <label>Days</label>
+                  <select value={sched.dayBlock} onChange={(e) => setSched({ ...sched, dayBlock: e.target.value })}>
+                    <option value="Mon-Wed">Mon–Wed (pehle 3 din)</option>
+                    <option value="Thu-Sat">Thu–Sat (agle 3 din)</option>
+                    <option value="Mon-Fri">Mon–Fri</option>
+                    <option value="single">Ek din…</option>
+                  </select>
+                </div>
+                {sched.dayBlock === 'single' && (
+                  <div>
+                    <label>Day</label>
+                    <select value={sched.singleDay} onChange={(e) => setSched({ ...sched, singleDay: e.target.value })}>
+                      {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d) => <option key={d} value={d}>{d}</option>)}
+                    </select>
+                  </div>
+                )}
+                <div>
+                  <label>Period{cls.shift ? ` (${cls.shift})` : ''}</label>
+                  <select value={sched.period} onChange={(e) => setSched({ ...sched, period: e.target.value })} required>
+                    <option value="">Select period…</option>
+                    {periodOptions.map((p) => (
+                      <option key={p.number} value={p.number}>Period {p.number} — {p.start}–{p.end}</option>
+                    ))}
+                  </select>
+                  {cls.shift && periodOptions.length === 0 && (
+                    <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>Is shift ka period template nahi hai — Academic Setup me banayen.</div>
+                  )}
+                </div>
+                <div>
+                  <label>Room</label>
+                  <input value={sched.room} onChange={(e) => setSched({ ...sched, room: e.target.value })}
+                    placeholder="e.g. 24" list="assign-schedule-rooms" />
+                  <datalist id="assign-schedule-rooms">
+                    {(academicLists(data).rooms || []).map((r) => <option key={r.id || r.name} value={r.name} />)}
+                  </datalist>
+                </div>
+                <div>
+                  <label>Lecture Type</label>
+                  <select value={sched.lectureType} onChange={(e) => setSched({ ...sched, lectureType: e.target.value })}>
+                    <option>Theory</option>
+                    <option>Practical</option>
+                  </select>
+                </div>
+              </div>
+              <div className="row">
+                <div>
+                  <label>Timetable From</label>
+                  <input type="date" value={sched.effectiveFrom} onChange={(e) => setSched({ ...sched, effectiveFrom: e.target.value })} required />
+                </div>
+                <div>
+                  <label>Timetable To</label>
+                  <input type="date" value={sched.effectiveTo} onChange={(e) => setSched({ ...sched, effectiveTo: e.target.value })} required />
+                </div>
+                <div>
+                  <label>Timetable Status</label>
+                  <select value={sched.status} onChange={(e) => setSched({ ...sched, status: e.target.value })}>
+                    <option value="draft">Draft (students ko nahi dikhega)</option>
+                    <option value="published">Published (lectures ban jayenge)</option>
+                  </select>
+                </div>
+              </div>
+              <p className="muted" style={{ fontSize: 13 }}>
+                Friday wale din Friday timings khud lag jayengi. Teacher/class/room double-book ho to
+                kuch bhi save nahi hoga — wajah screen par aa jayegi.
+              </p>
+            </div>
+          )}
           <div style={{ marginTop: 14, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button type="submit" className="btn" disabled={busy || !form.teacherId || !form.offeringId}>
-              {editingId ? 'Save assignment' : 'Assign Teacher'}
-            </button>
+            {!editingId && mode === 'schedule' ? (
+              <button type="button" className="btn" disabled={busy || !form.teacherId || !form.offeringId || !sched.period}
+                onClick={() => saveSchedule(false)}>
+                {busy ? 'Saving…' : 'Assign Teacher & Schedule'}
+              </button>
+            ) : (
+              <button type="submit" className="btn" disabled={busy || !form.teacherId || !form.offeringId}>
+                {editingId ? 'Save assignment' : 'Assign Teacher'}
+              </button>
+            )}
             {editingId && (
               <button type="button" className="btn ghost" onClick={() => {
                 setEditingId(null);
@@ -297,6 +451,15 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
                     <td>
                       <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         <button type="button" className="btn small ghost" onClick={() => edit(a)}>Edit</button>
+                        {a.active !== false && (
+                          <button type="button" className="btn small" onClick={() => {
+                            setEditingId(null);
+                            setMode('schedule');
+                            setForm((f) => ({ ...f, teacherId: a.teacherId, offeringId: a.offeringId }));
+                            applyOffering(offerings.find((o) => o.id === a.offeringId) || a);
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}>Schedule →</button>
+                        )}
                         <button type="button" className="btn small ghost" disabled={busy} onClick={() => toggleActive(a)}>
                           {a.active === false ? 'Reactivate' : 'Deactivate'}
                         </button>

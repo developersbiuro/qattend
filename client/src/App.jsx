@@ -16,49 +16,56 @@ import { COLLEGE_BUILDING } from './assets/collegeBuilding.js';
 const KEY = 'qattend_session';
 
 /* Sidebar navigation per role. `tab` is the portal view key; `kind` presets
-   the Register form (Students vs Subjects share the Register view). */
+   the Register form (Students vs Subjects share the Register view).
+   Phase 10F: coherent grouped navigation — People / Academics /
+   Attendance / Reports for Admin/HOD; My Teaching / Students for
+   teachers; My Studies / Leave for students. Headings only; every
+   section stays visible, nothing is hidden behind a submenu. */
 const NAV = {
   admin: [
-    { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
-    { id: 'scanner', tab: 'scanner', label: 'Mark Attendance', icon: 'check' },
-    { id: 'teachers', tab: 'teachers', label: 'Teachers', icon: 'users' },
-    { id: 'hods', tab: 'hods', label: 'HODs', icon: 'key' },
-    { id: 'students', tab: 'register', kind: 'student', label: 'Register', icon: 'userPlus' },
-    { id: 'subjects', tab: 'register', kind: 'subject', label: 'Subjects', icon: 'book' },
-    { id: 'offerings', tab: 'offerings', label: 'Subject Offerings', icon: 'list' },
-    { id: 'teaching', tab: 'teaching', label: 'Teaching Assignments', icon: 'users' },
-    { id: 'lectures', tab: 'lectures', label: 'Lectures', icon: 'clock' },
-    { id: 'timetable', tab: 'timetable', label: 'Timetable', icon: 'calendar' },
-    { id: 'teacher-attendance', tab: 'teacher-attendance', label: 'Teacher Attendance', icon: 'check' },
-    { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
-    { id: 'leaves', tab: 'leaves', label: 'Leave Requests', icon: 'send' },
-    { id: 'news', tab: 'news', label: 'News', icon: 'news' },
-    { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
-    { id: 'settings', tab: 'settings', label: 'Settings', icon: 'sliders' },
+    { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home', group: 'Overview' },
+    { id: 'teachers', tab: 'teachers', label: 'Faculty Management', icon: 'users', group: 'People' },
+    { id: 'hods', tab: 'hods', label: 'HODs', icon: 'key', group: 'People' },
+    { id: 'students', tab: 'register', kind: 'student', label: 'Student Register', icon: 'userPlus', group: 'People' },
+    { id: 'academic', tab: 'academic', label: 'Academic Setup', icon: 'sliders', group: 'Academics' },
+    { id: 'subjects', tab: 'register', kind: 'subject', label: 'Subject Catalogue', icon: 'book', group: 'Academics' },
+    { id: 'offerings', tab: 'offerings', label: 'Subject Offerings', icon: 'list', group: 'Academics' },
+    { id: 'teaching', tab: 'teaching', label: 'Teaching Assignments', icon: 'users', group: 'Academics' },
+    { id: 'timetable', tab: 'timetable', label: 'Timetable Builder', icon: 'calendar', group: 'Academics' },
+    { id: 'scanner', tab: 'scanner', label: 'Mark Attendance', icon: 'check', group: 'Attendance' },
+    { id: 'lectures', tab: 'lectures', label: 'Lectures', icon: 'clock', group: 'Attendance' },
+    { id: 'teacher-attendance', tab: 'teacher-attendance', label: 'Teacher Attendance', icon: 'check', group: 'Attendance' },
+    { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr', group: 'Attendance' },
+    { id: 'leaves', tab: 'leaves', label: 'Leave Requests', icon: 'send', group: 'Attendance' },
+    { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart', group: 'Reports & More' },
+    { id: 'news', tab: 'news', label: 'News', icon: 'news', group: 'Reports & More' },
+    { id: 'settings', tab: 'settings', label: 'Settings', icon: 'sliders', group: 'Reports & More' },
   ],
   teacher: [
-    { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
-    { id: 'scanner', tab: 'scanner', label: 'Mark Attendance', icon: 'check' },
-    { id: 'register', tab: 'register', label: 'Register', icon: 'userPlus' },
-    { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr' },
-    { id: 'lectures', tab: 'lectures', label: 'My Lectures', icon: 'clock' },
-    { id: 'subjects', tab: 'subjects', label: 'My Subjects', icon: 'book' },
-    { id: 'timetable', tab: 'timetable', label: 'My Timetable', icon: 'calendar' },
-    { id: 'teacher-attendance', tab: 'teacher-attendance', label: 'My Attendance', icon: 'check' },
-    { id: 'leaves', tab: 'leaves', label: 'Leaves', icon: 'send' },
-    { id: 'news', tab: 'news', label: 'News', icon: 'news' },
-    { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart' },
-    { id: 'account', tab: 'account', label: 'My Account', icon: 'key' },
+    { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home', group: 'Overview' },
+    { id: 'lectures', tab: 'lectures', label: 'My Lectures', icon: 'clock', group: 'My Teaching' },
+    { id: 'subjects', tab: 'subjects', label: 'My Subjects', icon: 'book', group: 'My Teaching' },
+    { id: 'classes', tab: 'classes', label: 'My Classes', icon: 'users', group: 'My Teaching' },
+    { id: 'timetable', tab: 'timetable', label: 'My Timetable', icon: 'calendar', group: 'My Teaching' },
+    { id: 'scanner', tab: 'scanner', label: 'Mark Attendance', icon: 'check', group: 'My Teaching' },
+    { id: 'register', tab: 'register', label: 'Student Register', icon: 'userPlus', group: 'Students' },
+    { id: 'cards', tab: 'cards', label: 'QR Cards', icon: 'qr', group: 'Students' },
+    { id: 'leaves', tab: 'leaves', label: 'Leaves', icon: 'send', group: 'Students' },
+    { id: 'teacher-attendance', tab: 'teacher-attendance', label: 'My Attendance', icon: 'check', group: 'More' },
+    { id: 'news', tab: 'news', label: 'News', icon: 'news', group: 'More' },
+    { id: 'reports', tab: 'reports', label: 'Reports', icon: 'chart', group: 'More' },
+    { id: 'account', tab: 'account', label: 'My Account', icon: 'key', group: 'More' },
   ],
   student: [
-    { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
-    { id: 'card', tab: 'card', label: 'My QR Card', icon: 'idCard' },
-    { id: 'attendance', tab: 'attendance', label: 'My Attendance', icon: 'list' },
-    { id: 'timetable', tab: 'timetable', label: 'My Timetable', icon: 'calendar' },
-    { id: 'apply', tab: 'apply', label: 'Apply Leave', icon: 'file' },
-    { id: 'myleaves', tab: 'leaves', label: 'My Leaves', icon: 'send' },
-    { id: 'news', tab: 'news', label: 'News', icon: 'news' },
-    { id: 'profile', tab: 'profile', label: 'Profile', icon: 'key' },
+    { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home', group: 'Overview' },
+    { id: 'subjects', tab: 'subjects', label: 'My Subjects', icon: 'book', group: 'My Studies' },
+    { id: 'timetable', tab: 'timetable', label: 'My Timetable', icon: 'calendar', group: 'My Studies' },
+    { id: 'attendance', tab: 'attendance', label: 'My Attendance', icon: 'list', group: 'My Studies' },
+    { id: 'card', tab: 'card', label: 'My QR Card', icon: 'idCard', group: 'My Studies' },
+    { id: 'apply', tab: 'apply', label: 'Apply Leave', icon: 'file', group: 'Leave' },
+    { id: 'myleaves', tab: 'leaves', label: 'My Leaves', icon: 'send', group: 'Leave' },
+    { id: 'news', tab: 'news', label: 'News', icon: 'news', group: 'More' },
+    { id: 'profile', tab: 'profile', label: 'Profile', icon: 'key', group: 'More' },
   ],
 };
 
@@ -214,6 +221,8 @@ export default function App() {
       timetable: '/api/timetable', news: '/api/news', leaves: '/api/leaves',
       'teacher-attendance': '/api/teacher-attendance', settings: '/api/settings',
       lectures: '/api/lectures/mine',
+      subjects: session.type === 'student' ? '/api/offerings' : '/api/teaching-assignments/mine',
+      classes: '/api/teaching-assignments/mine',
     };
     const path = map[tab];
     if (path) api.get(path).catch(() => {});
@@ -245,13 +254,18 @@ export default function App() {
           <div className="side-logo-card"><img src={ROLLSYNC_LOGO_LIGHT} alt="RollSync — Smart University Attendance System" /></div>
         </div>
         <nav className="side-nav">
-          {items.map((item) => (
-            <button key={item.id} className={`side-item ${isActive(item) ? 'active' : ''}`}
-              onMouseEnter={() => prefetchSection(item.tab)}
-              onClick={() => goTo(item.tab, item.kind ? { kind: item.kind } : null)}>
-              <span className="side-ic">{I[item.icon](20)}</span>
-              <span>{item.label}</span>
-            </button>
+          {items.map((item, i) => (
+            <React.Fragment key={item.id}>
+              {item.group && item.group !== (items[i - 1] || {}).group && (
+                <div className="side-group">{item.group}</div>
+              )}
+              <button className={`side-item ${isActive(item) ? 'active' : ''}`}
+                onMouseEnter={() => prefetchSection(item.tab)}
+                onClick={() => goTo(item.tab, item.kind ? { kind: item.kind } : null)}>
+                <span className="side-ic">{I[item.icon](20)}</span>
+                <span>{item.label}</span>
+              </button>
+            </React.Fragment>
           ))}
         </nav>
         <div className="side-foot">

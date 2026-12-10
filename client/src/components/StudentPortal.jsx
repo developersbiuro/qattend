@@ -68,6 +68,51 @@ function Calendar({ history }) {
 
 /* Student portal — tab state lives in the app shell (sidebar navigation):
    dashboard / card / attendance / apply / leaves. */
+/* Phase 10F: Student My Subjects — the subject offerings for the
+   student's own class/group (server-scoped GET /api/offerings),
+   with the teacher(s) assigned to each. Read-only. */
+function StudentMySubjects({ student }) {
+  const [rows, setRows] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    api.get('/api/offerings')
+      .then((r) => setRows(r.offerings || []))
+      .catch((ex) => { setErr(ex.message); setRows([]); });
+  }, []);
+  return (
+    <div className="card">
+      <h3>My Subjects <HelpButton guide="studentMySubjects" /></h3>
+      <p className="muted">
+        {student.department} · {student.program} · {student.session} · {student.semester} Sem · {student.shift}
+        {student.groupName ? ` · Group ${student.groupName}` : ''} — is class ke subjects aur un ke teachers.
+      </p>
+      {err && <div className="error">{err}</div>}
+      {rows === null && <p className="muted">Loading…</p>}
+      {rows !== null && rows.length === 0 && (
+        <p className="muted">Abhi aap ki class ke subjects add nahi hue — Admin/HOD Subject Offerings me add karega to yahan nazar ayenge.</p>
+      )}
+      {rows !== null && rows.length > 0 && (
+        <div className="tbl-wrap">
+          <table>
+            <thead><tr><th>Subject</th><th>Code</th><th>Type</th><th>Teacher</th><th>Group</th></tr></thead>
+            <tbody>
+              {rows.map((o) => (
+                <tr key={o.id}>
+                  <td><b>{o.subjectName}</b></td>
+                  <td>{o.subjectCode || '—'}</td>
+                  <td>{o.subjectType || 'Theory'}</td>
+                  <td>{o.teachers && o.teachers.length ? o.teachers.map((t) => t.teacherName).join(', ') : <span className="muted">Teacher assign nahi hua</span>}</td>
+                  <td>{o.groupName ? `Group ${o.groupName}` : 'Whole class'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
   const [sum, setSum] = useState(null);
   const blankLeave = () => ({
@@ -305,6 +350,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
       )}
 
       {tab === 'news' && <NewsSection />}
+      {tab === 'subjects' && <StudentMySubjects student={sum.student} />}
       {tab === 'timetable' && <MyTimetable role="student" />}
 
       {tab === 'card' && (

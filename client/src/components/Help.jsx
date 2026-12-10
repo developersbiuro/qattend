@@ -30,16 +30,17 @@ export const GUIDES = {
     notes: ['Student delete nahi hota — sirf Deactivate hota hai, history mehfooz rehti hai.', 'QR card College Roll se banta hai, is liye roll ghalat na likhen.'],
   },
   teachers: {
-    title: 'Teachers Guide',
-    about: 'Teacher accounts, unki classes (checkbox scope) aur permissions yahan manage hote hain.',
+    title: 'Faculty Management Guide',
+    about: 'Teacher records, profile, permissions aur account lifecycle yahan hai. Subject assign karna Teaching Assignments se hota hai — ye screen sirf faculty records ke liye hai.',
     steps: [
-      'Add Teacher: name, Teacher ID, home department, shift aur temporary password den. Teacher pehli login par password change karega.',
-      'Classes & Permissions me teacher ki classes tick karen aur subjects select karen.',
-      'Department memberships add karen — Teaching Assignment sirf usi department ki ho sakti hai jis ka teacher member ho.',
-      'Permissions toggles (Register students, Approve leaves, Reports waghera) on/off karen.',
+      'Add Teacher: Student Register tab se name, Teacher ID, home department, shift aur temporary password den. Teacher pehli login par password change karega.',
+      'Profile me employee ID, email, phone, designation aur department memberships set karen — Teaching Assignment sirf usi department ki ho sakti hai jis ka teacher member ho.',
+      'Permissions & Legacy Scope me permission toggles (Register students, Approve leaves, Reports waghera) on/off karen.',
+      'Purani checkbox classes wahan read-only dikhti hain — woh ab bhi access deti hain. "Convert to Teaching Assignment" se har row ko proper assignment me badal sakte hain.',
+      'Subject lagana ho to "Assign a subject" dabayen ya Teaching Assignments section kholen (Teacher → Subject → Class).',
       'Password bhool jaye to Reset karen — purani sessions khatam ho jayengi.',
     ],
-    notes: ['Teacher delete nahi hota, Deactivate hota hai.', 'Naya tareeqa Teaching Assignments hai — dono saath chalte hain, kisi ki access khatam nahi hoti.'],
+    notes: ['Teacher delete nahi hota, Deactivate hota hai — history mehfooz rehti hai.', 'Legacy scope aur Teaching Assignments dono saath chalte hain, kisi ki access khatam nahi hoti.'],
   },
   hods: {
     title: 'HODs Guide',
@@ -60,6 +61,7 @@ export const GUIDES = {
       'Subject select karen. Subject list me na ho to "+ Add new subject" se wahin add kar len, page change nahi hoga.',
       'Academic year aur dates (optional) de kar Add offering karen. Class selected rehti hai, agla subject foran add karen.',
       'Teacher lagane ke liye offering ke samne "Assign Teacher →" dabayen — form bhara hua khulega.',
+      '"Assign & Schedule →" se teacher assign aur timetable entry ek hi flow me ban jati hai (din, period, room select kar ke).',
     ],
     notes: ['Wahi subject + wahi class + overlapping dates dobara add nahi hoga (duplicate rok).', 'Dusre department ka subject is class ko nahi lag sakta.'],
   },
@@ -71,9 +73,10 @@ export const GUIDES = {
       'Subject select karen (sirf us class ke offered subjects dikhenge).',
       'Teacher select karen. Teacher us department ka member hona chahiye.',
       'Dates optional hain. Assign Teacher dabayen — bas.',
-      'Neeche list me har assignment ke saare fields alag columns me dikhte hain; Edit / Deactivate wahin se hota hai.',
+      'Timetable bhi saath lagana ho to Mode me "Assign & Schedule" select karen: Days (Mon–Wed / Thu–Sat / ek din), Period, Room, dates aur Draft/Published select kar ke "Assign Teacher & Schedule" dabayen.',
+      'Neeche list me har assignment ke saare fields alag columns me dikhte hain; Edit / Schedule / Deactivate wahin se hota hai.',
     ],
-    notes: ['Ek teacher par bohat zyada assignments hon to system warning dega — confirm kar ke phir bhi assign ho sakta hai.', 'Purani checkbox classes bhi saath chalti hain; assignment un ke ilawa extra access deta hai.'],
+    notes: ['Ek teacher par bohat zyada assignments hon to system warning dega — confirm kar ke phir bhi assign ho sakta hai.', 'Purani checkbox classes bhi saath chalti hain; assignment un ke ilawa extra access deta hai.', 'Assign & Schedule me teacher/class/room double-book ho to kuch bhi save nahi hota — pehle conflict theek karen.'],
   },
   timetable: {
     title: 'Timetable Builder Guide',
@@ -185,7 +188,7 @@ export const GUIDES = {
     notes: ['Teachers/Staff wali news students ko alert nahi bhejti.', 'Urdu text jaisa likhenge waisa hi dikhega.'],
   },
   academic: {
-    title: 'Academic Structure Guide',
+    title: 'Academic Setup Guide',
     about: 'Departments, Programmes, Sessions, Semesters, Shifts, Groups, Rooms, Period Templates aur Subjects — sab records yahan manage hote hain.',
     steps: [
       'Har tab me record add/edit karen. Programme hamesha apne Department ke neeche banta hai.',
@@ -267,6 +270,26 @@ export const GUIDES = {
       'Pending application wapas bhi le sakte hain (Withdraw).',
     ],
     notes: ['Wahi dates dobara apply nahi hoti jab tak pehli Pending/Approved hai.', 'Approved leave attendance percentage ko nuqsan nahi deti.'],
+  },
+  myClasses: {
+    title: 'My Classes Guide',
+    about: 'Har woh class jo aap parhate hain — exact scope (Department, Programme, Session, Semester, Shift, Group), subjects aur students ki tadaad.',
+    steps: [
+      'Har class ke neeche us ke subjects aur active students ki tadaad dikhti hai.',
+      '"Legacy scope" chip wali class purane checkbox tareeqay se assign hai — woh bhi poori access deti hai.',
+      'Koi class missing lage to Admin/HOD se Teaching Assignment karwayen.',
+    ],
+    notes: ['Sirf aap ki apni classes dikhti hain.'],
+  },
+  studentMySubjects: {
+    title: 'My Subjects Guide',
+    about: 'Aap ki class ke subjects aur un ke teachers — jo subjects Admin/HOD ne aap ki class ko offer kiye hain.',
+    steps: [
+      'Har subject ke samne code, type (Theory/Practical) aur teacher ka naam hai.',
+      'Group wala subject sirf usi group ko dikhta hai; "Whole class" sab ke liye hai.',
+      'Subject missing ho ya teacher assign na ho to apne teacher/HOD ko batayen.',
+    ],
+    notes: ['Attendance har subject ki My Attendance me alag dikhti hai.', 'Schedule My Timetable me hai.'],
   },
   account: {
     title: 'My Account Guide',

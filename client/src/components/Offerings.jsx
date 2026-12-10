@@ -361,8 +361,11 @@ export function OfferingsSection({ data, refresh, goTo }) {
                           <button type="button" className="btn small ghost" disabled={busy} onClick={() => toggleActive(o)}>
                             {o.active === false ? 'Reactivate' : 'Deactivate'}
                           </button>
-                          <button type="button" className="btn small" onClick={() => goTo && goTo('teaching', { offeringId: o.id })}>
+                          <button type="button" className="btn small ghost" onClick={() => goTo && goTo('teaching', { offeringId: o.id })}>
                             Assign Teacher →
+                          </button>
+                          <button type="button" className="btn small" onClick={() => goTo && goTo('teaching', { offeringId: o.id, schedule: true })}>
+                            Assign &amp; Schedule →
                           </button>
                         </span>
                       </td>

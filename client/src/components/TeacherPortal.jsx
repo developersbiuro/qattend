@@ -2114,7 +2114,7 @@ export function MySubjects({ teacher, data }) {
       <p className="muted">The subjects assigned to you, grouped by class. Lecture counts and recent lectures come from your own lectures.</p>
       {err && <div className="error">{err}</div>}
       {lectures === null && <p className="muted">Loading…</p>}
-      {lectures !== null && !hasAny && <p className="muted">No subjects are assigned to you yet — the Super Admin assigns subjects in Teaching Assignments, Teachers → Classes &amp; Permissions, or on the subject itself.</p>}
+      {lectures !== null && !hasAny && <p className="muted">No subjects are assigned to you yet — the Super Admin assigns subjects in Teaching Assignments or on the subject itself.</p>}
       {lectures !== null && groupList.map((g, gi) => (
         <div key={gi} style={{ borderTop: gi ? '1px dashed var(--line, #dde3ec)' : 'none', padding: '10px 0' }}>
           <b>{g.department}</b>{g.programme ? <span className="muted"> • {g.programme}</span> : null}{g.session ? <span className="muted"> • {g.session}</span> : null}{g.semester ? <span className="muted"> • {g.semester} Sem</span> : null}{g.shift ? <span className="muted"> • {g.shift}</span> : null}{g.groupName ? <span className="muted"> • Group {g.groupName}</span> : null}
@@ -2138,6 +2138,70 @@ export function MySubjects({ teacher, data }) {
               </div>
             );
           })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* Phase 10F: My Classes — every class this teacher teaches, grouped
+   by exact class scope: teaching assignments (subject + programme /
+   semester / group) plus legacy checkbox scopes (labelled). Student
+   counts come from the teacher-scoped bootstrap students. */
+export function MyClasses({ teacher, data }) {
+  const [teaching, setTeaching] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    api.get('/api/teaching-assignments/mine')
+      .then((r) => setTeaching(r.assignments || []))
+      .catch((ex) => { setErr(ex.message); setTeaching([]); });
+  }, []);
+  const students = data.students || [];
+  const countStudents = (scope) => students.filter((s) => s.active !== false
+    && s.department === scope.department
+    && (!scope.programme || s.program === scope.programme)
+    && (!scope.session || s.session === scope.session)
+    && (!scope.semester || s.semester === scope.semester)
+    && (!scope.shift || s.shift === scope.shift)
+    && (!scope.groupId || s.groupId === scope.groupId)).length;
+  const classes = new Map();
+  const addClass = (scope, subjectLabel, legacy) => {
+    const key = [scope.department, scope.programme || '', scope.session || '', scope.semester || '', scope.shift || '', scope.groupId || ''].join('|');
+    if (!classes.has(key)) classes.set(key, { ...scope, subjects: [], legacy: false });
+    const c = classes.get(key);
+    if (legacy) c.legacy = true;
+    if (subjectLabel && !c.subjects.includes(subjectLabel)) c.subjects.push(subjectLabel);
+  };
+  (teaching || []).forEach((a) => addClass(a, a.subjectLabel, false));
+  (teacher.assignments || []).forEach((a) => {
+    const names = Array.isArray(a.subjects) && a.subjects.length ? a.subjects : ['All subjects'];
+    names.forEach((n) => addClass(a, n, true));
+  });
+  const list = [...classes.values()].sort((a, b) =>
+    String(a.department).localeCompare(String(b.department))
+    || String(a.programme || '').localeCompare(String(b.programme || ''))
+    || String(a.session || '').localeCompare(String(b.session || '')));
+  return (
+    <div className="card">
+      <h3>My Classes <HelpButton guide="myClasses" /></h3>
+      <p className="muted">Har woh class jo aap parhate hain — exact scope, subjects aur students ki tadaad ke saath.</p>
+      {err && <div className="error">{err}</div>}
+      {teaching === null && <p className="muted">Loading…</p>}
+      {teaching !== null && list.length === 0 && (
+        <p className="muted">Abhi koi class assign nahi hai — Admin/HOD Teaching Assignments se assign karega to yahan nazar aayegi.</p>
+      )}
+      {list.map((c, i) => (
+        <div key={i} style={{ borderTop: i ? '1px dashed var(--line, #dde3ec)' : 'none', padding: '10px 0' }}>
+          <b>{c.department}</b>
+          {c.programme ? <span className="muted"> • {c.programme}</span> : null}
+          {c.session ? <span className="muted"> • {c.session}</span> : null}
+          {c.semester ? <span className="muted"> • {c.semester} Sem</span> : null}
+          {c.shift ? <span className="muted"> • {c.shift}</span> : null}
+          {c.groupName ? <span className="muted"> • Group {c.groupName}</span> : null}
+          {c.legacy && <span className="chip warn" style={{ marginLeft: 8 }}>Legacy scope</span>}
+          <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+            {countStudents(c)} student(s) · Subjects: {c.subjects.join(', ') || '—'}
+          </div>
         </div>
       ))}
     </div>
@@ -2174,6 +2238,7 @@ export default function TeacherPortal({ teacher, data, refresh, tab = 'dashboard
       {tab === 'scanner' && <Scanner data={data} teacher={teacher} />}
       {tab === 'lectures' && <LecturesView teacher={teacher} data={data} />}
       {tab === 'subjects' && <MySubjects teacher={teacher} data={data} />}
+      {tab === 'classes' && <MyClasses teacher={teacher} data={data} />}
       {tab === 'timetable' && <MyTimetable role="teacher" />}
       {tab === 'teacher-attendance' && <MyTeacherAttendance />}
       {tab === 'news' && <NewsSection />}

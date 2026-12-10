@@ -2554,7 +2554,7 @@ function groupsDisjoint(a, b) {
   if (ra && rb) return ra[1] < rb[0] || rb[1] < ra[0];
   return true;
 }
-async function validateTimetable(b, selfId) {
+async function validateTimetable(b, selfId, opts = {}) {
   const entry = {
     department: String(b.department || '').trim(),
     programme: String(b.programme || b.program || '').trim(),
@@ -2691,12 +2691,19 @@ async function validateTimetable(b, selfId) {
      working (dual operation) but carry a warning. */
   let warning = null;
   if (entry.offeringId && !entry.teachingAssignmentId) {
-    const all = await records.listTeachingAssignments();
-    const match = all.find((a) => a.active !== false && a.teacherId === entry.teacherId && a.offeringId === entry.offeringId);
-    if (!match) {
-      return { status: 400, error: `No active teaching assignment: ${entry.teacherName} is not assigned to teach this subject to this class. Assign the teacher first (Teaching Assignments), then schedule.` };
+    /* Phase 10F assign-and-schedule pre-validates entries before the
+       assignment record exists; the caller guarantees it creates that
+       exact assignment in the same request, so the lookup is skipped
+       only for that teacher + offering pair. */
+    const pending = opts.pendingAssignment;
+    if (!(pending && pending.teacherId === entry.teacherId && pending.offeringId === entry.offeringId)) {
+      const all = await records.listTeachingAssignments();
+      const match = all.find((a) => a.active !== false && a.teacherId === entry.teacherId && a.offeringId === entry.offeringId);
+      if (!match) {
+        return { status: 400, error: `No active teaching assignment: ${entry.teacherName} is not assigned to teach this subject to this class. Assign the teacher first (Teaching Assignments), then schedule.` };
+      }
+      entry.teachingAssignmentId = match.id;
     }
-    entry.teachingAssignmentId = match.id;
   }
   if (!entry.offeringId) {
     warning = 'Legacy entry: no subject offering linked. Link an offering so the teaching assignment is verified.';
@@ -5331,11 +5338,14 @@ const offeringClassLabel = (o) => [
   o.groupName ? `Group ${o.groupName}` : '',
 ].filter(Boolean).join(' · ');
 
-function offeringView(o) {
+function offeringView(o, teachersByOffering = null) {
   const sub = (db().subjects || []).find((x) => x.id === o.subjectId) || null;
   const grp = o.groupId ? academicList('groups').find((g) => g.id === o.groupId) : null;
   return {
     ...o,
+    /* Phase 10F: who teaches this offering (active teaching
+       assignments) — powers Student My Subjects. Names only. */
+    teachers: teachersByOffering ? (teachersByOffering.get(o.id) || []) : [],
     subjectName: sub ? sub.name : (o.subjectName || ''),
     subjectCode: sub ? (sub.code || '') : (o.subjectCode || ''),
     subjectType: sub ? (sub.subjectType || 'Theory') : (o.subjectType || 'Theory'),
@@ -5511,7 +5521,14 @@ app.get('/api/offerings', ah(async (req, res) => {
   }
   list.sort((a, b2) => offeringClassLabel(a).localeCompare(offeringClassLabel(b2))
     || String(a.subjectName).localeCompare(String(b2.subjectName)));
-  res.json({ ok: true, offerings: list.map(offeringView) });
+  const teachersByOffering = new Map();
+  for (const a of await records.listTeachingAssignments()) {
+    if (a.active === false) continue;
+    if (!teachersByOffering.has(a.offeringId)) teachersByOffering.set(a.offeringId, []);
+    const teacher = (db().teachers || []).find((t) => t.teacherId === a.teacherId);
+    teachersByOffering.get(a.offeringId).push({ teacherId: a.teacherId, teacherName: teacher ? teacher.name : (a.teacherName || '') });
+  }
+  res.json({ ok: true, offerings: list.map((o) => offeringView(o, teachersByOffering)) });
 }));
 
 /* Migration dry-run (DP-6 direction): what WOULD be derived from the
@@ -5699,7 +5716,7 @@ async function teachingAssignmentFields(b, base) {
   }
   const memberships = [...new Set([teacher.department, ...(teacher.departmentMemberships || [])].filter(Boolean))];
   if (!memberships.some((d) => d.toLowerCase() === String(offering.department).toLowerCase())) {
-    return { error: `${teacher.name} is not a member of the ${offering.department} department (memberships: ${memberships.join(', ') || 'none'}) — add the department membership in Teachers first, or choose another teacher.` };
+    return { error: `${teacher.name} is not a member of the ${offering.department} department (memberships: ${memberships.join(', ') || 'none'}) — add the department membership in Faculty Management first, or choose another teacher.` };
   }
   const startDate = b.startDate !== undefined ? (String(b.startDate ?? '').trim() || null) : (cur.startDate || null);
   const endDate = b.endDate !== undefined ? (String(b.endDate ?? '').trim() || null) : (cur.endDate || null);
@@ -5811,6 +5828,134 @@ app.post('/api/teaching-assignments', ah(async (req, res) => {
   });
   store.persist();
   res.json({ ok: true, assignment: teachingAssignmentView(assignment), workload });
+}));
+
+/* Phase 10F: "Assign Teacher & Schedule" — one flow that assigns a
+   teacher to a subject offering AND places the lecture(s) in the
+   timetable (day-block + period + room). Atomic in effect: every
+   timetable entry is validated (10C/10D rules — teacher/class/room
+   conflicts, assignment dates, cascade) BEFORE anything is created,
+   so a conflict creates neither the assignment nor any entry. An
+   existing active assignment for the same teacher + offering is
+   reused, never duplicated. */
+app.post('/api/assign-and-schedule', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const b = req.body || {};
+  const schedule = Array.isArray(b.schedule) ? b.schedule : [];
+  if (!schedule.length) {
+    return res.status(400).json({ ok: false, error: 'Choose at least one day and period to schedule (e.g. Mon–Wed, Period 7).' });
+  }
+  if (schedule.length > 14) {
+    return res.status(400).json({ ok: false, error: 'Too many schedule rows in one request (max 14).' });
+  }
+  const parsed = await teachingAssignmentFields({
+    teacherId: b.teacherId, offeringId: b.offeringId,
+    startDate: b.startDate, endDate: b.endDate, status: 'Active',
+  }, null);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const f = parsed.fields;
+  const existing = await teachingAssignmentDuplicate(f, null);
+  let workload = null;
+  if (!existing) {
+    workload = await teachingWorkload(f, null);
+    if (workload.warning && b.workloadOverride !== true) {
+      return res.status(409).json({
+        ok: false, code: 'WORKLOAD_WARNING', workload,
+        error: `Workload warning: this would give ${f.teacherName} ${workload.count} active teaching assignments (warning level ${workload.threshold}). Confirm to assign anyway — the override is audit-logged.`,
+      });
+    }
+  }
+  const status = String(b.status || 'draft').trim().toLowerCase();
+  if (!['draft', 'published'].includes(status)) {
+    return res.status(400).json({ ok: false, error: 'Status must be draft or published.' });
+  }
+  /* Pre-validate every entry before creating anything. */
+  const validated = [];
+  for (const row of schedule) {
+    const v = await validateTimetable({
+      department: f.department, programme: f.programme, session: f.session,
+      semester: f.semester, shift: f.shift, subject: f.subjectName,
+      subjectId: f.subjectId, subjectCode: f.subjectCode,
+      teacherId: f.teacherId, day: row && row.day,
+      period: row && row.period, startTime: row && row.startTime, endTime: row && row.endTime,
+      room: b.room, groupId: f.groupId, offeringId: f.offeringId,
+      teachingAssignmentId: existing ? existing.id : null,
+      lectureType: b.lectureType || (f.subjectType === 'Practical' ? 'Practical' : 'Theory'),
+      effectiveFrom: b.effectiveFrom, effectiveTo: b.effectiveTo, status,
+    }, null, existing ? {} : { pendingAssignment: { teacherId: f.teacherId, offeringId: f.offeringId } });
+    if (v.error) return res.status(v.status).json({ ok: false, error: v.error });
+    validated.push(v.entry);
+  }
+  /* Rows inside the same request must not clash with each other. */
+  for (let i = 0; i < validated.length; i++) {
+    for (let j = i + 1; j < validated.length; j++) {
+      const x = validated[i]; const y = validated[j];
+      if (x.day === y.day && x.startTime < y.endTime && y.startTime < x.endTime) {
+        return res.status(409).json({ ok: false, error: `Schedule conflict inside this request — two rows overlap on ${x.day} (${x.startTime}–${x.endTime} and ${y.startTime}–${y.endTime}).` });
+      }
+    }
+  }
+  /* All valid: create/reuse the assignment, then the entries. */
+  let assignment = existing;
+  let assignmentCreated = false;
+  if (!assignment) {
+    if (!db().counters) db().counters = {};
+    db().counters.teachingAssignment = (db().counters.teachingAssignment || 0) + 1;
+    const now = new Date().toISOString();
+    const doc = {
+      id: `TA-${db().counters.teachingAssignment}`, ...f,
+      workloadWarning: !!(workload && workload.warning),
+      workloadOverride: !!(workload && workload.warning && b.workloadOverride === true),
+      createdAt: now, updatedAt: now, createdBy: req.actor.id, createdByName: req.actor.name,
+    };
+    const created = await records.createTeachingAssignment(doc);
+    if (!created.created) {
+      assignment = await teachingAssignmentDuplicate(f, null);
+      if (!assignment) return res.status(409).json(teachingDuplicateError(f));
+    } else {
+      assignment = created.assignment;
+      assignmentCreated = true;
+      await addAudit({
+        type: 'teaching-assignment-create', ...auditActor(req),
+        reason: `Teaching assignment created (Assign & Schedule): ${doc.teacherName} (${doc.teacherId}) → ${doc.subjectName}${doc.subjectCode ? ` (${doc.subjectCode})` : ''} — ${offeringClassLabel(doc)}${workload && workload.warning ? `; workload warning overridden (${workload.count} active assignments, warning level ${workload.threshold})` : ''}`,
+      });
+    }
+  }
+  if (!db().counters) db().counters = {};
+  const entries = [];
+  for (const vEntry of validated) {
+    db().counters.timetable = (db().counters.timetable || 0) + 1;
+    const entry = {
+      id: `TT-${db().counters.timetable}`, ...vEntry,
+      teachingAssignmentId: assignment.id,
+      status, revision: 1, revisions: [],
+      publishedAt: status === 'published' ? new Date().toISOString() : null,
+      publishedBy: status === 'published' ? (req.actor.name || req.actor.id) : null,
+      active: true, createdAt: new Date().toISOString(),
+    };
+    timetableList().push(entry);
+    entries.push(entry);
+    await addAudit({
+      type: 'timetable-create', ...auditActor(req),
+      reason: `Timetable entry created (Assign & Schedule): ${entry.subject} — ${entry.department} / ${entry.programme} / ${entry.session} / ${entry.semester} / ${entry.shift}, ${entry.day} ${entry.startTime}–${entry.endTime}${entry.room ? `, Room ${entry.room}` : ''}, teacher ${entry.teacherName} (${entry.teacherId}), ${entry.effectiveFrom} → ${entry.effectiveTo}, ${status}`,
+    });
+  }
+  await addAudit({
+    type: 'assign-and-schedule', ...auditActor(req),
+    reason: `Assign & Schedule: ${f.teacherName} (${f.teacherId}) → ${f.subjectName} — ${offeringClassLabel(f)}; ${assignmentCreated ? 'assignment created' : 'existing assignment reused'}; ${entries.length} timetable entr${entries.length === 1 ? 'y' : 'ies'} (${entries.map((e) => `${e.day} ${e.startTime}`).join(', ')}), ${status}`,
+  });
+  store.persist();
+  const generation = { created: 0, updated: 0, removed: 0 };
+  for (const entry of entries) {
+    const g = await runGeneration(req, entry);
+    generation.created += g.created || 0;
+    generation.updated += g.updated || 0;
+    generation.removed += g.removed || 0;
+  }
+  res.json({
+    ok: true, assignment: teachingAssignmentView(assignment), assignmentCreated,
+    entries, generation, workload,
+  });
 }));
 
 app.put('/api/teaching-assignments/:id', ah(async (req, res) => {
