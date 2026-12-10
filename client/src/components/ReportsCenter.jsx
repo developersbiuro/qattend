@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HelpButton } from './Help.jsx';
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists } from '../api.js';
 
 /* ------------------------------------------------------------------ */
@@ -254,7 +255,7 @@ export default function ReportsCenter({ data }) {
     <div className="reports-center">
       <div className="rc-head">
         <div>
-          <h2>Reports Center</h2>
+          <h2>Reports Center <HelpButton guide="reports" /></h2>
           <p>Attendance % = ({lateCounts ? 'Present + Late' : 'Present only — Late does not count as attended'}) ÷ Eligible Lectures. {leaveExcluded ? 'Approved leave is excluded from eligible lectures' : 'Approved-leave lectures count in eligible lectures (policy setting)'}; pending / rejected leave has no effect.</p>
         </div>
       </div>

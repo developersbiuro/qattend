@@ -9,7 +9,7 @@
  * restarts. Any Mongo failure falls back to in-memory mode automatically.
  */
 
-const { buildSeed, seedAcademic, seedPeriodTemplates, inferProgrammeDepartment } = require('./seed');
+const { buildSeed, seedAcademic, seedPeriodTemplates, PERIOD_TEMPLATE_SEEDS, inferProgrammeDepartment } = require('./seed');
 const { isHashed, hashPassword } = require('./passwords');
 const sessions = require('./sessions');
 const throttle = require('./throttle');
@@ -278,6 +278,42 @@ function migrate(data) {
       data.counters.academic = seeded.counter;
     }
     data.migrations.periodTemplatesV10A = new Date().toISOString();
+    changed = true;
+  }
+  /* Phase 10C owner rule: Morning = 6 lectures, Evening = 3. One-time
+     alignment: untouched seeded Evening templates (still carrying the
+     old 4-period seed) move to the standard 3 lectures, and the
+     Morning templates are added when none exist. Admin-edited
+     templates are never overwritten. Period-10 demo/extra timetable
+     entries are untouched — they remain scheduled lectures. */
+  if (!data.migrations.periodTemplatesV10C) {
+    if (data.academic && Array.isArray(data.academic.periodTemplates)) {
+      const oldEvening = {
+        'Evening — Mon to Thu': [[7, '13:30', '14:20'], [8, '14:20', '15:10'], [9, '15:10', '16:00'], [10, '16:00', '16:50']],
+        'Evening — Friday': [[7, '13:20', '14:00'], [8, '14:00', '14:40'], [9, '14:40', '15:20'], [10, '15:20', '16:00']],
+      };
+      data.academic.periodTemplates.forEach((t) => {
+        const old = oldEvening[t.name];
+        if (!old) return;
+        const cur = (t.periods || []).map((x) => [x.number, x.start, x.end]);
+        if (JSON.stringify(cur) === JSON.stringify(old)) {
+          const seed = PERIOD_TEMPLATE_SEEDS.find((x) => x.name === t.name);
+          if (seed) t.periods = seed.periods.map((x) => ({ ...x }));
+        }
+      });
+      if (!data.counters) data.counters = {};
+      PERIOD_TEMPLATE_SEEDS.filter((seed) => seed.shift === 'Morning').forEach((seed) => {
+        const exists = data.academic.periodTemplates.some((t) => t.shift === 'Morning' && t.dayType === seed.dayType);
+        if (!exists) {
+          data.academic.periodTemplates.push({
+            id: `TPL-${++data.counters.academic}`, name: seed.name,
+            dayType: seed.dayType, shift: seed.shift,
+            periods: seed.periods.map((x) => ({ ...x })), active: true,
+          });
+        }
+      });
+    }
+    data.migrations.periodTemplatesV10C = new Date().toISOString();
     changed = true;
   }
   return changed;

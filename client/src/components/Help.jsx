@@ -1,0 +1,277 @@
+import React, { useState } from 'react';
+
+/* Phase 10C owner rule: "hr section k liye guide b honi cahiye, help
+   ka button us section k mutabiq" — every section carries its own
+   ? Help button opening THAT section's guide. Central registry:
+   edit guide text here only. Content describes real behaviour. */
+
+export const GUIDES = {
+  dashboard: {
+    title: 'Dashboard Guide',
+    about: 'Poori college attendance ka summary — class-wise, subject-wise aur teacher-wise. Numbers real records se aate hain, koi fake data nahi.',
+    steps: [
+      'Upar wale cards me total students, teachers, subjects aur aaj ki attendance dekhen.',
+      'Class-wise Attendance me kisi class par click karen — us class ke subjects khul jayenge.',
+      'Teacher-wise view ke liye toggle use karen — har teacher ke subject × class rows milenge.',
+      'Percentage = (Present + Late) ÷ Eligible lectures. Exactly 75% defaulter NAHI hota, 75% se kam defaulter hai.',
+    ],
+    notes: ['Teacher ko sirf apni assigned classes dikhti hain.', 'Scheduled (na hone wale) lectures percentage me count nahi hote.'],
+  },
+  register: {
+    title: 'Register Students / Subjects Guide',
+    about: 'Yahan naye students aur subjects add hote hain. Har field apni jagah — Department, Programme, Session, Semester, Shift, Group alag alag select karen.',
+    steps: [
+      'Student ke liye: Name, College Roll, GC Roll, Phone likhen.',
+      'Phir Department → Programme → Session → Semester → Shift → Group select karen (Programme department ke hisaab se khud filter hota hai).',
+      'Save karen. College Roll duplicate hoga to system rok dega.',
+      'Bohat saare students hon to CSV Import use karen — pehle preview dikhega, phir confirm karen.',
+      'Subject ke liye Subjects tab me name + code + department den; "+ Add new subject" dusri screens se bhi milta hai.',
+    ],
+    notes: ['Student delete nahi hota — sirf Deactivate hota hai, history mehfooz rehti hai.', 'QR card College Roll se banta hai, is liye roll ghalat na likhen.'],
+  },
+  teachers: {
+    title: 'Teachers Guide',
+    about: 'Teacher accounts, unki classes (checkbox scope) aur permissions yahan manage hote hain.',
+    steps: [
+      'Add Teacher: name, Teacher ID, home department, shift aur temporary password den. Teacher pehli login par password change karega.',
+      'Classes & Permissions me teacher ki classes tick karen aur subjects select karen.',
+      'Department memberships add karen — Teaching Assignment sirf usi department ki ho sakti hai jis ka teacher member ho.',
+      'Permissions toggles (Register students, Approve leaves, Reports waghera) on/off karen.',
+      'Password bhool jaye to Reset karen — purani sessions khatam ho jayengi.',
+    ],
+    notes: ['Teacher delete nahi hota, Deactivate hota hai.', 'Naya tareeqa Teaching Assignments hai — dono saath chalte hain, kisi ki access khatam nahi hoti.'],
+  },
+  hods: {
+    title: 'HODs Guide',
+    about: 'HOD accounts sirf Super Admin banata hai. HOD ko full admin powers hain, lekin woh dusre HOD ya Super Admin ko manage nahi kar sakta.',
+    steps: [
+      'Add HOD: name, login ID, department aur temporary password den.',
+      'HOD pehli login par password lazmi change karega.',
+      'HOD password bhool jaye to woh request bhejega — yahan Password Reset Requests me Approve karen, one-time code HOD ko den.',
+      'Zaroorat paray to HOD ko Deactivate karen — uski sessions foran khatam ho jayengi.',
+    ],
+    notes: ['Code sirf ek dafa dikhta hai aur 30 minute me expire ho jata hai.', 'Bina Super Admin approval ke HOD password reset nahi hota.'],
+  },
+  offerings: {
+    title: 'Subject Offerings Guide',
+    about: 'Offering matlab: ek subject, ek exact class ke liye — Department, Programme, Session, Semester, Shift, Group. Wahi subject dusre semester/batch me bhi add ho sakta hai (aagey-peeche rule).',
+    steps: [
+      'Department → Programme → Session → Semester → Shift → Group select karen.',
+      'Subject select karen. Subject list me na ho to "+ Add new subject" se wahin add kar len, page change nahi hoga.',
+      'Academic year aur dates (optional) de kar Add offering karen. Class selected rehti hai, agla subject foran add karen.',
+      'Teacher lagane ke liye offering ke samne "Assign Teacher →" dabayen — form bhara hua khulega.',
+    ],
+    notes: ['Wahi subject + wahi class + overlapping dates dobara add nahi hoga (duplicate rok).', 'Dusre department ka subject is class ko nahi lag sakta.'],
+  },
+  teaching: {
+    title: 'Teaching Assignments Guide',
+    about: 'Teacher ko subject assign karna — date sheet wale fields: Department, Programme, Session, Semester, Shift, Group, Subject, Teacher. Har field alag hai.',
+    steps: [
+      'Department select karen, phir Programme, Session, Semester, Shift aur Group — har step par options kam hoti jayengi.',
+      'Subject select karen (sirf us class ke offered subjects dikhenge).',
+      'Teacher select karen. Teacher us department ka member hona chahiye.',
+      'Dates optional hain. Assign Teacher dabayen — bas.',
+      'Neeche list me har assignment ke saare fields alag columns me dikhte hain; Edit / Deactivate wahin se hota hai.',
+    ],
+    notes: ['Ek teacher par bohat zyada assignments hon to system warning dega — confirm kar ke phir bhi assign ho sakta hai.', 'Purani checkbox classes bhi saath chalti hain; assignment un ke ilawa extra access deta hai.'],
+  },
+  timetable: {
+    title: 'Timetable Guide',
+    about: 'Weekly schedule. Entry save karte hi agle 30 din ke lectures khud ban jate hain (Scheduled). Morning me 6 lectures, Evening me 3 lectures.',
+    steps: [
+      'Department → Programme → Session → Semester → Shift → Group select karen.',
+      'Subject aur Teacher select karen.',
+      'Days: Evening pattern ke liye "Mon–Wed" ya "Thu–Sat" quick button dabayen — subject ek dafa add hoga, teeno din ke entries ban jayenge.',
+      'Period select karen (Morning Period 1–6, Evening Period 7–9) — time khud aa jayega. Friday par Friday timings khud lagti hain.',
+      'Room likhen aur Save karen. Teacher/class/room double-book ho to system rok dega.',
+    ],
+    notes: ['Jo lecture ho chuka hai woh kabhi change/delete nahi hota.', 'Holiday wale din lecture nahi banta.'],
+  },
+  lectures: {
+    title: 'My Lectures Guide (Lecture-wise)',
+    about: 'Aap ke lectures order me: Morning section aur Evening section, 1st Lecture, 2nd Lecture, 3rd Lecture… period number aur time ke saath.',
+    steps: [
+      'Date select karen (default aaj). Apne lectures Morning/Evening sections me period order me dikhenge.',
+      'Class shuru ho to lecture Open karen — attendance sirf Open lecture me mark hoti hai.',
+      'Mark Attendance se QR scan ya list se Present/Absent/Late mark karen.',
+      'Class khatam ho to Close karen. Unmarked students ko Absent mark karne ki confirmation aayegi.',
+    ],
+    notes: ['Dusre teacher ka lecture aap ko nahi dikhega.', 'Evening me 3 lectures hote hain (Period 7, 8, 9), Morning me 6 (Period 1–6).'],
+  },
+  attendance: {
+    title: 'Mark Attendance Guide',
+    about: 'QR scan ya list se attendance mark karen. Sirf Open lecture me marking hoti hai.',
+    steps: [
+      'Pehle My Lectures se aaj ka lecture Open karen (ya yahan class select kar ke lecture shuru karen).',
+      'Student ka ID card QR scan karen — QR me sirf College Roll hota hai.',
+      'Camera na chale to list me student ke samne Present / Absent / Late dabayen.',
+      'Ghalti ho jaye to dobara sahi status mark karen; correction audit log me likhi jati hai.',
+      'Sab mark ho jayen to lecture Close kar den.',
+    ],
+    notes: ['Ek student ek lecture me ek hi dafa count hota hai — duplicate scan "already marked" kahega.', 'Deactivated student mark nahi ho sakta.'],
+  },
+  leaves: {
+    title: 'Leave Requests Guide',
+    about: 'Student ki leave applications yahan approve/reject hoti hain.',
+    steps: [
+      'Pending list me application kholen — student, dates aur reason dekhen.',
+      'Approve karen to un dates ki Absent entries Leave me badal jayengi aur percentage se nikal jayengi (policy on ho to).',
+      'Reject karte waqt remarks lazmi likhen — student ko wajah pata chalegi.',
+      'Student ko notification khud chali jati hai.',
+    ],
+    notes: ['Teacher sirf apni classes ke students ki leave dekh sakta hai.', 'Admin kisi faislay ko reason de kar override kar sakta hai; purana faisla history me rehta hai.'],
+  },
+  reports: {
+    title: 'Reports Guide',
+    about: '9 report types: Daily, Lecture-wise, Student Summary, Subject-wise, Department-wise, Teacher-wise, Monthly, Semester, Defaulters.',
+    steps: [
+      'Report type select karen, phir filters (department, programme, session, semester, shift, dates) lagayen.',
+      'Summary cards aur table me result dekhen; sorting aur pages neeche hain.',
+      'Export ke liye CSV / Excel / PDF select karen — pehle preview dikhega, phir download hoga.',
+      'Defaulter report me threshold se kam attendance wale students aate hain.',
+    ],
+    notes: ['Har report wahi ek calculation use karti hai jo dashboard par hai.', 'Teacher ko sirf apni classes ka data milta hai.'],
+  },
+  news: {
+    title: 'News Guide',
+    about: 'College notices — Notice, Event, Holiday, Examination, General. English ya Urdu, dono chalti hain.',
+    steps: [
+      'Admin/HOD: Add News me title, body, category aur audience (All / Students / Teachers / Staff) select karen.',
+      'Zaroori notice ko Pin karen — woh upar rahega. Expiry date bhi de sakte hain.',
+      'Publish karte hi students ko alert notification chali jati hai (All/Students audience par).',
+      'Purani news Archive karen; delete bhi ho sakti hai.',
+    ],
+    notes: ['Teachers/Staff wali news students ko alert nahi bhejti.', 'Urdu text jaisa likhenge waisa hi dikhega.'],
+  },
+  academic: {
+    title: 'Academic Structure Guide',
+    about: 'Departments, Programmes, Sessions, Semesters, Shifts, Groups, Rooms, Period Templates aur Subjects — sab records yahan manage hote hain.',
+    steps: [
+      'Har tab me record add/edit karen. Programme hamesha apne Department ke neeche banta hai.',
+      'Period Templates: Morning = 6 lectures (Period 1–6), Evening = 3 lectures (Period 7–9), Friday timings alag. Times yahan se badal sakte hain.',
+      'Group class ke hisaab se banta hai (maslan Group 1-3, BS-IT 7th Evening).',
+      'Record Deactivate karne se pehle system batata hai ke woh kahan use ho raha hai.',
+    ],
+    notes: ['Delete ka option nahi hai — Deactivate karen, history mehfooz rehti hai.', 'Naam change karne se purane records khud update ho jate hain.'],
+  },
+  settings: {
+    title: 'Settings Guide',
+    about: 'Attendance policy, defaulter threshold, teacher workload warning, WhatsApp alerts, demo dataset aur system health.',
+    steps: [
+      'Defaulter Threshold set karen (default 75%). Late counts aur Leave exclude wale switches bhi yahin hain — Save karte hi har jagah apply ho jata hai.',
+      'Teacher workload warning: itni assignments se zyada par system confirm poochhega (rok nahi lagata).',
+      'WhatsApp alerts: pehle ZapClaw me dono templates approve karwayen, phir API key daal kar toggle ON karen.',
+      'Demo Dataset card se college timetable wala demo data load/remove hota hai — removal sirf demo records delete karta hai.',
+    ],
+    notes: ['Policy change audit log me likha jata hai.', 'Demo data remove karne se asal records ko kuch nahi hota.'],
+  },
+  audit: {
+    title: 'Audit Log Guide',
+    about: 'System me jo important change hua, woh yahan likha hai — kis ne, kab, kya kiya. Ye record delete/edit nahi ho sakta.',
+    steps: [
+      'Type filter se sirf ek qisam ke actions dekhen (maslan teaching-assignment-create).',
+      'Actor aur date range filter lagayen.',
+      'Export CSV se filtered log download karen.',
+    ],
+    notes: ['Passwords aur codes audit log me kabhi nahi likhe jate.'],
+  },
+  cards: {
+    title: 'QR ID Cards Guide',
+    about: 'Student ID cards — QR code me sirf College Roll No. hota hai.',
+    steps: [
+      'Class select karen, students ki list aayegi.',
+      'Card preview dekhen, Print / Download karen.',
+      'Card gum ho jaye to Reissue karen — wajah likhni hogi, record ban jayega.',
+    ],
+    notes: ['Reissue se purani print copy band nahi hoti — QR wahi College Roll rehta hai.', 'Teacher ka QR card nahi hota.'],
+  },
+  myAttendance: {
+    title: 'My Attendance Guide',
+    about: 'Aap ki apni attendance — overall percentage, subject-wise aur lecture-by-lecture history.',
+    steps: [
+      'Upar overall percentage aur Present/Absent/Total lectures dekhen.',
+      'Subject-wise table me har subject ki attendance alag dikhti hai.',
+      'History me har lecture ki date aur status hai. Filter se date range select kar sakte hain.',
+      'Koi entry ghalat lage to us par Correction Request bhejen — teacher/Admin faisla karega.',
+    ],
+    notes: ['75% se kam attendance par aap defaulter list me aa sakte hain.', 'Approved leave wale lectures percentage me count nahi hote.'],
+  },
+  mySubjects: {
+    title: 'My Subjects Guide',
+    about: 'Aap ko assign kiye gaye subjects, class ke hisaab se group kiye hue — Teaching Assignments aur purani checkbox classes dono shamil hain.',
+    steps: [
+      'Har class ke neeche us ke subjects aur lecture counts dekhen.',
+      'Subject ke neeche recent lectures ki dates aur status hai.',
+      'Koi subject missing lage to Admin/HOD se Teaching Assignment karwayen.',
+    ],
+    notes: ['Sirf wahi subjects dikhte hain jo aap ko assign hain.'],
+  },
+  myCard: {
+    title: 'My QR ID Card Guide',
+    about: 'Ye aap ka digital ID card hai. QR me sirf aap ka College Roll No. hai.',
+    steps: [
+      'Class me teacher QR scan kar ke attendance mark karta hai — card saath rakhen.',
+      'Card Download/Print kar sakte hain.',
+      'Card gum ho jaye to teacher/Admin ko batayen, woh reissue kar dega.',
+    ],
+    notes: ['QR login ke liye nahi hai — login College Roll + password se hota hai.'],
+  },
+  myLeave: {
+    title: 'Leave Application Guide',
+    about: 'Leave ke liye online apply karen. Aap ki class ki details profile se khud aa jati hain.',
+    steps: [
+      'From date, To date aur reason select karen, tafseel likhen.',
+      'Submit karen — teacher/Admin ko notification chali jayegi.',
+      'My Leave Applications me status dekhen: Pending, Approved ya Rejected (remarks ke saath).',
+      'Pending application wapas bhi le sakte hain (Withdraw).',
+    ],
+    notes: ['Wahi dates dobara apply nahi hoti jab tak pehli Pending/Approved hai.', 'Approved leave attendance percentage ko nuqsan nahi deti.'],
+  },
+  account: {
+    title: 'My Account Guide',
+    about: 'Aap ki profile, assignments, permissions aur password change.',
+    steps: [
+      'My Assignments me aap ki classes aur teaching assignments dikhti hain.',
+      'Permissions chips batate hain ke aap ko kya allowed hai.',
+      'Password change karne ke liye current password de kar naya password set karen.',
+    ],
+    notes: ['Assignments sirf Admin/HOD badal sakta hai.'],
+  },
+};
+
+export function HelpButton({ guide }) {
+  const [open, setOpen] = useState(false);
+  const g = GUIDES[guide];
+  if (!g) return null;
+  return (
+    <>
+      <button type="button" className="btn small ghost help-btn" onClick={() => setOpen(true)}
+        aria-label={`Help: ${g.title}`} title={g.title}>? Help</button>
+      {open && (
+        <div className="help-overlay" role="dialog" aria-modal="true" aria-label={g.title}
+          onClick={() => setOpen(false)}>
+          <div className="help-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="help-head">
+              <h3 style={{ margin: 0 }}>{g.title}</h3>
+              <button type="button" className="btn small ghost" onClick={() => setOpen(false)} aria-label="Close help">✕</button>
+            </div>
+            <p className="muted">{g.about}</p>
+            <h4>Kaise karen — step by step</h4>
+            <ol className="help-steps">
+              {g.steps.map((s, i) => <li key={i}>{s}</li>)}
+            </ol>
+            {g.notes && g.notes.length > 0 && (
+              <>
+                <h4>Notes / aam ghaltiyan</h4>
+                <ul className="help-steps">
+                  {g.notes.map((s, i) => <li key={i}>{s}</li>)}
+                </ul>
+              </>
+            )}
+            <button type="button" className="btn" onClick={() => setOpen(false)}>Samajh gaya — Close</button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

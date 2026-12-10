@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { HelpButton } from './Help.jsx';
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists, programmesForDepartment, semestersForProgramme, fixSemesterFor } from '../api.js';
 import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView, ChangePassword } from './TeacherPortal.jsx';
 import { todayLocal } from './Dashboard.jsx';
@@ -132,7 +133,7 @@ function AuditLog() {
   const shown = typeFilter ? rows.filter((a) => a.type === typeFilter) : rows;
   return (
     <div className="card">
-      <h3>Audit Log — {shown.length}{typeFilter ? ` of ${rows.length}` : ''}</h3>
+      <h3>Audit Log — {shown.length}{typeFilter ? ` of ${rows.length}` : ''} <HelpButton guide="audit" /></h3>
       <p className="muted">Every attendance change made after marking is recorded here with the old status, new status, the reason given, who made it and when. Sign-ins (successful and failed), registrations, imports, card reissues, settings changes and student deactivations are recorded too. Entries are append-only — they cannot be edited or deleted.</p>
       <div className="row" style={{ marginBottom: 10, alignItems: 'end' }}>
         <div>
@@ -519,7 +520,7 @@ function TeacherManagement({ data, refresh }) {
 
   return (
     <div className="card">
-      <h3>Manage Teachers — {shownTeachers.length}</h3>
+      <h3>Manage Teachers — {shownTeachers.length} <HelpButton guide="teachers" /></h3>
       <p className="muted">Add a new teacher from the <b>Register</b> tab. Here you manage each teacher's <b>assigned classes</b> and <b>permissions</b>, reset passwords, reassign future work, view activity, or deactivate/reactivate accounts. Teachers are never deleted — deactivation keeps their history.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
@@ -728,7 +729,7 @@ function ThresholdSetting() {
   }
   return (
     <div className="card" style={{ marginTop: 16 }}>
-      <h3>Attendance Policy &amp; Defaulter Threshold</h3>
+      <h3>Attendance Policy &amp; Defaulter Threshold <HelpButton guide="settings" /></h3>
       <p className="muted">Students whose attendance percentage falls below the threshold appear in the Defaulter Report and defaulter exports. The two policy switches change how every percentage in the system is calculated.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
@@ -1085,7 +1086,7 @@ function AcademicStructure({ data, refresh }) {
 
   return (
     <div className="card" style={{ marginTop: 16 }}>
-      <h3>Academic Structure</h3>
+      <h3>Academic Structure <HelpButton guide="academic" /></h3>
       <p className="muted">Departments, programmes, sessions, semesters, shifts, subjects, class groups, rooms and period templates are managed here — registration forms, filters and reports read these records. Deactivate a value that is no longer offered; it stays on historical records and is never deleted.</p>
       <div className="tabs">
         {ACADEMIC_KIND_META.map((m) => (
@@ -1456,7 +1457,8 @@ function TimetableManager({ data }) {
     department: lists.departments[0] || '', programme: programmesForDepartment(data, lists.departments[0])[0] || '',
     session: lists.sessions[0] || '', semester: SEMESTER_VALUES[0], shift: lists.shifts[0] || SHIFTS[0],
     subject: subjectNames[0] || '', teacherId: teachers[0] ? teachers[0].teacherId : '',
-    day: 'Monday', startTime: '09:00', endTime: '10:00', room: '',
+    groupId: '', period: '',
+    day: 'Monday', days: ['Monday', 'Tuesday', 'Wednesday'], startTime: '09:00', endTime: '10:00', room: '',
     effectiveFrom: todayLocal(), effectiveTo: ttPlusDays(90),
   });
   const [form, setForm] = useState(null);
@@ -1481,6 +1483,29 @@ function TimetableManager({ data }) {
   const onSubject = (name) => {
     const rec = subjectRecords.find((s) => s.name === name);
     set(rec && rec.teacherId ? { subject: name, teacherId: rec.teacherId } : { subject: name });
+  };
+  /* Owner field rule (date sheet columns): Group and Period are
+     their own fields. Period 7-10 fills the college Evening times
+     (Mon-Thu / Friday differ on the sheet); times stay editable. */
+  const groupChoices = form ? lists.groups.filter((g) =>
+    g.department === form.department && g.programme === form.programme
+    && g.session === form.session && g.semester === form.semester && g.shift === form.shift) : [];
+  /* Period options come from the Admin-editable period templates
+     (owner structure: Morning 1st-6th, Evening 1st-3rd). */
+  const periodTemplateFor = (shift, day) => lists.periodTemplates.find((t) =>
+    t.shift === shift && t.dayType === (day === 'Friday' ? 'friday' : 'standard'))
+    || lists.periodTemplates.find((t) => t.shift === shift);
+  const periodOptions = form ? ((periodTemplateFor(form.shift, form.day) || {}).periods || []) : [];
+  const onPeriod = (period) => {
+    const hit = periodOptions.find((x) => String(x.number) === String(period));
+    if (!hit) { set({ period }); return; }
+    set({ period, startTime: hit.start, endTime: hit.end });
+  };
+  const onDay = (day) => {
+    const tpl = periodTemplateFor(form.shift, day);
+    const hit = tpl && (tpl.periods || []).find((x) => String(x.number) === String(form.period));
+    if (!hit) { set({ day }); return; }
+    set({ day, startTime: hit.start, endTime: hit.end });
   };
   /* Phase 6: weekly grid view state (by teacher / by class). */
   const [gridMode, setGridMode] = useState('teacher');
@@ -1511,10 +1536,26 @@ function TimetableManager({ data }) {
   async function save() {
     setErr(''); setMsg(''); setBusy(true);
     try {
-      const r = editing === 'new'
-        ? await api.post('/api/timetable', form)
-        : await api.put(`/api/timetable/${editing}`, form);
-      setMsg(`Timetable entry saved.${genNote(r.generation)}`);
+      if (editing === 'new') {
+        /* Owner day-block pattern: one subject added once for its
+           whole block (Mon-Wed / Thu-Sat). One entry per selected
+           day; Friday gets Friday period timings. */
+        const days = (form.days && form.days.length ? form.days : [form.day]);
+        let created = 0; let gen = null;
+        for (const day of days) {
+          const tpl = periodTemplateFor(form.shift, day);
+          const hit = tpl && (tpl.periods || []).find((x) => String(x.number) === String(form.period));
+          const body = { ...form, day, ...(hit ? { startTime: hit.start, endTime: hit.end } : {}) };
+          delete body.days; delete body.period;
+          const r = await api.post('/api/timetable', body);
+          created += 1; gen = r.generation;
+        }
+        setMsg(`Timetable entr${created === 1 ? 'y' : 'ies'} saved for ${days.join(', ')}.${genNote(gen)}`);
+      } else {
+        const body = { ...form }; delete body.days; delete body.period;
+        const r = await api.put(`/api/timetable/${editing}`, body);
+        setMsg(`Timetable entry saved.${genNote(r.generation)}`);
+      }
       setEditing(null); setForm(null);
       await load();
     } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
@@ -1539,7 +1580,7 @@ function TimetableManager({ data }) {
   return (
     <>
     <div className="card">
-      <h3>Timetable</h3>
+      <h3>Timetable <HelpButton guide="timetable" /></h3>
       <p className="muted">The weekly class schedule. Saving an entry generates its lectures for the next 30 days (re-saving never duplicates a lecture, and a lecture that has been held is never changed). Teachers open each generated lecture from <b>My Lectures</b> when the class starts. A teacher or a class cannot be double-booked — conflicts are refused by the server.</p>
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok">{msg}</div>}
@@ -1561,15 +1602,52 @@ function TimetableManager({ data }) {
             <div><label>Semester</label>
               <select value={form.semester} onChange={(e) => set({ semester: e.target.value })}>{semestersForProgramme(SEMESTER_VALUES, form.programme).map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
             <div><label>Shift</label>
-              <select value={form.shift} onChange={(e) => set({ shift: e.target.value })}>{academicLists(data).shifts.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+              <select value={form.shift} onChange={(e) => set({ shift: e.target.value, groupId: '' })}>{academicLists(data).shifts.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+            <div><label>Group</label>
+              <select value={form.groupId || ''} onChange={(e) => set({ groupId: e.target.value })}>
+                <option value="">Whole class</option>
+                {groupChoices.map((g) => <option key={g.id} value={g.id}>Group {g.name}</option>)}
+                {form.groupId && !groupChoices.some((g) => g.id === form.groupId) && (
+                  <option value={form.groupId}>Group {form.groupName || form.groupId}</option>
+                )}
+              </select></div>
           </div>
           <div className="row" style={{ alignItems: 'end' }}>
             <div><label>Subject</label>
-              <select value={form.subject} onChange={(e) => onSubject(e.target.value)}>{[...new Set([...subjectChoices, form.subject].filter(Boolean))].map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+              <select value={form.subject} onChange={(e) => onSubject(e.target.value)}>{[...new Set([...subjectChoices, form.subject].filter(Boolean))].map((d) => {
+                const rec = subjectRecords.find((x) => x.name === d && x.department === form.department) || subjectRecords.find((x) => x.name === d);
+                const label = rec && rec.code && rec.code !== d ? `${rec.code} — ${d}` : d;
+                return <option key={d} value={d}>{label}</option>;
+              })}</select></div>
             <div><label>Teacher</label>
               <select value={form.teacherId} onChange={(e) => set({ teacherId: e.target.value })}>{teachers.map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId}){t.active === false ? ' — deactivated' : ''}</option>)}</select></div>
-            <div><label>Day</label>
-              <select value={form.day} onChange={(e) => set({ day: e.target.value })}>{TT_DAYS.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+            {editing === 'new' ? (
+              <div style={{ flex: 2 }}><label>Days (day-block)</label>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button type="button" className="btn small ghost" onClick={() => set({ days: ['Monday', 'Tuesday', 'Wednesday'] })}>Mon–Wed</button>
+                  <button type="button" className="btn small ghost" onClick={() => set({ days: ['Thursday', 'Friday', 'Saturday'] })}>Thu–Sat</button>
+                  <button type="button" className="btn small ghost" onClick={() => set({ days: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'] })}>Mon–Fri</button>
+                  {TT_DAYS.slice(0, 6).map((d) => (
+                    <label key={d} style={{ display: 'inline-flex', gap: 4, alignItems: 'center', fontWeight: 400 }}>
+                      <input type="checkbox" checked={(form.days || []).includes(d)}
+                        onChange={(e) => set({ days: e.target.checked
+                          ? [...(form.days || []), d]
+                          : (form.days || []).filter((x) => x !== d) })} />
+                      {d.slice(0, 3)}
+                    </label>
+                  ))}
+                </div>
+                <span className="muted" style={{ fontSize: 12.5 }}>Evening pattern: Mon–Wed one set of subjects, Thu–Sat the next set. Friday uses Friday timings automatically.</span>
+              </div>
+            ) : (
+              <div><label>Day</label>
+                <select value={form.day} onChange={(e) => onDay(e.target.value)}>{TT_DAYS.map((d) => <option key={d} value={d}>{d}</option>)}</select></div>
+            )}
+            <div><label>Period</label>
+              <select value={form.period || ''} onChange={(e) => onPeriod(e.target.value)}>
+                <option value="">Custom time</option>
+                {periodOptions.map((x) => <option key={x.number} value={x.number}>Period {x.number} ({x.start}–{x.end})</option>)}
+              </select></div>
             <div><label>Start Time</label>
               <input type="time" value={form.startTime} onChange={(e) => set({ startTime: e.target.value })} /></div>
             <div><label>End Time</label>
@@ -1676,7 +1754,7 @@ function TimetableManager({ data }) {
             <tr key={e.id} style={e.active === false ? { opacity: 0.55 } : undefined}>
               <td style={{ whiteSpace: 'nowrap' }}>{e.day}<br /><span className="muted">{e.startTime}–{e.endTime}</span></td>
               <td>{e.subject}</td>
-              <td>{e.department}<br /><span className="muted">{e.programme} · {e.session} · Sem {e.semester} · {e.shift}</span></td>
+              <td>{e.department}<br /><span className="muted">{e.programme} · {e.session} · Sem {e.semester} · {e.shift}{e.groupName ? ` · Group ${e.groupName}` : ''}</span></td>
               <td>{e.teacherName}<br /><span className="muted">{e.teacherId}</span></td>
               <td>{e.room || '—'}</td>
               <td style={{ whiteSpace: 'nowrap' }}>{e.effectiveFrom} → {e.effectiveTo}</td>
@@ -1799,7 +1877,7 @@ function HodManagement({ data }) {
   return (
     <div>
       <div className="card">
-        <h3>Manage HODs — {admins ? admins.filter((a) => a.role === 'hod').length : '…'}</h3>
+        <h3>Manage HODs — {admins ? admins.filter((a) => a.role === 'hod').length : '…'} <HelpButton guide="hods" /></h3>
         <p className="muted">An <b>HOD (Head of Department)</b> is a <b>full admin</b> — the whole panel, all departments, all reports — exactly like you. The only thing an HOD cannot do is manage admin accounts: creating, editing, deactivating or resetting HODs, and approving password-reset requests, stays with the Super Admin alone. Accounts are never deleted — deactivation keeps their history.</p>
         {msg && <div className="success">{msg}</div>}
         {err && <div className="error">{err}</div>}

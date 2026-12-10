@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { HelpButton } from './Help.jsx';
 import { api } from '../api.js';
 import { I } from './Dashboard.jsx';
 
@@ -184,7 +185,7 @@ export function NewsSection({ isAdmin = false }) {
   return (
     <div>
       <div className="news-head">
-        <h3 className="news-title"><span className="dash-ic">{I.news(22)}</span> College News</h3>
+        <h3 className="news-title"><span className="dash-ic">{I.news(22)}</span> College News <HelpButton guide="news" /></h3>
         {isAdmin && !showForm && <button className="btn amber" onClick={openAdd}>+ Add News</button>}
       </div>
       {msg && <div className="success">{msg}</div>}

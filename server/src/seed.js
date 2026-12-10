@@ -40,14 +40,42 @@ const SEMESTER_VALUES_LIST = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '
    reference timetable (Govt. Graduate College Samanabad, Evening:
    periods 7-10; Friday periods are shorter and start earlier). */
 const SHIFTS_LIST = ['Morning', 'Evening'];
+/* Owner rule (2026-12-10): Morning = 6 lectures, Evening = 3
+   lectures. Evening keeps the date sheet's period numbering/times
+   for its 3 standard lectures (Period 7-9); the sheet's Period-10
+   column remains possible as scheduled demo/extra entries, it is
+   just not part of the standard Evening template. Morning times
+   are the standard 50-minute college periods (40 on Friday) and
+   every template stays Admin-editable. */
 const PERIOD_TEMPLATE_SEEDS = [
+  {
+    name: 'Morning — Mon to Thu', dayType: 'standard', shift: 'Morning',
+    periods: [
+      { number: 1, start: '08:00', end: '08:50' },
+      { number: 2, start: '08:50', end: '09:40' },
+      { number: 3, start: '09:40', end: '10:30' },
+      { number: 4, start: '10:30', end: '11:20' },
+      { number: 5, start: '11:20', end: '12:10' },
+      { number: 6, start: '12:10', end: '13:00' },
+    ],
+  },
+  {
+    name: 'Morning — Friday', dayType: 'friday', shift: 'Morning',
+    periods: [
+      { number: 1, start: '08:00', end: '08:40' },
+      { number: 2, start: '08:40', end: '09:20' },
+      { number: 3, start: '09:20', end: '10:00' },
+      { number: 4, start: '10:00', end: '10:40' },
+      { number: 5, start: '10:40', end: '11:20' },
+      { number: 6, start: '11:20', end: '12:00' },
+    ],
+  },
   {
     name: 'Evening — Mon to Thu', dayType: 'standard', shift: 'Evening',
     periods: [
       { number: 7, start: '13:30', end: '14:20' },
       { number: 8, start: '14:20', end: '15:10' },
       { number: 9, start: '15:10', end: '16:00' },
-      { number: 10, start: '16:00', end: '16:50' },
     ],
   },
   {
@@ -56,7 +84,6 @@ const PERIOD_TEMPLATE_SEEDS = [
       { number: 7, start: '13:20', end: '14:00' },
       { number: 8, start: '14:00', end: '14:40' },
       { number: 9, start: '14:40', end: '15:20' },
-      { number: 10, start: '15:20', end: '16:00' },
     ],
   },
 ];
@@ -471,7 +498,7 @@ function buildSeed() {
     /* Phase 10A stamp: the reference period templates were seeded
        with this dataset — migrate() must not re-seed them over an
        Admin's later edits/deactivations. */
-    migrations: { periodTemplatesV10A: new Date().toISOString() },
+    migrations: { periodTemplatesV10A: new Date().toISOString(), periodTemplatesV10C: new Date().toISOString() },
   };
 }
 

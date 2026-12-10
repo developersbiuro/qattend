@@ -3778,15 +3778,20 @@ test('phase10a shifts/groups/rooms/templates: seeded records, CRUD, duplicates, 
   assert.deepEqual(acad.json.shifts.map((x) => x.name), ['Morning', 'Evening'], 'shifts seeded as records');
   assert.equal(acad.json.groups.length, 0, 'no fake groups seeded');
   assert.equal(acad.json.rooms.length, 0, 'no fake rooms seeded (production timetable has none)');
-  const friday = acad.json.periodTemplates.find((t) => t.dayType === 'friday');
-  const standard = acad.json.periodTemplates.find((t) => t.dayType === 'standard');
-  assert.ok(standard && friday, 'both reference period templates seeded');
+  const friday = acad.json.periodTemplates.find((t) => t.dayType === 'friday' && t.shift === 'Evening');
+  const standard = acad.json.periodTemplates.find((t) => t.dayType === 'standard' && t.shift === 'Evening');
+  const morning = acad.json.periodTemplates.find((t) => t.dayType === 'standard' && t.shift === 'Morning');
+  const morningFriday = acad.json.periodTemplates.find((t) => t.dayType === 'friday' && t.shift === 'Morning');
+  assert.ok(standard && friday && morning && morningFriday, 'Morning + Evening reference templates seeded');
   assert.deepEqual(standard.periods.map((x) => [x.number, x.start, x.end]),
-    [[7, '13:30', '14:20'], [8, '14:20', '15:10'], [9, '15:10', '16:00'], [10, '16:00', '16:50']],
-    'Mon-Thu Evening periods mirror the college timetable');
+    [[7, '13:30', '14:20'], [8, '14:20', '15:10'], [9, '15:10', '16:00']],
+    'Evening = 3 lectures (owner rule), date-sheet Period 7-9 times');
   assert.deepEqual(friday.periods.map((x) => [x.number, x.start, x.end]),
-    [[7, '13:20', '14:00'], [8, '14:00', '14:40'], [9, '14:40', '15:20'], [10, '15:20', '16:00']],
-    'Friday periods are shorter and start earlier');
+    [[7, '13:20', '14:00'], [8, '14:00', '14:40'], [9, '14:40', '15:20']],
+    'Friday Evening = 3 shorter lectures');
+  assert.equal(morning.periods.length, 6, 'Morning = 6 lectures (owner rule)');
+  assert.deepEqual(morning.periods.map((x) => x.number), [1, 2, 3, 4, 5, 6]);
+  assert.equal(morningFriday.periods.length, 6, 'Friday Morning = 6 lectures');
 
   /* Teachers/students cannot manage foundations. */
   assert.equal((await req('POST', '/api/academic/shifts', { token: tokens.t101, body: { name: 'Night' } })).status, 403, 'teacher shift-create refused');
@@ -3938,7 +3943,7 @@ test('phase10a migration: legacy document gains foundations additively, idempote
   store.migrate(legacy);
   assert.deepEqual(legacy.academic.shifts.map((x) => x.name), ['Morning', 'Evening'], 'shifts seeded incl. in-use values');
   assert.deepEqual(legacy.academic.rooms.map((x) => x.name), ['24'], 'rooms seeded from free-text timetable values');
-  assert.equal(legacy.academic.periodTemplates.length, 2, 'reference templates seeded once');
+  assert.equal(legacy.academic.periodTemplates.length, 4, 'reference templates seeded once (Morning 6 + Evening 3)');
   assert.equal(legacy.subjects[0].typicalSemester, '2nd', 'legacy semester becomes informational typical semester');
   assert.deepEqual(legacy.subjects[0].programmes, ['BS-CS']);
   assert.equal(legacy.subjects[0].subjectType, 'Theory');
@@ -3949,7 +3954,7 @@ test('phase10a migration: legacy document gains foundations additively, idempote
   /* Admin deactivates a template; a second migrate must not fight it. */
   legacy.academic.periodTemplates[0].active = false;
   store.migrate(legacy);
-  assert.equal(legacy.academic.periodTemplates.length, 2, 'no duplicate templates on re-migrate');
+  assert.equal(legacy.academic.periodTemplates.length, 4, 'no duplicate templates on re-migrate');
   assert.equal(legacy.academic.periodTemplates[0].active, false, 'admin deactivation preserved');
   assert.equal(legacy.migrations.periodTemplatesV10A, stamp, 'stamp unchanged (one-time)');
 });
@@ -4559,6 +4564,8 @@ test('phase10c demo seed: college timetable loads, idempotent, demo teacher mark
   assert.equal((await req('GET', '/api/admin/demo-data/status', { token: tokens.t101 })).status, 403, 'demo status is Super Admin only');
   assert.equal((await req('POST', '/api/admin/demo-data/seed', { ...ADM, body: { phase: 'academic' } })).status, 400, 'seed needs explicit confirm');
 
+  const dashBefore = await req('GET', '/api/dashboard/class-attendance', ADM);
+  const sumBefore = (k) => dashBefore.json.classes.reduce((a, c) => a + c[k], 0);
   await seedDemoAll(ADM);
   const st = await req('GET', '/api/admin/demo-data/status', ADM);
   assert.equal(st.json.seeded, true);
@@ -4624,9 +4631,15 @@ test('phase10c demo seed: college timetable loads, idempotent, demo teacher mark
   });
   assert.equal(mark.status, 200, JSON.stringify(mark.json));
 
-  /* Dashboard class-wise now shows the seeded classes. */
+  /* Dashboard class-wise now shows the seeded classes, and demo
+     students do NOT inherit legacy denominators (totals move only by
+     the one demo lecture marked above: +1 attended / +2 eligible for
+     its exact group of 2). */
   const dash = await req('GET', '/api/dashboard/class-attendance', ADM);
   assert.ok(dash.json.classes.length >= 10, `dashboard shows seeded classes (${dash.json.classes.length})`);
+  const sumAfter = (k) => dash.json.classes.reduce((a, c) => a + c[k], 0);
+  assert.equal(sumAfter('attended'), sumBefore('attended') + 1, 'only the marked demo lecture adds attended');
+  assert.equal(sumAfter('eligible'), sumBefore('eligible') + 2, 'only the exact demo group adds eligible');
   await resetAll();
 });
 

@@ -4911,6 +4911,11 @@ function offeringView(o) {
     subjectType: sub ? (sub.subjectType || 'Theory') : (o.subjectType || 'Theory'),
     groupName: grp ? grp.name : (o.groupName || ''),
     classLabel: offeringClassLabel({ ...o, groupName: grp ? grp.name : o.groupName }),
+    subjectLabel: (() => {
+      const name = sub ? sub.name : (o.subjectName || '');
+      const code = sub ? (sub.code || '') : (o.subjectCode || '');
+      return code && code !== name ? `${code} — ${name}` : name;
+    })(),
   };
 }
 

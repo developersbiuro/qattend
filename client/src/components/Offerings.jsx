@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HelpButton } from './Help.jsx';
 import { api, academicLists, programmesForDepartment, semestersForProgramme, fixSemesterFor, groupsForScope } from '../api.js';
 
 /* Phase 10B: Subject Offerings — which catalogue subject is taught to
@@ -195,7 +196,7 @@ export function OfferingsSection({ data, refresh, goTo }) {
   return (
     <div>
       <div className="card">
-        <h3>{editingId ? 'Edit Subject Offering' : 'Add Subject Offering'}</h3>
+        <h3>{editingId ? 'Edit Subject Offering' : 'Add Subject Offering'} <HelpButton guide="offerings" /></h3>
         <p className="muted">
           Pick the class first (department → programme → session → semester → shift), then the subject.
           The same subject can be offered in a different semester to the next batch — add another offering;
@@ -251,7 +252,7 @@ export function OfferingsSection({ data, refresh, goTo }) {
               <select value={form.subjectId} onChange={(e) => set({ subjectId: e.target.value })} required>
                 <option value="">Select subject…</option>
                 {subjectOptions.map((s) => (
-                  <option key={s.id} value={s.id}>{s.code ? `${s.code} — ` : ''}{s.name}</option>
+                  <option key={s.id} value={s.id}>{s.code && s.code !== s.name ? `${s.code} — ` : ''}{s.name}</option>
                 ))}
                 {editingId && form.subjectId && !subjectOptions.some((s) => s.id === form.subjectId) && (
                   <option value={form.subjectId}>{(rows || []).find((o) => o.id === editingId)?.subjectName || 'Current subject'}</option>
@@ -349,7 +350,7 @@ export function OfferingsSection({ data, refresh, goTo }) {
                 <tbody>
                   {items.map((o) => (
                     <tr key={o.id} style={o.active === false ? { opacity: 0.55 } : undefined}>
-                      <td><b>{o.subjectCode ? `${o.subjectCode} — ` : ''}{o.subjectName}</b>
+                      <td><b>{o.subjectLabel || o.subjectName}</b>
                         <div className="muted" style={{ fontSize: 12 }}>{o.classLabel}</div></td>
                       <td>{o.academicYear || '—'}</td>
                       <td>{o.effectiveFrom || o.effectiveTo ? `${o.effectiveFrom || '…'} → ${o.effectiveTo || '…'}` : '—'}</td>

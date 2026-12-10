@@ -40,7 +40,7 @@ async function main() {
     console.error('Set ROLLSYNC_ADMIN_PASSWORD (Super Admin password) in the environment first.');
     process.exit(2);
   }
-  const login = await call('POST', '/api/auth/admin-login', null, { loginId: 'admin', password: PASSWORD });
+  const login = await call('POST', '/api/auth/admin-login', null, { adminId: 'admin', password: PASSWORD });
   const token = login.token;
   if (cmd === 'status') {
     console.log(JSON.stringify(await call('GET', '/api/admin/demo-data/status', token), null, 2));

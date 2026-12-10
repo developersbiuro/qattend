@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HelpButton } from './Help.jsx';
 import { api, LEAVE_REASONS } from '../api.js';
 import QrCard from './QrCard.jsx';
 import LeaveLetter from './LeaveLetter.jsx';
@@ -306,7 +307,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
 
       {tab === 'card' && (
         <div>
-          <h3>My QR ID Card</h3>
+          <h3>My QR ID Card <HelpButton guide="myCard" /></h3>
           <div className={printLeaveId ? '' : 'print-area'}>
             <QrCard student={sum.student} />
           </div>
@@ -318,7 +319,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
       {tab === 'attendance' && (
         <div>
           <div className="card">
-            <h3>Filter Attendance</h3>
+            <h3>Filter Attendance <HelpButton guide="myAttendance" /></h3>
             <div className="row" style={{ alignItems: 'end' }}>
               <div><label>From</label>
                 <input type="date" value={attFilters.from} onChange={(e) => setAttFilters((f) => ({ ...f, from: e.target.value }))} /></div>
@@ -416,7 +417,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
 
       {tab === 'apply' && (
         <div className="card">
-          <h3>Leave Application</h3>
+          <h3>Leave Application <HelpButton guide="myLeave" /></h3>
           <p className="muted" style={{ marginBottom: 8 }}>
             <b>{sum.student.name}</b> • College Roll {sum.student.collegeRoll} • GC Roll {sum.student.gcRoll}<br />
             {sum.student.department} • Session {sum.student.session} • {sum.student.shift} Shift

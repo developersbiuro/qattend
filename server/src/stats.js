@@ -120,6 +120,11 @@ function studentRows(idx, student, lectures) {
        parallel demo groups never enter each other's denominators. */
     if (!sameScope(l, student) && !(rec && l.department === student.department
       && l.session === student.session && l.shift === student.shift)) return;
+    /* Demo isolation (10C): demo students must not inherit legacy
+       lectures' denominators (department+session+shift alone would
+       match), and real students must not enter demo lectures. A real
+       attendance record still counts either way. */
+    if (!rec && !!student.demoData !== !!l.demoData) return;
     if (!isEligible(idx, student, l)) return;
     rows.push({ lecture: l, status: rec ? rec.status : 'Not Marked', record: rec || null });
   });

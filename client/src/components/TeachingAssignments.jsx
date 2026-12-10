@@ -1,12 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HelpButton } from './Help.jsx';
 import { api } from '../api.js';
 
-/* Phase 10C: Teaching Assignments — the dead-simple flow the owner
-   asked for: pick a Teacher, pick a Subject Offering (subject + exact
-   class, searchable by code/class), pick dates, Save. The offering
-   already carries department/programme/session/semester/shift/group,
-   so nothing else needs typing. Legacy checkbox scopes keep working
-   alongside these assignments (dual operation, union scope). */
+/* Phase 10C: Teaching Assignments. Owner's field rule (from his date
+   sheet): every column is its OWN labelled field — Department,
+   Programme, Session, Semester, Shift, Group, Subject, Teacher —
+   nothing crammed into one combined dropdown. The class fields
+   cascade (each pick narrows the next), exactly like the Offerings
+   form; the Subject field then lists only that class's offerings.
+   Legacy checkbox scopes keep working alongside (union scope). */
+
+const BLANK_CLASS = { department: '', programme: '', session: '', semester: '', shift: '', groupId: '' };
 
 export function TeachingAssignmentsSection({ data, preset = null }) {
   const [rows, setRows] = useState(null);
@@ -16,7 +20,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
   const [busy, setBusy] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [search, setSearch] = useState('');
-  const [offeringSearch, setOfferingSearch] = useState('');
+  const [cls, setCls] = useState(BLANK_CLASS);
   const [form, setForm] = useState({
     teacherId: '', offeringId: preset?.offeringId || '',
     startDate: '', endDate: '', status: 'Active',
@@ -39,16 +43,57 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
     } catch (ex) { setErr(ex.message); setRows([]); }
   }
   useEffect(() => { load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    if (preset?.offeringId) setForm((f) => ({ ...f, offeringId: preset.offeringId }));
-  }, [preset?.offeringId]);
 
-  const offeringOptions = offerings.filter((o) => {
-    if (!offeringSearch.trim()) return true;
-    const needle = offeringSearch.trim().toLowerCase();
-    return `${o.subjectCode || ''} ${o.subjectName} ${o.department} ${o.classLabel}`.toLowerCase().includes(needle);
-  });
+  /* Prefill from an offering (Offerings → Assign Teacher, or Edit):
+     every class field shows its own value. */
+  function applyOffering(o) {
+    if (!o) return;
+    setCls({
+      department: o.department || '', programme: o.programme || '',
+      session: o.session || '', semester: o.semester || '',
+      shift: o.shift || '', groupId: o.groupId || '',
+    });
+    setForm((f) => ({ ...f, offeringId: o.id }));
+  }
+  useEffect(() => {
+    if (preset?.offeringId && offerings.length) {
+      applyOffering(offerings.find((o) => o.id === preset.offeringId));
+    }
+  }, [preset?.offeringId, offerings.length]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* Cascading options: each field lists only values that exist in
+     offerings matching the fields picked before it. */
+  const uniq = (vals) => [...new Set(vals.filter(Boolean))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
+  const matchUpTo = (o, upto) => {
+    const order = ['department', 'programme', 'session', 'semester', 'shift', 'groupId'];
+    return order.slice(0, upto).every((k) => !cls[k] || String(o[k] || '') === String(cls[k]));
+  };
+  const deptOptions = uniq(offerings.map((o) => o.department));
+  const progOptions = uniq(offerings.filter((o) => matchUpTo(o, 1)).map((o) => o.programme));
+  const sessionOptions = uniq(offerings.filter((o) => matchUpTo(o, 2)).map((o) => o.session));
+  const semesterOptions = uniq(offerings.filter((o) => matchUpTo(o, 3)).map((o) => o.semester));
+  const shiftOptions = uniq(offerings.filter((o) => matchUpTo(o, 4)).map((o) => o.shift));
+  const groupOptions = useMemo(() => {
+    const seen = new Map();
+    offerings.filter((o) => matchUpTo(o, 5)).forEach((o) => {
+      const key = o.groupId || '';
+      if (!seen.has(key)) seen.set(key, o.groupName || 'Whole class');
+    });
+    return [...seen.entries()].map(([id, name]) => ({ id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  }, [offerings, cls]); // eslint-disable-line react-hooks/exhaustive-deps
+  const subjectOptions = offerings.filter((o) => matchUpTo(o, 6)
+    && String(o.groupId || '') === String(cls.groupId || ''));
   const selectedOffering = offerings.find((o) => o.id === form.offeringId) || null;
+
+  function setClassField(key, value) {
+    const order = ['department', 'programme', 'session', 'semester', 'shift', 'groupId'];
+    const next = { ...cls, [key]: value };
+    /* Changing an earlier field resets the later ones. */
+    order.slice(order.indexOf(key) + 1).forEach((k) => { next[k] = ''; });
+    setCls(next);
+    setForm((f) => ({ ...f, offeringId: '' }));
+  }
 
   async function save(e, workloadOverride = false) {
     if (e) e.preventDefault();
@@ -61,7 +106,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
     try {
       if (editingId) await api.put(`/api/teaching-assignments/${editingId}`, payload);
       else await api.post('/api/teaching-assignments', payload);
-      setMsg(editingId ? 'Teaching assignment updated.' : 'Teacher assigned. Pick the next teacher/offering, or check the list below.');
+      setMsg(editingId ? 'Teaching assignment updated.' : 'Teacher assigned. Pick the next subject/teacher, or check the list below.');
       setEditingId(null);
       setForm((f) => ({ ...f, teacherId: '', offeringId: '', startDate: '', endDate: '', status: 'Active' }));
       await load();
@@ -84,6 +129,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
       startDate: a.startDate || '', endDate: a.endDate || '',
       status: a.active === false ? 'Inactive' : 'Active',
     });
+    applyOffering(offerings.find((o) => o.id === a.offeringId) || a);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -105,21 +151,68 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
       .toLowerCase().includes(needle);
   });
 
+  const classField = (label, key, options, placeholder) => (
+    <div>
+      <label>{label}</label>
+      <select value={cls[key]} onChange={(e) => setClassField(key, e.target.value)}>
+        <option value="">{placeholder}</option>
+        {options.map((v) => <option key={v} value={v}>{v}</option>)}
+      </select>
+    </div>
+  );
+
   return (
     <div>
       <div className="card">
-        <h3>{editingId ? 'Edit Teaching Assignment' : 'Assign Teacher'}</h3>
+        <h3>{editingId ? 'Edit Teaching Assignment' : 'Assign Teacher'} <HelpButton guide="teaching" /></h3>
         <p className="muted">
-          Teacher → Subject Offering → dates → Save. The offering already knows the subject and the exact
-          class (programme, session, semester, shift, group), so there is nothing else to fill in.
-          A teacher must belong to the offering&apos;s department.
+          Pick the class field by field — Department, Programme, Session, Semester, Shift, Group —
+          then the Subject, then the Teacher. A teacher must belong to the class&apos;s department.
         </p>
         {err && <div className="error" style={{ marginBottom: 10 }}>{err}</div>}
         {msg && <div className="success" style={{ marginBottom: 10 }}>{msg}</div>}
         <form onSubmit={save}>
           <div className="row">
+            {classField('Department', 'department', deptOptions, 'Select department…')}
+            {classField('Programme', 'programme', progOptions, 'Select programme…')}
+            {classField('Session', 'session', sessionOptions, 'Select session…')}
+            {classField('Semester', 'semester', semesterOptions, 'Select semester…')}
+            {classField('Shift', 'shift', shiftOptions, 'Select shift…')}
+            <div>
+              <label>Group</label>
+              <select value={cls.groupId} onChange={(e) => setClassField('groupId', e.target.value)}>
+                <option value="">Whole class / select group…</option>
+                {groupOptions.filter((g) => g.id).map((g) => (
+                  <option key={g.id} value={g.id}>Group {g.name}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div className="row">
             <div style={{ flex: 2 }}>
-              <label>1. Teacher</label>
+              <label>Subject</label>
+              <select value={form.offeringId} onChange={(e) => setForm({ ...form, offeringId: e.target.value })} required>
+                <option value="">Select subject…</option>
+                {subjectOptions.map((o) => (
+                  <option key={o.id} value={o.id}>{o.subjectLabel || o.subjectName}</option>
+                ))}
+                {form.offeringId && !subjectOptions.some((o) => o.id === form.offeringId) && selectedOffering && (
+                  <option value={selectedOffering.id}>{selectedOffering.subjectLabel || selectedOffering.subjectName}</option>
+                )}
+              </select>
+              {offerings.length === 0 && (
+                <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>
+                  No active subject offerings yet — add them under Subject Offerings first, then assign teachers here.
+                </div>
+              )}
+              {offerings.length > 0 && cls.department && subjectOptions.length === 0 && (
+                <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>
+                  No subject offered for this class selection yet — check the fields above, or add the offering under Subject Offerings.
+                </div>
+              )}
+            </div>
+            <div style={{ flex: 2 }}>
+              <label>Teacher</label>
               <select value={form.teacherId} onChange={(e) => setForm({ ...form, teacherId: e.target.value })} required>
                 <option value="">Select teacher…</option>
                 {teachers.map((t) => (
@@ -129,40 +222,10 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
                 ))}
               </select>
             </div>
-            <div style={{ flex: 2 }}>
-              <label>Search offerings (code / subject / class)</label>
-              <input value={offeringSearch} onChange={(e) => setOfferingSearch(e.target.value)} placeholder="e.g. CIT-650 or BS-IT 7th" />
-            </div>
           </div>
           <div className="row">
-            <div style={{ flex: 3 }}>
-              <label>2. Subject offering (subject + class)</label>
-              <select value={form.offeringId} onChange={(e) => setForm({ ...form, offeringId: e.target.value })} required>
-                <option value="">Select offering…</option>
-                {offeringOptions.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.subjectCode ? `${o.subjectCode} — ` : ''}{o.subjectName} · {o.department} · {o.classLabel}
-                  </option>
-                ))}
-                {form.offeringId && !offeringOptions.some((o) => o.id === form.offeringId) && selectedOffering && (
-                  <option value={selectedOffering.id}>
-                    {selectedOffering.subjectCode ? `${selectedOffering.subjectCode} — ` : ''}{selectedOffering.subjectName} · {selectedOffering.classLabel}
-                  </option>
-                )}
-              </select>
-              {offerings.length === 0 && (
-                <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>
-                  No active subject offerings yet — add them under Subject Offerings first, then assign teachers here.
-                </div>
-              )}
-              {selectedOffering && (
-                <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>
-                  Class: <b>{selectedOffering.department} · {selectedOffering.classLabel}</b>
-                </div>
-              )}
-            </div>
             <div>
-              <label>3. Start date (optional)</label>
+              <label>Start date (optional)</label>
               <input type="date" value={form.startDate} onChange={(e) => setForm({ ...form, startDate: e.target.value })} />
             </div>
             <div>
@@ -184,6 +247,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
             {editingId && (
               <button type="button" className="btn ghost" onClick={() => {
                 setEditingId(null);
+                setCls(BLANK_CLASS);
                 setForm({ teacherId: '', offeringId: '', startDate: '', endDate: '', status: 'Active' });
               }}>Cancel edit</button>
             )}
@@ -211,14 +275,23 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
           <div className="tbl-wrap">
             <table>
               <thead>
-                <tr><th>Teacher</th><th>Subject</th><th>Class</th><th>Period</th><th>Status</th><th>Actions</th></tr>
+                <tr>
+                  <th>Teacher</th><th>Subject</th><th>Department</th><th>Programme</th>
+                  <th>Session</th><th>Semester</th><th>Shift</th><th>Group</th>
+                  <th>Period</th><th>Status</th><th>Actions</th>
+                </tr>
               </thead>
               <tbody>
                 {shown.map((a) => (
                   <tr key={a.id} style={a.active === false ? { opacity: 0.55 } : undefined}>
                     <td><b>{a.teacherName}</b><div className="muted" style={{ fontSize: 12 }}>{a.teacherId}{a.demoData ? ' · demo' : ''}</div></td>
                     <td><b>{a.subjectLabel}</b></td>
-                    <td>{a.department}<div className="muted" style={{ fontSize: 12 }}>{a.classLabel}</div></td>
+                    <td>{a.department}</td>
+                    <td>{a.programme}</td>
+                    <td>{a.session}</td>
+                    <td>{a.semester}</td>
+                    <td>{a.shift}</td>
+                    <td>{a.groupName ? `Group ${a.groupName}` : 'Whole class'}</td>
                     <td>{a.startDate || a.endDate ? `${a.startDate || '…'} → ${a.endDate || '…'}` : '—'}</td>
                     <td>{a.active === false ? 'Inactive' : 'Active'}{a.workloadOverride ? <div className="muted" style={{ fontSize: 12 }}>workload override</div> : null}</td>
                     <td>

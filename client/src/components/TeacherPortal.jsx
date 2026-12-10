@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { HelpButton } from './Help.jsx';
 import jsQR from 'jsqr';
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES, academicLists, groupsForScope, programmesForDepartment, semestersForProgramme, semesterMaxForProgramme, fixSemesterFor } from '../api.js';
 import QrCard from './QrCard.jsx';
@@ -96,7 +97,7 @@ function ClassWiseAttendance({ goTo }) {
   const pctCell = (c) => (c.eligible ? `${c.percentage}%` : '—');
   return (
     <div className="card">
-      <h3>{view === 'class' ? 'Class-wise Attendance' : 'Teacher-wise Attendance'}</h3>
+      <h3>{view === 'class' ? 'Class-wise Attendance' : 'Teacher-wise Attendance'} <HelpButton guide="dashboard" /></h3>
       <div className="row" style={{ marginBottom: 8 }}>
         <button className={`btn small ${view === 'class' ? '' : 'ghost'}`} onClick={() => { setView('class'); setOpen(''); }}>Class-wise</button>
         <button className={`btn small ${view === 'teacher' ? '' : 'ghost'}`} onClick={() => { setView('teacher'); setOpen(''); }}>Teacher-wise</button>
@@ -502,10 +503,38 @@ function LifecycleLectures({ teacher = null, data = null }) {
   }
 
   const chipFor = (s) => (s === 'Open' ? 'present' : s === 'Cancelled' ? 'absent' : s === 'Closed' ? 'late' : 'none');
+  /* Owner (10C): teacher view is LECTURE-WISE — Morning section,
+     Evening section, lectures in period order labelled 1st Lecture,
+     2nd Lecture, 3rd Lecture… with the college period number (from
+     the period templates, e.g. Evening Period 7-10) and time. */
+  const ordinal = (n) => `${n}${n === 1 ? 'st' : n === 2 ? 'nd' : n === 3 ? 'rd' : 'th'} Lecture`;
+  const periodOf = (l) => {
+    const templates = data ? academicLists(data).periodTemplates : [];
+    for (const t of templates) {
+      if (t.shift && l.shift && t.shift !== l.shift) continue;
+      const hit = (t.periods || []).find((p) => (p.start || p.startTime) === l.startTime && (p.end || p.endTime) === l.endTime);
+      if (hit) return hit.number || hit.period || null;
+    }
+    return null;
+  };
+  const grouped = (() => {
+    const byDateShift = new Map();
+    [...(rows || [])]
+      .sort((a, b) => String(a.date).localeCompare(String(b.date))
+        || String(a.shift).localeCompare(String(b.shift))
+        || String(a.startTime || '').localeCompare(String(b.startTime || '')))
+      .forEach((l) => {
+        const key = `${l.date}|${l.shift || ''}`;
+        if (!byDateShift.has(key)) byDateShift.set(key, { date: l.date, shift: l.shift || '', lectures: [] });
+        byDateShift.get(key).lectures.push(l);
+      });
+    return [...byDateShift.values()];
+  })();
+  const subjectLabel = (l) => (l.subjectCode && l.subjectCode !== l.subject ? `${l.subjectCode} — ${l.subject}` : l.subject);
   return (
     <div className="card" style={{ marginBottom: 16 }}>
-      <h3>{teacher ? 'My Lectures — Scheduled & Open' : 'Lectures — Scheduled & Open'}</h3>
-      <p className="muted">Lectures generated from the Timetable appear here as <b>Scheduled</b>. Open a lecture when the class starts — attendance can only be marked while it is Open — and Close it when the class ends. Ad-hoc lectures started from Mark Attendance are created already Open.</p>
+      <h3>{teacher ? 'My Lectures — Lecture-wise (Morning / Evening)' : 'Lectures — Scheduled & Open'} <HelpButton guide="lectures" /></h3>
+      <p className="muted">Your lectures in order — <b>1st Lecture, 2nd Lecture, 3rd Lecture…</b> within Morning and Evening, with period number and time. Open a lecture when the class starts — attendance can only be marked while it is Open — and Close it when the class ends.</p>
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok">{msg}</div>}
       <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', margin: '6px 0' }}>
@@ -542,37 +571,42 @@ function LifecycleLectures({ teacher = null, data = null }) {
             </select></div>
         </>)}
       </div>
-      {rows === null ? <p className="muted">Loading…</p> : (
-        <div className="tbl-wrap">
-          <table><thead><tr><th>Date</th><th>Time</th><th>Subject</th><th>Class</th>{isAdmin && <th>Teacher</th>}<th>Marked</th><th>Status</th><th></th></tr></thead>
-            <tbody>{rows.map((l) => (
-              <tr key={l.id}>
-                <td style={{ whiteSpace: 'nowrap' }}>{l.date}</td>
-                <td style={{ whiteSpace: 'nowrap' }}>{l.startTime ? `${l.startTime}–${l.endTime}` : '—'}{l.room ? <><br /><span className="muted">{l.room}</span></> : null}</td>
-                <td>{l.subject}{l.timetableId ? <><br /><span className="muted">Timetable</span></> : <><br /><span className="muted">Ad-hoc</span></>}</td>
-                <td>{l.department}<br /><span className="muted">{l.session} · {l.shift}</span></td>
-                {isAdmin && <td>{l.teacherName}</td>}
-                <td>{l.marked}/{l.total}</td>
-                <td><span className={`chip ${chipFor(l.status)}`}>{l.status}</span>{l.status === 'Cancelled' && l.cancelReason ? <><br /><span className="muted">{l.cancelReason}</span></> : null}</td>
-                <td style={{ whiteSpace: 'nowrap' }}>
-                  {l.status === 'Scheduled' && <button className="btn small green" onClick={() => act(l, 'open')}>Open</button>}
-                  {l.status === 'Open' && <button className="btn small red" onClick={() => act(l, 'close')}>Close</button>}
-                  {isAdmin && (l.status === 'Scheduled' || l.status === 'Open') && <> <button className="btn small ghost" onClick={() => act(l, 'cancel')}>Cancel</button></>}
-                  {isAdmin && l.status === 'Closed' && <> <button className="btn small amber" onClick={() => act(l, 'reopen')}>Reopen</button></>}
-                  {isAdmin && (l.status === 'Scheduled' || l.status === 'Open') && (
-                    <span style={{ display: 'inline-flex', gap: 4, marginLeft: 6, alignItems: 'center' }}>
-                      <select value={reassignTo[l.id] || ''} onChange={(e) => setReassignTo((m) => ({ ...m, [l.id]: e.target.value }))} aria-label="New teacher for this lecture">
-                        <option value="">Reassign to…</option>
-                        {lecTeachers.filter((t) => t.active !== false && t.teacherId !== l.teacherId).map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId})</option>)}
-                      </select>
-                      <button className="btn small" onClick={() => reassignLecture(l)}>Reassign</button>
-                    </span>
-                  )}
-                </td>
-              </tr>))}
-            </tbody></table>
+      {rows === null ? <p className="muted">Loading…</p> : grouped.map((g) => (
+        <div key={`${g.date}|${g.shift}`} style={{ marginTop: 14 }}>
+          <h4 style={{ margin: '0 0 6px' }}>{g.shift ? `${g.shift} — ` : ''}{g.date}</h4>
+          <div className="tbl-wrap">
+            <table><thead><tr><th>Lecture</th><th>Time</th><th>Subject</th><th>Class</th><th>Group</th><th>Room</th>{isAdmin && <th>Teacher</th>}<th>Marked</th><th>Status</th><th></th></tr></thead>
+              <tbody>{g.lectures.map((l, i) => (
+                <tr key={l.id}>
+                  <td style={{ whiteSpace: 'nowrap' }}><b>{ordinal(i + 1)}</b>{periodOf(l) ? <><br /><span className="muted">Period {periodOf(l)}</span></> : null}</td>
+                  <td style={{ whiteSpace: 'nowrap' }}>{l.startTime ? `${l.startTime}–${l.endTime}` : '—'}</td>
+                  <td>{subjectLabel(l)}{l.timetableId ? <><br /><span className="muted">Timetable</span></> : <><br /><span className="muted">Ad-hoc</span></>}</td>
+                  <td>{l.department}<br /><span className="muted">{[l.programme, l.session, l.semester ? `${l.semester} Sem` : ''].filter(Boolean).join(' · ')}</span></td>
+                  <td>{l.groupName ? `Group ${l.groupName}` : 'Whole class'}</td>
+                  <td>{l.room || '—'}</td>
+                  {isAdmin && <td>{l.teacherName}</td>}
+                  <td>{l.marked}/{l.total}</td>
+                  <td><span className={`chip ${chipFor(l.status)}`}>{l.status}</span>{l.status === 'Cancelled' && l.cancelReason ? <><br /><span className="muted">{l.cancelReason}</span></> : null}</td>
+                  <td style={{ whiteSpace: 'nowrap' }}>
+                    {l.status === 'Scheduled' && <button className="btn small green" onClick={() => act(l, 'open')}>Open</button>}
+                    {l.status === 'Open' && <button className="btn small red" onClick={() => act(l, 'close')}>Close</button>}
+                    {isAdmin && (l.status === 'Scheduled' || l.status === 'Open') && <> <button className="btn small ghost" onClick={() => act(l, 'cancel')}>Cancel</button></>}
+                    {isAdmin && l.status === 'Closed' && <> <button className="btn small amber" onClick={() => act(l, 'reopen')}>Reopen</button></>}
+                    {isAdmin && (l.status === 'Scheduled' || l.status === 'Open') && (
+                      <span style={{ display: 'inline-flex', gap: 4, marginLeft: 6, alignItems: 'center' }}>
+                        <select value={reassignTo[l.id] || ''} onChange={(e) => setReassignTo((m) => ({ ...m, [l.id]: e.target.value }))} aria-label="New teacher for this lecture">
+                          <option value="">Reassign to…</option>
+                          {lecTeachers.filter((t) => t.active !== false && t.teacherId !== l.teacherId).map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId})</option>)}
+                        </select>
+                        <button className="btn small" onClick={() => reassignLecture(l)}>Reassign</button>
+                      </span>
+                    )}
+                  </td>
+                </tr>))}
+              </tbody></table>
+          </div>
         </div>
-      )}
+      ))}
       {rows && rows.length === 0 && <p className="muted">No {showAll ? '' : 'scheduled or open '}lectures{teacher ? ' assigned to you' : ''} right now. Timetable lectures appear here automatically; ad-hoc lectures appear once marking starts.</p>}
     </div>
   );
@@ -1085,7 +1119,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
 
   return (
     <div className="card">
-      <h3>Register</h3>
+      <h3>Register <HelpButton guide="register" /></h3>
       <div className="tabs">
         {/* Teacher accounts AND subjects are created by the Admin only
             (Phase 9A — server-enforced too). Teachers register students
@@ -1402,7 +1436,7 @@ export function QrCards({ data, refresh, teacher = null }) {
 
   return (
     <div className="card">
-      <h3>QR ID Cards</h3>
+      <h3>QR ID Cards <HelpButton guide="cards" /></h3>
       <div className="row no-print">
         <div><label>Department</label>
           <select value={f.department} onChange={(e) => setF({ ...f, department: e.target.value })}>
@@ -1617,7 +1651,7 @@ export function Scanner({ data, teacher }) {
   const lateCount = roster.filter((s) => s.status === 'Late').length;
   return (
     <div className="card">
-      <h3>Scanner Console — {teacher.name} ({teacher.teacherId})</h3>
+      <h3>Scanner Console — {teacher.name} ({teacher.teacherId}) <HelpButton guide="attendance" /></h3>
       <p className="muted">Select the lecture you are taking: Department + Session + Shift + Subject. Only that class's students can be marked.</p>
       <ScopeFilters data={data} scope={scope} setScope={setScope} includeSubject />
       {!ready && <div className="error" style={{ marginTop: 10 }}>Select Department, Session, Shift and Subject to open the roster.</div>}
@@ -1782,7 +1816,7 @@ export function Leaves({ approverName = '', isAdmin = false, data = null }) {
   return (
     <div>
       <div className="card">
-        <h3>Leave Applications</h3>
+        <h3>Leave Applications <HelpButton guide="leaves" /></h3>
         <div className="row no-print" style={{ alignItems: 'end', marginBottom: 10 }}>
           <div><label>Status</label>
             <select value={fStatus} onChange={(e) => setFStatus(e.target.value)}>
@@ -2014,7 +2048,7 @@ export function MyAccount({ teacher, onPasswordChanged = null }) {
   return (
     <div>
       <div className="card">
-        <h3>My Account</h3>
+        <h3>My Account <HelpButton guide="account" /></h3>
         <table><tbody>
           <tr><td style={{ width: 180 }}><b>Name</b></td><td>{teacher.name}</td></tr>
           <tr><td><b>Teacher ID</b></td><td>{teacher.teacherId}</td></tr>
@@ -2070,7 +2104,7 @@ export function MySubjects({ teacher, data }) {
   const hasAny = groupList.some((g) => g.subjects.length > 0);
   return (
     <div className="card">
-      <h3>My Subjects</h3>
+      <h3>My Subjects <HelpButton guide="mySubjects" /></h3>
       <p className="muted">The subjects assigned to you, grouped by class. Lecture counts and recent lectures come from your own lectures.</p>
       {err && <div className="error">{err}</div>}
       {lectures === null && <p className="muted">Loading…</p>}
