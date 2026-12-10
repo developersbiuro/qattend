@@ -297,6 +297,24 @@ function safeStudent(s, { gcRoll = true } = {}) {
   return rest;
 }
 
+/* Phase 8 (Part 2): an admin record's password hash and reset-code
+   material must NEVER leave the server either — every admin object
+   in a response goes through safeAdmin(). The record's own `role`
+   ('superadmin' | 'hod') is part of the safe shape: the client
+   labels the account and the Super Admin alone sees the HODs
+   section. */
+function safeAdmin(a) {
+  if (!a) return a;
+  const { password, resetCodeHash, resetCodeExpiresAt, ...rest } = a;
+  return rest;
+}
+function adminByLoginId(id) {
+  return (db().admins || []).find((x) => (x.loginId || x.id) === id) || null;
+}
+function adminById(id) {
+  return (db().admins || []).find((x) => x.id === id) || null;
+}
+
 /* ---------------- Phase 2: teacher assignments ---------------------- */
 /* GAP-006 (Spec 2 Parts 5 + 17): a teacher is bound to assigned class
    scopes. An assignment is { department, session, shift, subjects[] };
@@ -412,7 +430,7 @@ const SESSION_CREATE_FAILED = { ok: false, error: 'Could not create a session �
    the gate prefix-proof. Both login spellings are public: the
    canonical hyphen form (/api/auth/admin-login) and the slash form
    (/api/auth/admin/login), which are registered as aliases below. */
-const PUBLIC_PATH_RE = /\/(?:health|auth\/(?:admin(?:-login|\/login)|teacher(?:-login|\/login)|student(?:-login|\/login|-activate|\/activate|-reset-password|\/reset-password)))\/?$/;
+const PUBLIC_PATH_RE = /\/(?:health|auth\/(?:admin(?:-login|\/login|-reset-request|\/reset-request|-reset-redeem|\/reset-redeem)|teacher(?:-login|\/login)|student(?:-login|\/login|-activate|\/activate|-reset-password|\/reset-password)))\/?$/;
 
 function isPublicPath(url) {
   const p = String(url || '').split('?')[0];
@@ -454,16 +472,23 @@ async function requireAuth(req, res, next) {
   /* GAP-003 belt-and-braces: deactivation revokes sessions at the
      moment it happens, but a token that somehow survives (e.g. issued
      by an instance whose copy predates the deactivation) must still
-     die here — a deactivated teacher/student record ends the session. */
-  if (sess.role !== 'admin' && record.active === false) {
+     die here — a deactivated record ends the session. Phase 8
+     (Part 2): this now covers ADMIN records too — a deactivated
+     HOD's surviving token dies exactly like a teacher's or a
+     student's (admins were exempt before HOD accounts existed,
+     when the only admin was the root account itself). */
+  if (record.active === false) {
     return res.status(401).json({ ok: false, error: 'Session no longer valid — this account has been deactivated.' });
   }
   req.actor = { role: sess.role, id: sess.id, name: record.name || sess.name, record, token: sess.token };
   /* Phase 7: a teacher flagged mustChangePassword (set on CREATE and
      on Admin password reset) may do nothing with a session except
      change the password, log out, or load the bootstrap — every
-     other protected route answers 403 until the flag clears. */
-  if (sess.role === 'teacher' && record.mustChangePassword === true) {
+     other protected route answers 403 until the flag clears.
+     Phase 8 (Part 2): the same gate covers ADMIN accounts — an HOD
+     created by the Super Admin, or reset by him, must set his own
+     password before the portal opens. */
+  if ((sess.role === 'teacher' || sess.role === 'admin') && record.mustChangePassword === true) {
     const p = String(req.originalUrl || req.url || '').split('?')[0];
     const exempt = /\/(?:auth\/change-password|auth\/logout|bootstrap)\/?$/.test(p);
     if (!exempt) {
@@ -476,6 +501,16 @@ async function requireAuth(req, res, next) {
 function requireAdmin(req, res) {
   if (req.actor && req.actor.role === 'admin') return true;
   res.status(403).json({ ok: false, error: 'Forbidden — only the Super Admin can do this.' });
+  return false;
+}
+/* Phase 8 (Part 2): admin-ACCOUNT management is root-only. An HOD
+   holds full college-wide admin rights through requireAdmin; only
+   the seeded Super Admin record (role 'superadmin') may create,
+   edit, deactivate or reset admin accounts or decide reset
+   requests. */
+function requireSuperAdmin(req, res) {
+  if (req.actor && req.actor.role === 'admin' && req.actor.record && req.actor.record.role === 'superadmin') return true;
+  res.status(403).json({ ok: false, error: 'Forbidden — only the Super Admin can manage admin accounts.' });
   return false;
 }
 function requireStaff(req, res) {
@@ -562,6 +597,13 @@ function notify({ userId, userRole, type, title, message, relatedId = null }) {
 }
 function notifyAdmins(payload) {
   (db().admins || []).forEach((a) => notify({ ...payload, userId: a.id, userRole: 'admin' }));
+}
+/* Phase 8 (Part 2, Addendum 1): some events are for the root Super
+   Admin ONLY — an HOD must never receive (or act on) admin-account
+   business such as another HOD's password-reset request. */
+function notifySuperAdmins(payload) {
+  (db().admins || []).filter((a) => a.role === 'superadmin' && a.active !== false)
+    .forEach((a) => notify({ ...payload, userId: a.id, userRole: 'admin' }));
 }
 function notifyStudent(student, payload) {
   if (student) notify({ ...payload, userId: student.id, userRole: 'student' });
@@ -737,23 +779,37 @@ app.post(['/api/auth/teacher-login', '/api/auth/teacher/login'], async (req, res
   res.json({ ok: true, teacher: safe, token });
 });
 
+/* Admin login (Phase 8, Part 2): authenticates against the ADMINS
+   LIST by loginId — the root Super Admin and every HOD the Super
+   Admin created. The session role stays 'admin' (full college-wide
+   rights); the RECORD's role ('superadmin' | 'hod') is what the
+   response returns and what requireSuperAdmin checks. A deactivated
+   account is refused only AFTER the password verifies — a wrong
+   password always gets the same generic 401, so the response never
+   reveals whether a loginId exists or what state it is in. */
 app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) => {
   const { adminId, password } = req.body || {};
   const id = String(adminId || '').trim();
   const acctKey = `acct:admin:${id}`;
   if (!(await throttleGate(req, res, acctKey, THROTTLE_ACCOUNT))) return;
-  const a = (db().admins || []).find((x) => x.id === id);
+  const a = adminByLoginId(id);
+  const roleName = a && a.role === 'hod' ? 'HOD' : 'Super Admin';
   if (!a || !verifyPassword(password, a.password)) {
     await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
-    await auditAuth('login-failed', 'admin', id, a ? a.name : '', 'Failed Super Admin login — invalid ID or password');
+    await auditAuth('login-failed', 'admin', id, a ? a.name : '', 'Failed admin login — invalid ID or password');
     return res.status(401).json({ ok: false, error: 'Invalid Super Admin ID or password' });
   }
+  if (a.active === false) {
+    await auditAuth('login-failed', 'admin', id, a.name, `${roleName} login refused — account deactivated`);
+    return res.status(403).json({ ok: false, error: 'This admin account has been deactivated — contact the Super Admin.' });
+  }
   await throttle.success(acctKey);
-  await auditAuth('login-success', 'admin', a.id, a.name, 'Super Admin signed in');
-  const { password: _pw, ...safe } = a;
+  await auditAuth('login-success', 'admin', a.id, a.name, `${roleName} signed in`);
+  a.lastLogin = new Date().toISOString();
+  store.persist();
   const token = await issueSession('admin', a.id, a.name);
   if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
-  res.json({ ok: true, admin: { ...safe, role: 'superadmin' }, token });
+  res.json({ ok: true, admin: safeAdmin(a), token });
 });
 
 /* Student login (Phase 2, GAP-001): College Roll No + PASSWORD. The
@@ -872,6 +928,89 @@ app.post(['/api/auth/student-reset-password', '/api/auth/student/reset-password'
   res.json({ ok: true, message: 'Password updated — log in with your new password.' });
 });
 
+/* HOD forgot-password (Phase 8, Part 2 Addendum 1) — mirrors the
+   owner's standing rule from his other system: a staff password is
+   NEVER reset on request alone; the Super Admin must approve first.
+   Step 1 (this route): an admin enters his loginId and a PENDING
+   request is recorded for the Super Admin, who is notified in-app.
+   The response is IDENTICAL whether the loginId is unknown, belongs
+   to the root Super Admin (excluded from this flow by design — its
+   recovery stays out-of-band with the owner), is deactivated, or
+   already has a pending request: nothing here enumerates accounts.
+   Every submission counts toward the account + IP throttle, like
+   every other credential endpoint. */
+app.post(['/api/auth/admin-reset-request', '/api/auth/admin/reset-request'], async (req, res) => {
+  const { loginId } = req.body || {};
+  const id = String(loginId || '').trim();
+  const acctKey = `acct:admin-reset-req:${id}`;
+  if (!(await throttleGate(req, res, acctKey, THROTTLE_ACCOUNT))) return;
+  await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
+  const a = adminByLoginId(id);
+  if (a && a.role !== 'superadmin' && a.active !== false) {
+    if (!Array.isArray(db().adminResetRequests)) db().adminResetRequests = [];
+    const alreadyPending = db().adminResetRequests.some((r) => r.adminId === a.id && r.status === 'pending');
+    if (!alreadyPending) {
+      if (!db().counters) db().counters = {};
+      db().counters.adminResetRequest = (db().counters.adminResetRequest || 0) + 1;
+      const entry = {
+        id: `ARR-${db().counters.adminResetRequest}`,
+        loginId: a.loginId || a.id, adminId: a.id, name: a.name,
+        status: 'pending', requestedAt: new Date().toISOString(), decidedAt: null, decidedBy: null,
+      };
+      db().adminResetRequests.push(entry);
+      store.persist();
+      await store.saveNow();
+      await auditAuth('admin-reset-request', 'admin', entry.loginId, a.name, `Password reset requested for HOD ${a.name} (${entry.loginId}) — awaiting Super Admin approval`);
+      notifySuperAdmins({
+        type: 'admin-reset-request',
+        title: 'HOD password reset request',
+        message: `${a.name} (${entry.loginId}) has requested a password reset. Approve or reject it in the HODs section — approving shows you a one-time code to hand over.`,
+        relatedId: entry.id,
+      });
+    }
+  }
+  res.json({ ok: true, message: 'Request received. If this login ID belongs to an HOD account, the Super Admin has been asked to approve it — he will give you a one-time reset code once approved.' });
+});
+
+/* Step 3 (approval itself is a Super-Admin route further below):
+   the HOD redeems the one-time code the Super Admin handed him.
+   The code is the same machinery as the student codes — scrypt hash
+   at rest, 30-minute expiry, single use — and redeeming it sets the
+   new password, clears mustChangePassword and revokes EVERY session
+   of that admin. Failures are generic: unknown loginId, the root
+   account and a wrong code are indistinguishable. */
+app.post(['/api/auth/admin-reset-redeem', '/api/auth/admin/reset-redeem'], async (req, res) => {
+  const { loginId, code, newPassword } = req.body || {};
+  const id = String(loginId || '').trim();
+  const acctKey = `acct:admin-reset:${id}`;
+  if (!(await throttleGate(req, res, acctKey, THROTTLE_ACCOUNT))) return;
+  const fail = async (status, error) => { await throttleFailure(req, acctKey, THROTTLE_ACCOUNT); return res.status(status).json({ ok: false, error }); };
+  const a = adminByLoginId(id);
+  if (!a || a.role === 'superadmin') return fail(401, 'Invalid login ID or reset code');
+  if (a.active === false) return res.status(403).json({ ok: false, error: 'This admin account has been deactivated — contact the Super Admin.' });
+  if (!a.resetCodeHash || !a.resetCodeExpiresAt) return fail(400, 'No reset code is active for this account — the Super Admin must approve a reset request first.');
+  if (new Date(a.resetCodeExpiresAt).getTime() <= Date.now()) {
+    delete a.resetCodeHash; delete a.resetCodeExpiresAt; store.persist();
+    return fail(400, 'This reset code has expired — request a new one from the login screen.');
+  }
+  if (!code || !verifyPassword(String(code).trim(), a.resetCodeHash)) return fail(401, 'Invalid login ID or reset code');
+  if (!newPassword || String(newPassword).length < 6) {
+    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
+  }
+  a.password = hashPassword(newPassword);
+  delete a.resetCodeHash; delete a.resetCodeExpiresAt;
+  a.mustChangePassword = false;
+  const approved = (db().adminResetRequests || []).find((r) => r.adminId === a.id && r.status === 'approved');
+  if (approved) approved.status = 'redeemed';
+  store.persist();
+  await sessions.removeForUser('admin', a.id);
+  await store.saveNow();
+  await auditAuth('admin-reset-redeemed', 'admin', a.loginId || a.id, a.name, 'HOD password reset with the Super-Admin-approved one-time code; all sessions revoked');
+  store.persist();
+  await throttle.success(acctKey);
+  res.json({ ok: true, message: 'Password updated — log in with your new password.' });
+});
+
 /* Everything below this line requires a valid session token. */
 app.use(requireAuth);
 
@@ -879,7 +1018,7 @@ app.post('/api/auth/logout', async (req, res) => {
   // The invalidation (a delete in the sessions collection) must be
   // durable before we confirm it — same serverless reasoning as the
   // logins.
-  await auditAuth('logout', req.actor.role, req.actor.id, req.actor.name, `${req.actor.role === 'admin' ? 'Super Admin' : req.actor.role === 'teacher' ? 'Teacher' : 'Student'} signed out`);
+  await auditAuth('logout', req.actor.role, req.actor.id, req.actor.name, `${req.actor.role === 'admin' ? (req.actor.record && req.actor.record.role === 'hod' ? 'HOD' : 'Super Admin') : req.actor.role === 'teacher' ? 'Teacher' : 'Student'} signed out`);
   await sessions.remove(req.actor.token);
   res.json({ ok: true });
 });
@@ -914,9 +1053,13 @@ app.post('/api/auth/change-password', async (req, res) => {
   if (a.role === 'student') a.record.passwordHash = hashPassword(newPassword);
   else a.record.password = hashPassword(newPassword);
   /* Phase 7: a successful self-service change clears the teacher's
-     mustChangePassword flag (the audited password-change below is
-     unchanged). */
-  if (a.role === 'teacher' && a.record.mustChangePassword) a.record.mustChangePassword = false;
+     mustChangePassword flag. Phase 8 (Part 2, Addendum 2): the same
+     clearing covers ADMIN accounts — this route is also how the
+     Super Admin changes his OWN password (verified against his
+     admins-list record above: for non-students `stored` is the
+     record's `password` field) and how an HOD replaces a temporary
+     password the Super Admin set. */
+  if ((a.role === 'teacher' || a.role === 'admin') && a.record.mustChangePassword) a.record.mustChangePassword = false;
   store.persist();
   // The password change (main document) and the invalidation of the
   // user's other sessions (sessions collection) must both be durable
@@ -925,7 +1068,7 @@ app.post('/api/auth/change-password', async (req, res) => {
   await store.saveNow();
   await addAudit({
     type: 'password-change', ...auditActor(req),
-    reason: `${a.role === 'student' ? 'Student' : a.role === 'teacher' ? 'Teacher' : 'Super Admin'} changed his own password; other sessions signed out`,
+    reason: `${a.role === 'student' ? 'Student' : a.role === 'teacher' ? 'Teacher' : a.record && a.record.role === 'hod' ? 'HOD' : 'Super Admin'} changed his own password; other sessions signed out`,
   });
   store.persist();
   res.json({ ok: true });
@@ -1353,6 +1496,203 @@ app.post('/api/students/:id/issue-reset-code', async (req, res) => {
   });
   store.persist();
   res.json({ ok: true, code, expiresAt: st.resetCodeExpiresAt, studentName: st.name, collegeRoll: st.collegeRoll });
+});
+
+/* ---------------- Phase 8 (Part 2): HOD admin accounts ------------
+   The Super Admin (and ONLY the Super Admin — requireSuperAdmin)
+   manages admin accounts: HODs are created here with role 'hod'
+   forced (a request body can never mint another superadmin), and
+   the root Super Admin record can never be a target of edit /
+   reset / deactivation through any route. There is deliberately
+   NO delete route for admins — deactivation is the only removal,
+   exactly like teachers and students. Every action is audited with
+   the target named; passwords and codes never appear in a response
+   (safeAdmin) or in the audit trail. */
+function adminTargetOr404(req, res) {
+  const t = adminById(req.params.id);
+  if (!t) { res.status(404).json({ ok: false, error: 'Admin account not found' }); return null; }
+  return t;
+}
+function refuseRootTarget(res, t) {
+  if (t.role === 'superadmin') {
+    res.status(403).json({ ok: false, error: 'The root Super Admin account cannot be changed from here.' });
+    return true;
+  }
+  return false;
+}
+function activeDepartmentExists(name) {
+  return ((db().academic && db().academic.departments) || []).some((d) => d.name === name && d.active !== false);
+}
+
+app.get('/api/admins', (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  res.json({ ok: true, admins: (db().admins || []).map(safeAdmin) });
+});
+
+app.post('/api/admins', async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const b = req.body || {};
+  const name = String(b.name || '').trim();
+  const loginId = String(b.loginId || '').trim();
+  const department = String(b.department || '').trim();
+  if (!name) return res.status(400).json({ ok: false, error: 'Missing field: name' });
+  if (!loginId) return res.status(400).json({ ok: false, error: 'Missing field: loginId' });
+  if (!b.password || String(b.password).length < 6) return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
+  if (!department || !activeDepartmentExists(department)) {
+    return res.status(400).json({ ok: false, error: 'Choose a valid department — the HOD\'s home department must be an active department in Academic Structure.' });
+  }
+  if (adminByLoginId(loginId)) return res.status(400).json({ ok: false, error: 'An admin with this Login ID already exists' });
+  const initialSecret = String(b.password);
+  const a = {
+    id: loginId, loginId, name, role: 'hod', department,
+    password: hashPassword(initialSecret),
+    active: true, mustChangePassword: true,
+    createdAt: new Date().toISOString(), lastLogin: null,
+  };
+  db().admins.push(a);
+  await addAudit({
+    type: 'admin-create', ...auditActor(req),
+    reason: `HOD account created: ${a.name} (${a.loginId}), home department ${a.department} — full admin rights; must set his own password at first login`,
+  });
+  store.persist();
+  await store.saveNow();
+  res.json({ ok: true, admin: safeAdmin(a) });
+});
+
+app.put('/api/admins/:id', async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const t = adminTargetOr404(req, res); if (!t) return;
+  if (refuseRootTarget(res, t)) return;
+  const b = req.body || {};
+  const changed = [];
+  if (b.name !== undefined) {
+    const name = String(b.name || '').trim();
+    if (!name) return res.status(400).json({ ok: false, error: 'Name cannot be empty.' });
+    if (name !== t.name) { t.name = name; changed.push('name'); }
+  }
+  if (b.department !== undefined) {
+    const department = String(b.department || '').trim();
+    if (!activeDepartmentExists(department)) {
+      return res.status(400).json({ ok: false, error: 'Choose a valid department — it must be an active department in Academic Structure.' });
+    }
+    if (department !== t.department) { t.department = department; changed.push('department'); }
+  }
+  await addAudit({
+    type: 'admin-edit', ...auditActor(req),
+    reason: `HOD account edited: ${t.name} (${t.loginId || t.id})${changed.length ? ` — changed: ${changed.join(', ')}` : ' — no changes'}`,
+  });
+  store.persist();
+  await store.saveNow();
+  res.json({ ok: true, admin: safeAdmin(t) });
+});
+
+/* Direct reset by the Super Admin (the alternative to the approved
+   forgot-password flow): the new password is temporary — the HOD
+   must replace it at next login — and every existing session of
+   that admin dies immediately. */
+app.post('/api/admins/:id/reset-password', async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const t = adminTargetOr404(req, res); if (!t) return;
+  if (refuseRootTarget(res, t)) return;
+  const password = req.body && req.body.password;
+  if (!password || !String(password).trim()) return res.status(400).json({ ok: false, error: 'New password is required' });
+  if (String(password).length < 6) return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
+  const newSecret = String(password);
+  t.password = hashPassword(newSecret);
+  t.mustChangePassword = true;
+  delete t.resetCodeHash; delete t.resetCodeExpiresAt;
+  await addAudit({
+    type: 'admin-reset', ...auditActor(req),
+    reason: `HOD password reset by Super Admin: ${t.name} (${t.loginId || t.id}) — all sessions signed out; must set his own password at next login`,
+  });
+  store.persist();
+  await sessions.removeForUser('admin', t.id);
+  await store.saveNow();
+  res.json({ ok: true, loginId: t.loginId || t.id });
+});
+
+app.post('/api/admins/:id/deactivate', async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const t = adminTargetOr404(req, res); if (!t) return;
+  if (refuseRootTarget(res, t)) return;
+  t.active = false;
+  delete t.resetCodeHash; delete t.resetCodeExpiresAt;
+  await addAudit({
+    type: 'admin-deactivate', ...auditActor(req),
+    reason: `HOD account deactivated: ${t.name} (${t.loginId || t.id}) — all sessions signed out; login refused until reactivated`,
+  });
+  store.persist();
+  await sessions.removeForUser('admin', t.id);
+  await store.saveNow();
+  res.json({ ok: true, admin: safeAdmin(t) });
+});
+
+app.post('/api/admins/:id/reactivate', async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const t = adminTargetOr404(req, res); if (!t) return;
+  if (refuseRootTarget(res, t)) return;
+  t.active = true;
+  await addAudit({
+    type: 'admin-reactivate', ...auditActor(req),
+    reason: `HOD account reactivated: ${t.name} (${t.loginId || t.id})`,
+  });
+  store.persist();
+  await store.saveNow();
+  res.json({ ok: true, admin: safeAdmin(t) });
+});
+
+/* Forgot-password decisions (Addendum 1): the Super Admin reviews
+   pending HOD reset requests in the HODs section. Approving issues
+   the one-time code — its PLAINTEXT is returned exactly once, in
+   this response, for the Super Admin to hand to the HOD; only the
+   scrypt hash is stored, it expires after 30 minutes, and redeeming
+   it revokes every session of that admin. */
+app.get('/api/admin-reset-requests', (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const list = [...(db().adminResetRequests || [])].reverse();
+  res.json({ ok: true, requests: list });
+});
+
+app.post('/api/admin-reset-requests/:id/approve', async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const r = (db().adminResetRequests || []).find((x) => x.id === req.params.id);
+  if (!r) return res.status(404).json({ ok: false, error: 'Reset request not found' });
+  if (r.status !== 'pending') return res.status(400).json({ ok: false, error: `This request is already ${r.status}.` });
+  const t = adminById(r.adminId);
+  if (!t || t.role === 'superadmin' || t.active === false) {
+    return res.status(400).json({ ok: false, error: 'The account for this request can no longer be reset this way.' });
+  }
+  const code = String(crypto.randomInt(100000, 1000000));
+  t.resetCodeHash = hashPassword(code);
+  t.resetCodeExpiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+  r.status = 'approved';
+  r.decidedAt = new Date().toISOString();
+  r.decidedBy = req.actor.id;
+  store.persist();
+  await store.saveNow();
+  await addAudit({
+    type: 'admin-reset-approved', ...auditActor(req),
+    reason: `HOD password reset request approved for ${t.name} (${t.loginId || t.id}) — one-time code issued (expires in 30 minutes)`,
+  });
+  store.persist();
+  res.json({ ok: true, code, expiresAt: t.resetCodeExpiresAt, loginId: t.loginId || t.id, name: t.name });
+});
+
+app.post('/api/admin-reset-requests/:id/reject', async (req, res) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const r = (db().adminResetRequests || []).find((x) => x.id === req.params.id);
+  if (!r) return res.status(404).json({ ok: false, error: 'Reset request not found' });
+  if (r.status !== 'pending') return res.status(400).json({ ok: false, error: `This request is already ${r.status}.` });
+  r.status = 'rejected';
+  r.decidedAt = new Date().toISOString();
+  r.decidedBy = req.actor.id;
+  await addAudit({
+    type: 'admin-reset-rejected', ...auditActor(req),
+    reason: `HOD password reset request rejected for ${r.name} (${r.loginId})`,
+  });
+  store.persist();
+  await store.saveNow();
+  res.json({ ok: true, request: r });
 });
 
 /* Teacher creation is a Super Admin action. The password is stored

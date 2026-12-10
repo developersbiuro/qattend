@@ -1312,9 +1312,247 @@ function TimetableManager({ data }) {
   );
 }
 
-export default function AdminPortal({ data, refresh, tab = 'dashboard', preset = null, goTo }) {
+/* Phase 8 (Part 2): HOD (Head of Department) admin accounts — visible
+   ONLY to the root Super Admin (the sidebar item is filtered in
+   App.jsx and every route below is requireSuperAdmin on the server).
+   An HOD holds FULL admin rights; only admin-account management is
+   root-only. Accounts are never deleted — deactivation is the only
+   removal. The section also carries the forgot-password approvals
+   (Addendum 1): approving a request shows the one-time code ONCE,
+   here, for the Super Admin to hand to the HOD. */
+function HodManagement({ data }) {
+  const [admins, setAdmins] = useState(null);
+  const [requests, setRequests] = useState([]);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const [form, setForm] = useState({ name: '', loginId: '', department: '', password: '' });
+  const [newPw, setNewPw] = useState({});
+  const [editId, setEditId] = useState('');
+  const [editForm, setEditForm] = useState({ name: '', department: '' });
+  const [issued, setIssued] = useState(null); // { code, name, loginId, expiresAt } — shown once
+  const departments = academicLists(data).departments;
+
+  async function load() {
+    try {
+      const [a, r] = await Promise.all([api.get('/api/admins'), api.get('/api/admin-reset-requests')]);
+      setAdmins(a.admins || []);
+      setRequests(r.requests || []);
+    } catch (ex) { setErr(ex.message); }
+  }
+  useEffect(() => { load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function createHod(e) {
+    e.preventDefault();
+    setMsg(''); setErr('');
+    try {
+      const r = await api.post('/api/admins', form);
+      setMsg(`HOD account created for ${r.admin.name} (${r.admin.loginId}) — he/she signs in with the initial password and must set a new one at first login.`);
+      setForm({ name: '', loginId: '', department: '', password: '' });
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  async function resetPassword(a) {
+    const pw = (newPw[a.loginId] || '').trim();
+    if (!pw) { setErr(`Type a new password for ${a.name} first.`); return; }
+    setMsg(''); setErr('');
+    try {
+      await api.post(`/api/admins/${a.id}/reset-password`, { password: pw });
+      setMsg(`Password reset for ${a.name} (${a.loginId}) — he/she logs in with the new password and must replace it at login. All his/her sessions were signed out.`);
+      setNewPw((m) => ({ ...m, [a.loginId]: '' }));
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  async function toggleActive(a) {
+    setMsg(''); setErr('');
+    if (a.active !== false) {
+      if (!window.confirm(`Deactivate HOD "${a.name}" (${a.loginId})?\n\nHe/she will be logged out everywhere and cannot log in until reactivated. His/her history stays untouched.`)) return;
+    }
+    try {
+      await api.post(`/api/admins/${a.id}/${a.active === false ? 'reactivate' : 'deactivate'}`, {});
+      setMsg(a.active === false ? `${a.name} (${a.loginId}) reactivated.` : `${a.name} (${a.loginId}) deactivated — all sessions signed out.`);
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  function startEdit(a) {
+    setEditId(a.id);
+    setEditForm({ name: a.name, department: a.department || '' });
+    setMsg(''); setErr('');
+  }
+  async function saveEdit(a) {
+    setMsg(''); setErr('');
+    try {
+      const r = await api.put(`/api/admins/${a.id}`, editForm);
+      setMsg(`Saved — ${r.admin.name} (${r.admin.loginId}), home department ${r.admin.department || '—'}.`);
+      setEditId('');
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  async function decide(r, action) {
+    setMsg(''); setErr('');
+    try {
+      if (action === 'approve') {
+        const res = await api.post(`/api/admin-reset-requests/${r.id}/approve`, {});
+        setIssued({ code: res.code, name: res.name, loginId: res.loginId, expiresAt: res.expiresAt });
+        setMsg(`Request approved for ${res.name} (${res.loginId}). Give him/her the code below — it is shown only once and expires in 30 minutes.`);
+      } else {
+        if (!window.confirm(`Reject the password reset request from ${r.name} (${r.loginId})?`)) return;
+        await api.post(`/api/admin-reset-requests/${r.id}/reject`, {});
+        setMsg(`Request from ${r.name} (${r.loginId}) rejected.`);
+      }
+      load();
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  const pending = requests.filter((r) => r.status === 'pending');
+  const decided = requests.filter((r) => r.status !== 'pending');
+
+  return (
+    <div>
+      <div className="card">
+        <h3>Manage HODs — {admins ? admins.filter((a) => a.role === 'hod').length : '…'}</h3>
+        <p className="muted">An <b>HOD (Head of Department)</b> is a <b>full admin</b> — the whole panel, all departments, all reports — exactly like you. The only thing an HOD cannot do is manage admin accounts: creating, editing, deactivating or resetting HODs, and approving password-reset requests, stays with the Super Admin alone. Accounts are never deleted — deactivation keeps their history.</p>
+        {msg && <div className="success">{msg}</div>}
+        {err && <div className="error">{err}</div>}
+        <div className="tbl-wrap">
+          <table><thead><tr><th>Name</th><th>Login ID</th><th>Role</th><th>Home Department</th><th>Status</th><th>Last Login</th><th>Reset Password</th><th>Actions</th></tr></thead>
+            <tbody>{(admins || []).map((a) => (
+              <React.Fragment key={a.id}>
+                <tr>
+                  <td><b>{a.name}</b></td><td>{a.loginId || a.id}</td>
+                  <td>{a.role === 'superadmin' ? <b>Super Admin</b> : 'HOD'}</td>
+                  <td>{a.department || '—'}</td>
+                  <td>{a.active === false ? <span style={{ color: 'var(--red, #c0392b)' }}><b>Deactivated</b></span> : <span style={{ color: 'var(--green, #1e8449)' }}><b>Active</b></span>}</td>
+                  <td>{a.lastLogin ? new Date(a.lastLogin).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'Never'}</td>
+                  <td>{a.role === 'superadmin' ? <span className="muted">—</span> : (
+                    <span style={{ display: 'flex', gap: 6 }}>
+                      <input type="text" placeholder="New password" value={newPw[a.loginId] || ''}
+                        onChange={(e) => setNewPw((m) => ({ ...m, [a.loginId]: e.target.value }))} />
+                      <button className="btn small amber" onClick={() => resetPassword(a)}>Reset</button>
+                    </span>
+                  )}</td>
+                  <td>{a.role === 'superadmin' ? <span className="muted">Root account</span> : (
+                    <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button className="btn small ghost" onClick={() => (editId === a.id ? setEditId('') : startEdit(a))}>Edit</button>
+                      <button className={`btn small ${a.active === false ? 'amber' : 'red'}`} onClick={() => toggleActive(a)}>{a.active === false ? 'Reactivate' : 'Deactivate'}</button>
+                    </span>
+                  )}</td>
+                </tr>
+                {editId === a.id && (
+                  <tr><td colSpan={8}>
+                    <div className="row" style={{ alignItems: 'end' }}>
+                      <div><label>Name</label>
+                        <input value={editForm.name} onChange={(e) => setEditForm((f) => ({ ...f, name: e.target.value }))} /></div>
+                      <div><label>Home Department</label>
+                        <select value={editForm.department} onChange={(e) => setEditForm((f) => ({ ...f, department: e.target.value }))}>
+                          <option value="">Select a department…</option>
+                          {departments.map((d) => <option key={d} value={d}>{d}</option>)}
+                        </select></div>
+                      <button className="btn small amber" onClick={() => saveEdit(a)}>Save</button>
+                      <button className="btn small ghost" onClick={() => setEditId('')}>Cancel</button>
+                    </div>
+                  </td></tr>
+                )}
+              </React.Fragment>
+            ))}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <h3>Add HOD</h3>
+        <p className="muted">The HOD signs in from the same Admin login with his Login ID. The initial password is temporary — he must set his own at first login.</p>
+        <form onSubmit={createHod}>
+          <div className="row" style={{ alignItems: 'end' }}>
+            <div><label>Full Name</label>
+              <input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="e.g. Prof. Imran Sheikh" required /></div>
+            <div><label>Login ID</label>
+              <input value={form.loginId} onChange={(e) => setForm((f) => ({ ...f, loginId: e.target.value }))} placeholder="e.g. hod-it" required /></div>
+            <div><label>Home Department</label>
+              <select value={form.department} onChange={(e) => setForm((f) => ({ ...f, department: e.target.value }))} required>
+                <option value="">Select a department…</option>
+                {departments.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select></div>
+            <div><label>Initial Password (at least 6 characters)</label>
+              <input type="text" value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} placeholder="Temporary password" required minLength={6} /></div>
+            <button className="btn amber">Add HOD</button>
+          </div>
+        </form>
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <h3>Password Reset Requests — {pending.length} pending</h3>
+        <p className="muted">An HOD who forgets his password requests a reset from the login screen. Nothing is reset on request alone — <b>your approval</b> issues a one-time code (30 minutes, single use) that is shown to you once, here, to hand to the HOD.</p>
+        {issued && (
+          <div className="success" style={{ marginBottom: 10 }}>
+            One-time reset code for <b>{issued.name} ({issued.loginId})</b>: <b style={{ fontSize: 20, letterSpacing: 2 }}>{issued.code}</b>
+            <br />Valid until {new Date(issued.expiresAt).toLocaleString([], { hour: '2-digit', minute: '2-digit', day: '2-digit', month: 'short' })}. It will not be shown again — if it is lost, reject/ignore this request and ask the HOD to request a new one.
+            <div style={{ marginTop: 6 }}><button className="btn small ghost" onClick={() => setIssued(null)}>Dismiss</button></div>
+          </div>
+        )}
+        {pending.length === 0 && decided.length === 0 && <p className="muted">No reset requests yet.</p>}
+        {pending.length > 0 && (
+          <div className="tbl-wrap">
+            <table><thead><tr><th>HOD</th><th>Login ID</th><th>Requested</th><th>Decide</th></tr></thead>
+              <tbody>{pending.map((r) => (
+                <tr key={r.id}>
+                  <td><b>{r.name}</b></td><td>{r.loginId}</td>
+                  <td>{new Date(r.requestedAt).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</td>
+                  <td><span style={{ display: 'flex', gap: 6 }}>
+                    <button className="btn small amber" onClick={() => decide(r, 'approve')}>Approve &amp; Show Code</button>
+                    <button className="btn small red" onClick={() => decide(r, 'reject')}>Reject</button>
+                  </span></td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+        {decided.length > 0 && (
+          <div className="tbl-wrap" style={{ marginTop: 10 }}>
+            <table><thead><tr><th>HOD</th><th>Login ID</th><th>Status</th><th>Decided</th></tr></thead>
+              <tbody>{decided.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.name}</td><td>{r.loginId}</td>
+                  <td style={{ textTransform: 'capitalize' }}>{r.status}</td>
+                  <td>{r.decidedAt ? new Date(r.decidedAt).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—'}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function AdminPortal({ data, refresh, tab = 'dashboard', preset = null, goTo, admin }) {
   const [epoch, setEpoch] = useState(0);
   const [msg, setMsg] = useState('');
+  /* Phase 8 (Part 2): an admin flagged mustChangePassword (a newly
+     created HOD, or one the Super Admin reset) lands on — and stays
+     on — the change-password screen until a successful change clears
+     it, exactly like the teacher gate. The server enforces the same
+     rule on every protected route; this screen is its client face. */
+  const [pwChanged, setPwChanged] = useState(false);
+  const mustChange = !pwChanged && !!(admin && admin.mustChangePassword);
+  if (mustChange) {
+    return (
+      <div>
+        <div className="error" style={{ marginBottom: 12 }}>Your password must be changed before continuing — please set a new password below.</div>
+        <ChangePassword onChanged={() => {
+          setPwChanged(true);
+          try {
+            const s = JSON.parse(localStorage.getItem('qattend_session') || 'null');
+            if (s && s.admin) { s.admin.mustChangePassword = false; localStorage.setItem('qattend_session', JSON.stringify(s)); }
+          } catch { /* the in-memory state above already cleared the gate for this session */ }
+          if (refresh) refresh();
+        }} />
+      </div>
+    );
+  }
 
   async function resetDemo() {
     if (!window.confirm('Reset ALL demo data back to the original seed?\n\nEvery registration, attendance record and leave added since will be lost.')) return;
@@ -1338,6 +1576,7 @@ export default function AdminPortal({ data, refresh, tab = 'dashboard', preset =
       {tab === 'dashboard' && <Dashboard data={data} goTo={goTo} />}
       {tab === 'scanner' && <AdminScanner data={data} />}
       {tab === 'teachers' && <TeacherManagement data={data} refresh={refresh} />}
+      {tab === 'hods' && <HodManagement data={data} />}
       {tab === 'register' && <Register data={data} refresh={refresh} role="admin" preset={preset} />}
       {tab === 'lectures' && <LecturesView data={data} />}
       {tab === 'timetable' && <TimetableManager data={data} />}

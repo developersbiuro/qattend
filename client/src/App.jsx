@@ -17,6 +17,7 @@ const NAV = {
     { id: 'dashboard', tab: 'dashboard', label: 'Dashboard', icon: 'home' },
     { id: 'scanner', tab: 'scanner', label: 'Mark Attendance', icon: 'check' },
     { id: 'teachers', tab: 'teachers', label: 'Teachers', icon: 'users' },
+    { id: 'hods', tab: 'hods', label: 'HODs', icon: 'key' },
     { id: 'students', tab: 'register', kind: 'student', label: 'Register', icon: 'userPlus' },
     { id: 'subjects', tab: 'register', kind: 'subject', label: 'Subjects', icon: 'book' },
     { id: 'lectures', tab: 'lectures', label: 'Lectures', icon: 'clock' },
@@ -159,8 +160,12 @@ export default function App() {
   if (!session) return <Login onLogin={onLogin} notice={loginNotice} />;
 
   const who = session.type === 'teacher' ? session.teacher : session.type === 'admin' ? session.admin : session.student;
-  const roleLabel = session.type === 'teacher' ? `Teacher • ${who.teacherId}` : session.type === 'admin' ? 'Super Admin' : `Student • ${who.collegeRoll}`;
-  const items = NAV[session.type] || [];
+  /* Phase 8 (Part 2): an HOD signs in through the same admin session;
+     his identity label reads "HOD", the root account keeps "Super
+     Admin", and the HODs section appears ONLY for the root account
+     (the server enforces the same rule with requireSuperAdmin). */
+  const roleLabel = session.type === 'teacher' ? `Teacher • ${who.teacherId}` : session.type === 'admin' ? (who.role === 'hod' ? 'HOD' : 'Super Admin') : `Student • ${who.collegeRoll}`;
+  const items = (NAV[session.type] || []).filter((item) => item.id !== 'hods' || (session.type === 'admin' && who.role === 'superadmin'));
 
   const goTo = (tab, preset = null) => {
     setNav({ tab, preset });
@@ -261,7 +266,7 @@ export default function App() {
               tab={nav.tab} preset={nav.preset} goTo={goTo} />
           )}
           {session.type === 'admin' && (
-            <AdminPortal data={data} refresh={refresh}
+            <AdminPortal data={data} refresh={refresh} admin={session.admin}
               tab={nav.tab} preset={nav.preset} goTo={goTo} />
           )}
           {session.type === 'student' && (

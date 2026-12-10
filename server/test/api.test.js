@@ -3200,3 +3200,185 @@ test('phase8 whatsapp alerts: tiers, cadence, recovery, config gates, failure sa
   }
   await resetAll();
 });
+
+/* ---------------------------------------------------------- phase 8 (part 2): HOD admin accounts */
+test('phase8 hods: create → login → full rights; management superadmin-only; deactivation; root protection; self-service', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const loginAs = async (loginId, password) => req('POST', '/api/auth/admin-login', { body: { adminId: loginId, password } });
+
+  /* --- creation validation + role forcing ------------------------- */
+  assert.equal((await req('POST', '/api/admins', { ...ADM, body: { name: 'X', loginId: 'hod-x', department: 'No Such Dept', password: 'Hod#1234' } })).status, 400, 'an unknown home department is refused');
+  assert.equal((await req('POST', '/api/admins', { ...ADM, body: { name: 'X', loginId: 'hod-x', department: 'Information Technology', password: 'short' } })).status, 400, 'a short password is refused');
+  const created = await req('POST', '/api/admins', { ...ADM, body: { name: 'HOD Test One', loginId: 'hod-it', department: 'Information Technology', password: 'Hod#1234', role: 'superadmin' } });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  assert.equal(created.json.admin.role, 'hod', 'the role is forced to hod — a create body can never mint another superadmin');
+  assert.equal(created.json.admin.mustChangePassword, true, 'a created HOD must set his own password at first login');
+  assert.ok(!('password' in created.json.admin) && !('resetCodeHash' in created.json.admin), 'no secret material in the create response');
+  assert.equal((await req('POST', '/api/admins', { ...ADM, body: { name: 'Dup', loginId: 'hod-it', department: 'Information Technology', password: 'Hod#1234' } })).status, 400, 'a duplicate loginId is refused');
+
+  const list = await req('GET', '/api/admins', ADM);
+  assert.equal(list.status, 200);
+  assert.equal(list.json.admins.length, 2, 'the list holds the root Super Admin + the new HOD');
+  assert.equal(list.json.admins.find((a) => a.loginId === 'admin').role, 'superadmin');
+  assert.ok(!/resetCodeHash/.test(JSON.stringify(list.json)), 'the list response carries no reset material');
+
+  /* --- HOD login, forced-change gate, then FULL admin rights ------ */
+  const hodLogin = await loginAs('hod-it', 'Hod#1234');
+  assert.equal(hodLogin.status, 200, JSON.stringify(hodLogin.json));
+  assert.equal(hodLogin.json.admin.role, 'hod', 'the login response carries the record role');
+  const hod = { token: hodLogin.json.token };
+  assert.equal((await req('GET', '/api/bootstrap', hod)).status, 200, 'bootstrap stays reachable under the forced-change gate');
+  const gated = await req('GET', '/api/reports/query', hod);
+  assert.equal(gated.status, 403, 'portal routes are gated until the HOD sets his own password');
+  assert.equal(gated.json.mustChangePassword, true);
+  assert.equal((await req('POST', '/api/auth/change-password', { ...hod, body: { currentPassword: 'Hod#1234', newPassword: 'Hod#5678' } })).status, 200, 'the HOD clears the flag with a self-service change');
+  assert.equal((await req('GET', '/api/reports/query', hod)).status, 200, 'the HOD reads college-wide reports like the Super Admin');
+  const stuByHod = await req('POST', '/api/students', { ...hod, body: { name: 'HOD Made Student', collegeRoll: '900091', gcRoll: '900191', phone: '0300-6666666', ...SCOPE, program: 'BS-IT', semester: '5th' } });
+  assert.equal(stuByHod.status, 200, `the HOD manages students like the Super Admin: ${JSON.stringify(stuByHod.json)}`);
+
+  /* --- admin-account management is Super-Admin-only --------------- */
+  assert.equal((await req('GET', '/api/admins', hod)).status, 403, 'an HOD cannot list admin accounts');
+  assert.equal((await req('POST', '/api/admins', { ...hod, body: { name: 'Y', loginId: 'hod-y', department: 'Information Technology', password: 'Hod#1234' } })).status, 403, 'an HOD cannot create admin accounts');
+  assert.equal((await req('POST', '/api/admins/hod-it/deactivate', { ...hod, body: {} })).status, 403, 'an HOD cannot deactivate even himself');
+  assert.equal((await req('GET', '/api/admin-reset-requests', hod)).status, 403, 'an HOD cannot see reset requests');
+
+  /* --- the root Super Admin can never be a target ------------------ */
+  assert.equal((await req('PUT', '/api/admins/admin', { ...ADM, body: { name: 'Renamed Root' } })).status, 403, 'the root account cannot be edited');
+  assert.equal((await req('POST', '/api/admins/admin/deactivate', { ...ADM, body: {} })).status, 403, 'the root account cannot be deactivated');
+  assert.equal((await req('POST', '/api/admins/admin/reset-password', { ...ADM, body: { password: 'Root#9999' } })).status, 403, 'the root account cannot be reset through the HOD routes');
+
+  /* --- edit + direct reset by the Super Admin ---------------------- */
+  const edit = await req('PUT', '/api/admins/hod-it', { ...ADM, body: { department: 'Computer Science' } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.json));
+  assert.equal(edit.json.admin.department, 'Computer Science');
+  assert.equal((await req('POST', '/api/admins/hod-it/reset-password', { ...ADM, body: { password: 'Hod#9999' } })).status, 200);
+  assert.equal((await req('GET', '/api/bootstrap', hod)).status, 401, 'a Super-Admin reset revokes the HOD sessions immediately');
+  const relogin = await loginAs('hod-it', 'Hod#9999');
+  assert.equal(relogin.status, 200);
+  const hod2 = { token: relogin.json.token };
+  assert.equal((await req('POST', '/api/auth/change-password', { ...hod2, body: { currentPassword: 'Hod#9999', newPassword: 'Hod#5678' } })).status, 200, 'the reset HOD replaces the temporary password');
+
+  /* --- deactivation: sessions die, login refused, reactivate ------- */
+  assert.equal((await req('POST', '/api/admins/hod-it/deactivate', { ...ADM, body: {} })).status, 200);
+  assert.equal((await req('GET', '/api/bootstrap', hod2)).status, 401, 'deactivation revokes the HOD sessions');
+  assert.equal((await loginAs('hod-it', 'Hod#5678')).status, 403, 'a deactivated HOD login is refused (correct password → deactivation notice)');
+  assert.equal((await loginAs('hod-it', 'Wrong#123')).status, 401, 'a wrong password on a deactivated account stays the generic 401 — nothing is revealed');
+  assert.equal((await req('POST', '/api/admins/hod-it/reactivate', { ...ADM, body: {} })).status, 200);
+  assert.equal((await loginAs('hod-it', 'Hod#5678')).status, 200, 'a reactivated HOD logs in again');
+  assert.equal((await loginAs('admin', 'Admin#123')).status, 200, 'the Super Admin login is unaffected throughout');
+
+  /* --- Super Admin self-service (Addendum 2) ------------------------ */
+  assert.equal((await req('POST', '/api/auth/change-password', { ...ADM, body: { currentPassword: 'Admin#123', newPassword: 'Admin#456' } })).status, 200, 'the Super Admin changes his OWN password against his admins-list record');
+  assert.equal((await req('GET', '/api/bootstrap', ADM)).status, 200, 'his current session survives his own password change');
+  assert.equal((await loginAs('admin', 'Admin#456')).status, 200, 'he logs in with the new password');
+  assert.equal((await req('POST', '/api/auth/change-password', { ...ADM, body: { currentPassword: 'Admin#456', newPassword: 'Admin#123' } })).status, 200, 'restored for the rest of the suite');
+  assert.equal((await loginAs('admin', 'Admin#123')).status, 200);
+
+  /* --- audit trail, without secrets --------------------------------- */
+  for (const type of ['admin-create', 'admin-edit', 'admin-reset', 'admin-deactivate', 'admin-reactivate']) {
+    const rows = await req('GET', `/api/audit?type=${type}`, ADM);
+    assert.ok(rows.json.audit.length >= 1, `the audit trail has ${type}`);
+    assert.ok(rows.json.audit.every((a) => !/Hod#\d+/.test(a.reason || '')), `${type} audit entries carry no password`);
+  }
+  await resetAll();
+});
+
+test('phase8 admin reset flow: request → approve → redeem; reject, expiry, reuse, enumeration and rate-limit guards', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const loginAs = async (loginId, password) => req('POST', '/api/auth/admin-login', { body: { adminId: loginId, password } });
+  const requestReset = (loginId) => req('POST', '/api/auth/admin-reset-request', { body: { loginId } });
+  const redeem = (loginId, code, newPassword) => req('POST', '/api/auth/admin-reset-redeem', { body: { loginId, code, newPassword } });
+
+  await req('POST', '/api/admins', { ...ADM, body: { name: 'HOD Reset', loginId: 'hod-reset', department: 'Information Technology', password: 'Hod#1234' } });
+  const l1 = await loginAs('hod-reset', 'Hod#1234');
+  assert.equal(l1.status, 200, JSON.stringify(l1.json));
+  const hodTok = { token: l1.json.token };
+  await req('POST', '/api/auth/change-password', { ...hodTok, body: { currentPassword: 'Hod#1234', newPassword: 'Hod#5678' } });
+
+  /* --- generic responses: no account enumeration -------------------- */
+  const g1 = await requestReset('hod-reset');
+  assert.equal(g1.status, 200, JSON.stringify(g1.json));
+  const g2 = await requestReset('no-such-admin');
+  assert.equal(g2.status, 200);
+  assert.equal(g2.json.message, g1.json.message, 'an unknown loginId gets the identical response');
+  const g3 = await requestReset('admin');
+  assert.equal(g3.status, 200);
+  assert.equal(g3.json.message, g1.json.message, 'the root Super Admin loginId gets the identical response');
+  let list = await req('GET', '/api/admin-reset-requests', ADM);
+  assert.equal(list.json.requests.length, 1, 'exactly one request exists — none for the unknown ID, none for the root account (excluded by design)');
+  assert.equal(list.json.requests[0].loginId, 'hod-reset');
+  assert.equal(list.json.requests[0].status, 'pending');
+  await requestReset('hod-reset');
+  list = await req('GET', '/api/admin-reset-requests', ADM);
+  assert.equal(list.json.requests.length, 1, 'a duplicate request while one is pending creates nothing new');
+
+  /* --- only the Super Admin is notified ------------------------------ */
+  const saNotifs = await req('GET', '/api/notifications', ADM);
+  assert.ok(saNotifs.json.notifications.some((n) => n.type === 'admin-reset-request'), 'the Super Admin is notified in-app');
+  const hodNotifs = await req('GET', '/api/notifications', hodTok);
+  assert.ok(!hodNotifs.json.notifications.some((n) => n.type === 'admin-reset-request'), 'HODs never receive reset-request notifications');
+
+  /* --- redeem before approval fails ---------------------------------- */
+  assert.equal((await redeem('hod-reset', '123456', 'Hod#0000')).status, 400, 'redeem without an approved code fails — an unapproved request never resets a password');
+
+  /* --- approval is Super-Admin-only; the code shows exactly once ----- */
+  const reqId = list.json.requests[0].id;
+  assert.equal((await req('POST', `/api/admin-reset-requests/${reqId}/approve`, { ...hodTok, body: {} })).status, 403, 'an HOD cannot approve reset requests');
+  const appr = await req('POST', `/api/admin-reset-requests/${reqId}/approve`, { ...ADM, body: {} });
+  assert.equal(appr.status, 200, JSON.stringify(appr.json));
+  const code = appr.json.code;
+  assert.match(code, /^\d{6}$/, 'approval returns the one-time 6-digit code once');
+  assert.equal((await req('POST', `/api/admin-reset-requests/${reqId}/approve`, { ...ADM, body: {} })).status, 400, 'a decided request cannot be approved again');
+
+  /* --- redeem: wrong code generic, right code succeeds, single use --- */
+  assert.equal((await redeem('hod-reset', '000000', 'Hod#0000')).status, 401, 'a wrong code gets the generic 401');
+  const okRedeem = await redeem('hod-reset', code, 'Hod#7777');
+  assert.equal(okRedeem.status, 200, JSON.stringify(okRedeem.json));
+  assert.equal((await req('GET', '/api/bootstrap', hodTok)).status, 401, 'redeeming revokes every existing session of that admin');
+  assert.equal((await loginAs('hod-reset', 'Hod#7777')).status, 200, 'the HOD logs in with the redeemed password');
+  const reuse = await redeem('hod-reset', code, 'Hod#8888');
+  assert.ok(reuse.status === 400 || reuse.status === 401, 'a used code can never be redeemed twice');
+  list = await req('GET', '/api/admin-reset-requests', ADM);
+  assert.equal(list.json.requests.find((r) => r.id === reqId).status, 'redeemed', 'the request is marked redeemed');
+
+  /* --- rejection closes the request and issues nothing ---------------- */
+  await requestReset('hod-reset');
+  list = await req('GET', '/api/admin-reset-requests', ADM);
+  const pend = list.json.requests.find((r) => r.status === 'pending');
+  assert.ok(pend, 'a fresh request is pending');
+  assert.equal((await req('POST', `/api/admin-reset-requests/${pend.id}/reject`, { ...ADM, body: {} })).status, 200);
+  assert.equal((await redeem('hod-reset', '123456', 'Hod#0000')).status, 400, 'a rejected request issues no code — redeem fails');
+
+  /* --- expiry: an aged code is refused -------------------------------- */
+  await requestReset('hod-reset');
+  list = await req('GET', '/api/admin-reset-requests', ADM);
+  const pend2 = list.json.requests.find((r) => r.status === 'pending');
+  const appr2 = await req('POST', `/api/admin-reset-requests/${pend2.id}/approve`, { ...ADM, body: {} });
+  assert.equal(appr2.status, 200, JSON.stringify(appr2.json));
+  const store = require('../src/store');
+  const rec = store.getDB().admins.find((a) => a.loginId === 'hod-reset');
+  rec.resetCodeExpiresAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const expired = await redeem('hod-reset', appr2.json.code, 'Hod#0000');
+  assert.equal(expired.status, 400);
+  assert.match(expired.json.error, /expired/i, 'an expired code is refused as expired');
+
+  /* --- rate limits on both public endpoints ---------------------------- */
+  await req('POST', '/api/admins', { ...ADM, body: { name: 'HOD Throttle', loginId: 'hod-throttle', department: 'Information Technology', password: 'Hod#1234' } });
+  let lastReq = null;
+  for (let i = 0; i < 11; i++) lastReq = await requestReset('hod-throttle');
+  assert.equal(lastReq.status, 429, 'reset-request is rate-limited per account');
+  let lastRedeem = null;
+  for (let i = 0; i < 11; i++) lastRedeem = await redeem('hod-throttle', '123456', 'Hod#0000');
+  assert.equal(lastRedeem.status, 429, 'reset-redeem is rate-limited per account');
+
+  /* --- audit: every step recorded, no secrets anywhere ------------------ */
+  for (const type of ['admin-reset-request', 'admin-reset-approved', 'admin-reset-rejected', 'admin-reset-redeemed']) {
+    const rows = await req('GET', `/api/audit?type=${type}`, ADM);
+    assert.ok(rows.json.audit.length >= 1, `the audit trail has ${type}`);
+  }
+  const allAudit = await req('GET', '/api/audit?limit=1000', ADM);
+  assert.ok(allAudit.json.audit.every((a) => !(a.reason || '').includes(code) && !/Hod#\d+/.test(a.reason || '')), 'no reset code or password appears anywhere in the audit trail');
+  await resetAll();
+});

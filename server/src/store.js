@@ -46,6 +46,25 @@ function migrate(data) {
   if (data.settings.whatsappAlertsEnabled === undefined) { data.settings.whatsappAlertsEnabled = false; changed = true; }
   if (!data.settings.whatsappShortageTemplate) { data.settings.whatsappShortageTemplate = 'rollsync_attendance_shortage'; changed = true; }
   if (!data.settings.whatsappWarningTemplate) { data.settings.whatsappWarningTemplate = 'rollsync_attendance_warning'; changed = true; }
+  /* Phase 8 (Part 2): admin records gain the HOD fields. The seeded
+     root account becomes role 'superadmin' with loginId 'admin'; any
+     other pre-existing admin record defaults to 'hod'. Nothing about
+     the stored password hash changes, so existing logins keep
+     working exactly as before. */
+  (data.admins || []).forEach((a) => {
+    if (!a.loginId) { a.loginId = a.id; changed = true; }
+    if (!a.role) { a.role = a.id === 'admin' ? 'superadmin' : 'hod'; changed = true; }
+    if (a.department === undefined) { a.department = ''; changed = true; }
+    if (a.active === undefined) { a.active = true; changed = true; }
+    if (a.mustChangePassword === undefined) { a.mustChangePassword = false; changed = true; }
+    if (a.createdAt === undefined) { a.createdAt = null; changed = true; }
+    if (a.lastLogin === undefined) { a.lastLogin = null; changed = true; }
+  });
+  if (!Array.isArray(data.adminResetRequests)) { data.adminResetRequests = []; changed = true; }
+  if (!Number.isFinite(Number(data.counters && data.counters.adminResetRequest))) {
+    if (!data.counters) data.counters = {};
+    data.counters.adminResetRequest = 0; changed = true;
+  }
   /* Phase 5: in-app notifications + student correction requests
      (disputes) live in the main document alongside leaves. */
   if (!Array.isArray(data.notifications)) { data.notifications = []; changed = true; }

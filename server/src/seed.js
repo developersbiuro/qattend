@@ -138,8 +138,13 @@ function iso(d) {
 function buildSeed() {
   // Super Admin — one college-wide account, not tied to any department/shift.
   // Passwords are stored as scrypt hashes from the start (see passwords.js).
+  /* Phase 8 (Part 2): admin accounts are a LIST — the root Super
+     Admin plus any HOD (Head of Department) accounts the Super Admin
+     creates. Every record carries loginId (= id), role, home
+     department, active flag and the mustChangePassword lifecycle;
+     the password is a scrypt hash in `password`, as for teachers. */
   const admins = [
-    { id: 'admin', name: 'Super Admin', role: 'superadmin', password: hashPassword('Admin#123') },
+    { id: 'admin', loginId: 'admin', name: 'Super Admin', role: 'superadmin', department: '', password: hashPassword('Admin#123'), active: true, mustChangePassword: false, createdAt: new Date().toISOString(), lastLogin: null },
   ];
 
   const teachers = [
@@ -358,8 +363,11 @@ function buildSeed() {
        requests (disputes), stored with the other document data. */
     notifications: [],
     disputes: [],
+    /* Phase 8 (Part 2): HOD password-reset requests awaiting the
+       Super Admin's approval (Addendum 1). */
+    adminResetRequests: [],
     settings: { defaulterThreshold: 75, lateCountsAsAttended: true, excludeApprovedLeave: true, whatsappAlertsEnabled: false, whatsappShortageTemplate: 'rollsync_attendance_shortage', whatsappWarningTemplate: 'rollsync_attendance_warning' },
-    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0 },
+    counters: { student: students.length, subject: subjects.length, lecture: lecSeq, attendance: attSeq, leave: leaves.length, audit: 0, export: 0, academic: seededAcademic.counter, timetable: 0, notification: 0, dispute: 0, holiday: 0, adminResetRequest: 0 },
   };
 }
 

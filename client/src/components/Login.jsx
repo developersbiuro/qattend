@@ -28,6 +28,7 @@ export default function Login({ onLogin, notice }) {
   const [error, setError] = useState('');
   const [done, setDone] = useState('');
   const [busy, setBusy] = useState(false);
+  const [reqBusy, setReqBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
   function switchView(v) {
@@ -36,6 +37,24 @@ export default function Login({ onLogin, notice }) {
     setDone('');
     setNewPassword('');
     setConfirmPassword('');
+    setResetCode('');
+  }
+
+  /* Phase 8 (Part 2, Addendum 1): an HOD who forgot his password asks
+     the Super Admin to approve a reset. The response is generic by
+     design (the server never reveals whether a login ID exists). */
+  async function requestAdminReset() {
+    setError('');
+    setDone('');
+    setReqBusy(true);
+    try {
+      const r = await api.post('/api/auth/admin-reset-request', { loginId: teacherId });
+      setDone(r.message || 'Request received — the Super Admin has been asked to approve it.');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setReqBusy(false);
+    }
   }
 
   async function submit(e) {
@@ -43,7 +62,14 @@ export default function Login({ onLogin, notice }) {
     setError('');
     setBusy(true);
     try {
-      if (mode === 'admin') {
+      if (mode === 'admin' && view === 'forgot') {
+        if (newPassword !== confirmPassword) { setError('The two passwords do not match.'); setBusy(false); return; }
+        await api.post('/api/auth/admin-reset-redeem', { loginId: teacherId, code: resetCode, newPassword });
+        setPassword('');
+        setResetCode('');
+        switchView('login');
+        setDone('Password updated — log in with your new password.');
+      } else if (mode === 'admin') {
         const r = await api.post('/api/auth/admin-login', { adminId: teacherId, password });
         onLogin({ type: 'admin', admin: r.admin, token: r.token });
       } else if (mode === 'teacher') {
@@ -72,6 +98,7 @@ export default function Login({ onLogin, notice }) {
   }
 
   const studentView = mode === 'student' && view !== 'login';
+  const adminForgot = mode === 'admin' && view === 'forgot';
 
   return (
     <div className="login-wrap">
@@ -84,7 +111,7 @@ export default function Login({ onLogin, notice }) {
         <div className="tabs" style={{ justifyContent: 'center' }}>
           <button type="button" className={mode === 'teacher' ? 'active' : ''} onClick={() => { setMode('teacher'); switchView('login'); }}>Teacher Login</button>
           <button type="button" className={mode === 'student' ? 'active' : ''} onClick={() => { setMode('student'); switchView('login'); }}>Student Login</button>
-          <button type="button" className={mode === 'admin' ? 'active' : ''} onClick={() => { setMode('admin'); switchView('login'); }}>Super Admin</button>
+          <button type="button" className={mode === 'admin' ? 'active' : ''} onClick={() => { setMode('admin'); switchView('login'); }}>Admin</button>
         </div>
 
         {notice && <div className="error">{notice}</div>}
@@ -123,6 +150,25 @@ export default function Login({ onLogin, notice }) {
             <label>Confirm Password</label>
             <input type={showPassword ? 'text' : 'password'} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Type it again" required minLength={6} />
           </>
+        ) : mode === 'admin' && view === 'forgot' ? (
+          <>
+            <h3 style={{ margin: '4px 0 2px' }}>Admin password reset</h3>
+            <p className="muted" style={{ marginTop: 0 }}>An HOD password is reset only after the <b>Super Admin approves</b> it. <b>Step 1:</b> enter your Login ID and request approval. <b>Step 2:</b> enter the one-time code the Super Admin gives you (it works once and expires in 30 minutes) and set your new password.</p>
+            <label>Admin Login ID</label>
+            <input value={teacherId} onChange={(e) => setTeacherId(e.target.value)} placeholder="e.g. hod-it" required />
+            <button type="button" className="btn ghost" style={{ width: '100%', marginTop: 10 }} disabled={reqBusy} onClick={requestAdminReset}>
+              {reqBusy ? 'Sending…' : 'Step 1 — Request Super Admin approval'}
+            </button>
+            <label>Reset Code (6 digits)</label>
+            <input value={resetCode} onChange={(e) => setResetCode(e.target.value)} placeholder="e.g. 482913" inputMode="numeric" required />
+            <label>New Password (at least 6 characters)</label>
+            <div className="pw-wrap">
+              <input type={showPassword ? 'text' : 'password'} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="Choose a new password" required minLength={6} />
+              <EyeToggle show={showPassword} onToggle={() => setShowPassword((s) => !s)} />
+            </div>
+            <label>Confirm Password</label>
+            <input type={showPassword ? 'text' : 'password'} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Type it again" required minLength={6} />
+          </>
         ) : mode === 'student' ? (
           <>
             <label>College Roll No</label>
@@ -136,20 +182,30 @@ export default function Login({ onLogin, notice }) {
           </>
         ) : (
           <>
-            <label>{mode === 'admin' ? 'Super Admin ID' : 'Teacher ID'}</label>
-            <input value={teacherId} onChange={(e) => setTeacherId(e.target.value)} placeholder={mode === 'admin' ? 'e.g. admin' : 'e.g. T-101'} required />
+            <label>{mode === 'admin' ? 'Admin ID' : 'Teacher ID'}</label>
+            <input value={teacherId} onChange={(e) => setTeacherId(e.target.value)} placeholder={mode === 'admin' ? 'e.g. admin or hod-it' : 'e.g. T-101'} required />
             <label>Password</label>
             <div className="pw-wrap">
               <input type={showPassword ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Your password" required />
               <EyeToggle show={showPassword} onToggle={() => setShowPassword((s) => !s)} />
             </div>
-            {mode === 'admin' && <p className="muted">Super Admin has full control over the whole college — all departments, teachers and reports.</p>}
+            {mode === 'admin' && <p className="muted">The Super Admin and HOD accounts sign in here — full control over the whole college: all departments, teachers and reports.</p>}
           </>
         )}
 
         <button className="btn amber" style={{ width: '100%', marginTop: 14 }} disabled={busy}>
-          {busy ? 'Please wait…' : studentView ? (view === 'activate' ? 'Activate & Login' : 'Set New Password') : 'Login'}
+          {busy ? 'Please wait…' : studentView ? (view === 'activate' ? 'Activate & Login' : 'Set New Password') : adminForgot ? 'Step 2 — Set New Password' : 'Login'}
         </button>
+
+        {mode === 'admin' && (
+          <div style={{ marginTop: 10, textAlign: 'center' }}>
+            {view === 'login' ? (
+              <button type="button" className="btn ghost sm" onClick={() => switchView('forgot')}>Forgot password?</button>
+            ) : (
+              <button type="button" className="btn ghost sm" onClick={() => switchView('login')}>← Back to admin login</button>
+            )}
+          </div>
+        )}
 
         {mode === 'student' && (
           <div style={{ marginTop: 10, textAlign: 'center' }}>
