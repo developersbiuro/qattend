@@ -362,7 +362,14 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
             <QrCard student={sum.student} />
           </div>
           <button className="btn amber no-print" style={{ marginTop: 10 }} onClick={printCard}>🖨 Print My ID Card</button>
-          <p className="muted" style={{ marginTop: 8 }}>Show this card to your teacher — scanning it marks your attendance for that lecture. You can also print it and keep the paper copy in your pocket.</p>
+          <p className="no-print" style={{ marginTop: 8 }}>
+            <span className={`chip ${(sum.student.cardStatus || 'Active') === 'Active' ? 'present' : (sum.student.cardStatus === 'Lost' ? 'leave' : 'absent')}`}>Card {sum.student.cardStatus || 'Active'}</span>{' '}
+            <span className="muted">Version {sum.student.cardVersion || 1}{sum.student.cardIssuanceId ? ` · ${sum.student.cardIssuanceId}` : ''}</span>
+          </p>
+          {(sum.student.cardStatus === 'Lost' || sum.student.cardStatus === 'Deactivated') && (
+            <div className="error no-print" style={{ marginTop: 8 }}>Your card is {sum.student.cardStatus} — it will not mark attendance when scanned. Please contact the Admin/HOD office to reactivate or reissue it.</div>
+          )}
+          <p className="muted" style={{ marginTop: 8 }}>Show this card to your teacher — scanning it marks your attendance for that lecture. You can also print it and keep the paper copy in your pocket. If your card is lost, tell your teacher or the Admin/HOD office at once so it can be marked Lost and reissued.</p>
         </div>
       )}
 

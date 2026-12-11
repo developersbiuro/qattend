@@ -5843,3 +5843,204 @@ test('qa bug-04: CSP headers on API and in vercel.json shell policy', async () =
   assert.match(shell.value, /img-src 'self' data: blob:/);
   assert.match(shell.value, /frame-ancestors 'none'/);
 });
+
+/* Phase 3 (production-readiness): QR card status/version/issuance.
+   Current card status is Active/Lost/Deactivated; a superseded
+   issuance reads 'Reissued' in the history. The QR payload stays
+   the College Roll No. ONLY — version + issuance id are printed
+   outside the QR. */
+async function mkCardStudent(roll) {
+  const r = await req('POST', '/api/students', {
+    token: tokens.admin,
+    body: { name: `Card Student ${roll}`, collegeRoll: roll, gcRoll: `13${roll}`, phone: '0300-7777777', ...SCOPE, program: 'BS-IT', semester: '5th' },
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  return r.json.student;
+}
+
+test('card-phase3 status: transitions, permissions, audit, student view', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const st = await mkCardStudent('261001');
+  assert.equal(st.cardStatus, 'Active');
+  assert.equal(st.cardVersion, 1);
+  assert.match(st.cardIssuanceId, /^CID-[0-9A-F]{8}$/);
+  assert.equal(st.cardHistory[0].issuanceId, st.cardIssuanceId);
+  assert.equal(st.cardHistory[0].status, 'Active');
+
+  // Permissions: teacher and student cannot set status; invalid and
+  // same-status and unknown-student requests are refused cleanly.
+  assert.equal((await req('POST', `/api/students/${st.id}/card-status`, { token: tokens.t101, body: { status: 'Lost' } })).status, 403, 'teacher cannot set card status');
+  assert.equal((await req('POST', `/api/students/${st.id}/card-status`, { token: tokens.student, body: { status: 'Lost' } })).status, 403, 'student cannot set card status');
+  assert.equal((await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Reissued' } })).status, 400, 'Reissued is a history state, not a settable current status');
+  assert.equal((await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Active' } })).status, 409, 'same status is a conflict');
+  assert.equal((await req('POST', '/api/students/ST-999999/card-status', { ...ADM, body: { status: 'Lost' } })).status, 404);
+
+  // Admin: Active -> Lost -> Deactivated -> Active (reactivate).
+  const lost = await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Lost', reason: 'Reported lost at office' } });
+  assert.equal(lost.status, 200, JSON.stringify(lost.json));
+  assert.equal(lost.json.card.status, 'Lost');
+  assert.equal(lost.json.student.cardStatus, 'Lost');
+  const deact = await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Deactivated' } });
+  assert.equal(deact.json.card.status, 'Deactivated');
+
+  // HOD (full admin) can reactivate.
+  await req('POST', '/api/admins', { ...ADM, body: { name: 'HOD Card', loginId: 'hod-card', department: 'Information Technology', password: 'Hod#1234' } });
+  const hodLogin = await req('POST', '/api/auth/admin-login', { body: { adminId: 'hod-card', password: 'Hod#1234' } });
+  const hod = { token: hodLogin.json.token };
+  await req('POST', '/api/auth/change-password', { ...hod, body: { currentPassword: 'Hod#1234', newPassword: 'Hod#5678' } });
+  const back = await req('POST', `/api/students/${st.id}/card-status`, { ...hod, body: { status: 'Active', reason: 'Card found' } });
+  assert.equal(back.status, 200, JSON.stringify(back.json));
+  assert.equal(back.json.card.status, 'Active');
+
+  // History + audit carry every transition with actor and reason.
+  const hist = await req('GET', `/api/students/${st.id}/card`, ADM);
+  assert.equal(hist.status, 200);
+  assert.equal(hist.json.card.status, 'Active');
+  assert.deepEqual(hist.json.events.map((e) => e.status), ['Lost', 'Deactivated', 'Active']);
+  assert.equal(hist.json.events[0].reason, 'Reported lost at office');
+  assert.ok(hist.json.events.every((e) => e.byName && e.at && e.issuanceId === st.cardIssuanceId));
+  const audit = await req('GET', '/api/audit?type=card-status', ADM);
+  assert.equal(audit.json.audit.filter((e) => e.studentId === st.id).length, 3, 'each status change audit-logged');
+
+  // Teacher payloads never carry card history; status still visible.
+  const teacherList = await req('GET', '/api/students?search=261001', { token: tokens.t101 });
+  const tView = teacherList.json.students.find((s) => s.id === st.id);
+  assert.ok(tView, 'teacher sees the in-scope student');
+  assert.equal(tView.cardStatus, 'Active');
+  assert.ok(!('cardHistory' in tView), 'card history stripped from teacher payloads');
+  assert.equal((await req('GET', `/api/students/${st.id}/card`, { token: tokens.t101 })).status, 403, 'teacher cannot read card history');
+
+  // The student sees his OWN current card; another student's is 403.
+  const own = await req('GET', `/api/students/${tokens.studentId}/card`, { token: tokens.student });
+  assert.equal(own.status, 200, JSON.stringify(own.json));
+  assert.ok(['Active', 'Lost', 'Deactivated'].includes(own.json.card.status));
+  assert.ok(!('issuances' in own.json), 'student view is current card only');
+  assert.equal((await req('GET', `/api/students/${st.id}/card`, { token: tokens.student })).status, 403, 'other student card refused');
+  await resetAll();
+});
+
+test('card-phase3 scan: Lost/Deactivated blocked, reactivation scans, bad payloads rejected', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const st = await mkCardStudent('261002');
+  const scan = (roll, date = '2026-03-02') => req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll } });
+
+  await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Lost' } });
+  const lostScan = await scan('261002');
+  assert.equal(lostScan.status, 400, JSON.stringify(lostScan.json));
+  assert.equal(lostScan.json.cardStatus, 'Lost');
+  assert.match(lostScan.json.error, /card is Lost.*attendance not marked/i);
+
+  await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Deactivated' } });
+  const deactScan = await scan('261002');
+  assert.equal(deactScan.status, 400);
+  assert.equal(deactScan.json.cardStatus, 'Deactivated');
+  assert.match(deactScan.json.error, /card is Deactivated.*attendance not marked/i);
+
+  // No attendance record was created by the refused scans.
+  const q0 = await req('GET', '/api/reports/query?collegeRoll=261002&from=2026-03-02&to=2026-03-02', { token: tokens.t101 });
+  assert.equal(q0.json.lectures.filter((l) => l.status === 'Present').length, 0);
+
+  // Reactivate -> scan marks; duplicate scan reports already marked.
+  await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Active' } });
+  const ok = await scan('261002');
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.ok(!ok.json.alreadyMarked);
+  const dup = await scan('261002');
+  assert.equal(dup.status, 200);
+  assert.equal(dup.json.alreadyMarked, true, 'duplicate scan still prevented');
+
+  // Unknown / empty / JSON / URL payloads never mark anyone.
+  assert.equal((await scan('999999')).status, 404, 'unknown roll rejected');
+  assert.equal((await scan('')).status, 404, 'empty payload rejected');
+  assert.equal((await scan(JSON.stringify({ collegeRoll: '261002', name: 'X' }))).status, 404, 'JSON payload rejected');
+  assert.equal((await scan('https://rollsync.malac.pp.ua/261002')).status, 404, 'URL payload rejected');
+
+  // Inactive (deactivated student account) still rejected as before.
+  const st2 = await mkCardStudent('261003');
+  await req('POST', `/api/students/${st2.id}/deactivate`, { ...ADM, body: {} });
+  const inactive = await scan('261003', '2026-03-03');
+  assert.equal(inactive.status, 400);
+  assert.match(inactive.json.error, /deactivated/i);
+  await resetAll();
+});
+
+test('card-phase3 reissue: version+issuance rotate, previous Reissued, history and attendance preserved', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const st = await mkCardStudent('261004');
+  const scan = (date) => req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: '261004' } });
+  assert.equal((await scan('2026-03-04')).status, 200, 'v1 card scans');
+
+  // Lost, then reissue: new version + new issuance id, back to Active.
+  await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Lost', reason: 'Wallet stolen' } });
+  assert.equal((await scan('2026-03-05')).status, 400, 'lost v1 refused');
+  const re = await req('POST', `/api/students/${st.id}/reissue-card`, { ...ADM, body: { reason: 'Replacement for lost card' } });
+  assert.equal(re.status, 200, JSON.stringify(re.json));
+  assert.equal(re.json.cardVersion, 2);
+  assert.equal(re.json.cardStatus, 'Active');
+  assert.match(re.json.cardIssuanceId, /^CID-[0-9A-F]{8}$/);
+  assert.notEqual(re.json.cardIssuanceId, st.cardIssuanceId, 'issuance id rotates');
+  assert.equal((await scan('2026-03-05')).status, 200, 'reissued v2 scans');
+
+  // Second reissue -> v3; history shows v1+v2 Reissued, v3 Active.
+  const re2 = await req('POST', `/api/students/${st.id}/reissue-card`, { ...ADM, body: { reason: 'Damaged' } });
+  assert.equal(re2.json.cardVersion, 3);
+  const hist = await req('GET', `/api/students/${st.id}/card`, ADM);
+  assert.equal(hist.json.card.version, 3);
+  assert.deepEqual(hist.json.issuances.map((i) => [i.version, i.status]), [[1, 'Reissued'], [2, 'Reissued'], [3, 'Active']]);
+  const issuanceIds = hist.json.issuances.map((i) => i.issuanceId);
+  assert.equal(new Set(issuanceIds).size, 3, 'every issuance id unique');
+  assert.ok(hist.json.issuances.every((i) => i.at && i.byName), 'issuances carry date + actor');
+  assert.equal(hist.json.issuances[1].reason, 'Replacement for lost card');
+
+  // Attendance history untouched by status changes and reissues.
+  const q = await req('GET', '/api/reports/query?collegeRoll=261004&from=2026-03-04&to=2026-03-05', { token: tokens.t101 });
+  assert.equal(q.json.lectures.filter((l) => l.status === 'Present').length, 2, 'both presents preserved');
+
+  // Audit trail names the superseded and new issuance.
+  const audit = await req('GET', '/api/audit?type=card-reissue', ADM);
+  const entries = audit.json.audit.filter((e) => e.studentId === st.id);
+  assert.equal(entries.length, 2);
+  assert.match(entries.map((e) => e.reason).join(' '), /superseded\/Reissued/);
+  await resetAll();
+});
+
+test('card-phase3 payload: QR encodes the College Roll No. ONLY (decode assertion)', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const apiSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'client', 'src', 'api.js'), 'utf8');
+  const m = apiSrc.match(/export function qrTextForStudent\(s\) \{\s*return ([^;]+);/);
+  assert.ok(m, 'qrTextForStudent exists');
+  assert.equal(m[1].trim(), "String(s.collegeRoll || '')", 'payload builder returns the roll and nothing else');
+  const cardSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'client', 'src', 'components', 'QrCard.jsx'), 'utf8');
+  assert.match(cardSrc, /QRCode\.toDataURL\(qrTextForStudent\(p\)/, 'card QR is built from qrTextForStudent');
+  assert.doesNotMatch(cardSrc, /toDataURL\([^)]*(gcRoll|cardIssuanceId|cardVersion|phone)/, 'no GC Roll / issuance / version inside the QR');
+
+  // Real decode: render the QR modules for a roll and decode with
+  // jsQR (the scanner library) — the decoded text must be the roll.
+  let QRCode = null; let jsQR = null;
+  try {
+    QRCode = require(path.join(__dirname, '..', '..', 'client', 'node_modules', 'qrcode'));
+    jsQR = require(path.join(__dirname, '..', '..', 'client', 'node_modules', 'jsqr'));
+  } catch { /* client deps absent in this environment */ }
+  if (QRCode && jsQR) {
+    const roll = '261004';
+    const qr = QRCode.create(roll, { errorCorrectionLevel: 'M' });
+    const size = qr.modules.size;
+    const scale = 8; const quiet = 4;
+    const dim = (size + quiet * 2) * scale;
+    const data = new Uint8ClampedArray(dim * dim * 4).fill(255);
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      if (!qr.modules.data[y * size + x]) continue;
+      for (let dy = 0; dy < scale; dy++) for (let dx = 0; dx < scale; dx++) {
+        const px = ((y + quiet) * scale + dy) * dim + (x + quiet) * scale + dx;
+        data[px * 4] = 0; data[px * 4 + 1] = 0; data[px * 4 + 2] = 0; data[px * 4 + 3] = 255;
+      }
+    }
+    const decoded = jsQR(data, dim, dim);
+    assert.ok(decoded, 'QR decodes');
+    assert.equal(decoded.data, roll, 'decoded payload is exactly the College Roll No.');
+  }
+});

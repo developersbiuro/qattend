@@ -21,7 +21,7 @@ export default function QrCard({ student }) {
 
   const initials = p.name.split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();
   // Long names step down one size instead of ever wrapping (see .nm-* rules).
-  const nmCls = p.name.length > 22 ? 'nm nm-xl' : p.name.length > 17 ? 'nm nm-long' : 'nm';
+  const nmCls = p.name.length > 22 ? 'nm nm-xl' : p.name.length > 16 ? 'nm nm-long' : 'nm';
   return (
     <div className="idcard-wrap">
     <div className="idcard">
@@ -47,6 +47,14 @@ export default function QrCard({ student }) {
         </div>
         <div className="qr">
           {qr ? <img src={qr} alt="QR code" /> : <div className="muted">QR…</div>}
+          {/* Phase 3: card version + unique issuance id printed as
+              small text under the QR — OUTSIDE the QR payload (the
+              QR itself contains ONLY the College Roll No.). A Lost/
+              Deactivated status is printed in red the same way. */}
+          <div className="issuance">Card v{p.cardVersion || 1}{p.cardIssuanceId ? ` · ${p.cardIssuanceId}` : ''}</div>
+          {(p.cardStatus === 'Lost' || p.cardStatus === 'Deactivated') && (
+            <div className="cardstatus">CARD {p.cardStatus.toUpperCase()}</div>
+          )}
         </div>
       </div>
       <div className="foot">

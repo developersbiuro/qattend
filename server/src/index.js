@@ -630,8 +630,105 @@ async function throttleFailure(req, accountKey, accountPolicy) {
 function safeStudent(s, { gcRoll = true } = {}) {
   if (!s) return s;
   const { passwordHash, resetCodeHash, resetCodeExpiresAt, ...rest } = s;
-  if (!gcRoll) delete rest.gcRoll;
+  if (!gcRoll) {
+    delete rest.gcRoll;
+    /* Phase 3 (production-readiness): card history (issuance actors,
+       reasons, status events) is Admin/HOD + the student himself
+       only — teacher payloads (the gcRoll:false shape) carry the
+       current card status/version/issuance id, never the history. */
+    delete rest.cardHistory;
+  }
+  /* Normalise the card fields on the way out so every client sees
+     the same shape even for a record that predates Phase 3 and has
+     not been through store.migrate yet. */
+  rest.cardStatus = cardStatusOf(s);
+  rest.cardVersion = Number.isFinite(s.cardVersion) && s.cardVersion >= 1 ? s.cardVersion : 1;
+  rest.cardIssuanceId = s.cardIssuanceId || null;
   return rest;
+}
+
+/* -------- Phase 3 (production-readiness): QR card status -------- */
+/* A student's CURRENT card has a status: Active, Lost or
+   Deactivated. Lost/Deactivated cards are refused at scan time
+   (server-side, below) even though the QR payload is still ONLY
+   the College Roll No. (owner's settled rule — the payload never
+   gains name/GC Roll/phone/JSON/URL). Each issuance also carries
+   a version and a unique issuance identifier, stored server-side
+   and printed on the card OUTSIDE the QR payload. A superseded
+   issuance is marked 'Reissued' in the card history.
+   HONEST LIMIT: because old and new printed QR payloads are
+   identical (roll only), scan-level rejection of an old printed
+   copy after a reissue is physically impossible without changing
+   the payload — that payload change is an owner decision, not
+   taken here. The QR remains an identifier, not identity proof. */
+const CARD_STATUSES = ['Active', 'Lost', 'Deactivated'];
+function cardStatusOf(s) {
+  return s && CARD_STATUSES.includes(s.cardStatus) ? s.cardStatus : 'Active';
+}
+function newCardIssuanceId() {
+  const used = new Set();
+  (db().students || []).forEach((x) => {
+    if (x.cardIssuanceId) used.add(x.cardIssuanceId);
+    (x.cardHistory || []).forEach((h) => { if (h.issuanceId) used.add(h.issuanceId); });
+  });
+  let id;
+  do { id = `CID-${crypto.randomBytes(4).toString('hex').toUpperCase()}`; } while (used.has(id));
+  return id;
+}
+function ensureCardFields(st) {
+  if (!Number.isFinite(st.cardVersion) || st.cardVersion < 1) st.cardVersion = 1;
+  if (!CARD_STATUSES.includes(st.cardStatus)) st.cardStatus = 'Active';
+  if (!st.cardIssuanceId) st.cardIssuanceId = newCardIssuanceId();
+  if (!Array.isArray(st.cardHistory)) st.cardHistory = [];
+  return st;
+}
+function cardView(st) {
+  ensureCardFields(st);
+  return {
+    status: st.cardStatus,
+    version: st.cardVersion,
+    issuanceId: st.cardIssuanceId,
+    reissuedAt: st.cardReissuedAt || null,
+  };
+}
+/* Issuance history for Admin/HOD: every issue/reissue entry with
+   its version, issuance id, status (superseded = 'Reissued'),
+   date, actor and reason, plus the status-change events. Legacy
+   records whose first issue was never recorded get a truthful
+   current-issuance row with no invented date/actor. */
+function cardHistoryView(st) {
+  ensureCardFields(st);
+  const issuances = st.cardHistory
+    .filter((h) => h.kind === 'issue' || h.kind === 'reissue')
+    .map((h) => ({
+      kind: h.kind,
+      version: h.version || 1,
+      issuanceId: h.issuanceId || null,
+      status: h.status || ((h.version || 1) < st.cardVersion ? 'Reissued' : st.cardStatus),
+      at: h.at || null,
+      byId: h.byId || null,
+      byName: h.byName || null,
+      reason: h.reason || '',
+    }));
+  if (!issuances.some((i) => i.version === st.cardVersion)) {
+    issuances.push({
+      kind: st.cardVersion > 1 ? 'reissue' : 'issue',
+      version: st.cardVersion,
+      issuanceId: st.cardIssuanceId,
+      status: st.cardStatus,
+      at: st.cardReissuedAt || null,
+      byId: null, byName: null,
+      reason: 'Current issuance (original issue date not recorded)',
+    });
+  }
+  const events = st.cardHistory
+    .filter((h) => h.kind === 'status')
+    .map((h) => ({
+      status: h.status, version: h.version || st.cardVersion,
+      issuanceId: h.issuanceId || null, at: h.at || null,
+      byId: h.byId || null, byName: h.byName || null, reason: h.reason || '',
+    }));
+  return { issuances, events };
 }
 
 /* Phase 8 (Part 2): an admin record's password hash and reset-code
@@ -1764,6 +1861,8 @@ app.post('/api/students', async (req, res) => {
     groupId: null, groupName: '',
     active: true,
     cardVersion: 1,
+    cardStatus: 'Active',
+    cardIssuanceId: newCardIssuanceId(),
     /* New students start UNACTIVATED: no password exists until the
        student sets one through first-time activation (GAP-001). */
     authStatus: 'unactivated',
@@ -1775,8 +1874,9 @@ app.post('/api/students', async (req, res) => {
       to: { department: String(b.department).trim(), program: String(b.program || '').trim() || 'BS-IT', semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th', session: String(b.session).trim(), shift: String(b.shift).trim() },
       actorId: req.actor.id, actorName: req.actor.name, source: 'register',
     }],
-    cardHistory: [{ kind: 'issue', version: 1, at: new Date().toISOString(), byId: req.actor.id, byName: req.actor.name, reason: 'Initial issue' }],
+    cardHistory: [{ kind: 'issue', version: 1, issuanceId: null, status: 'Active', at: new Date().toISOString(), byId: req.actor.id, byName: req.actor.name, reason: 'Initial issue' }],
   };
+  st.cardHistory[0].issuanceId = st.cardIssuanceId;
   /* Phase 6 cascade: the effective department/programme/semester
      (after defaults) must be a possible combination. */
   const createCascadeErr = cascadeError(st);
@@ -1864,6 +1964,8 @@ app.post('/api/students/bulk', async (req, res) => {
       groupId: null, groupName: '',
       active: true,
       cardVersion: 1,
+      cardStatus: 'Active',
+      cardIssuanceId: newCardIssuanceId(),
       authStatus: 'unactivated',
       passwordHash: null,
       enrollmentHistory: [{
@@ -1871,8 +1973,9 @@ app.post('/api/students/bulk', async (req, res) => {
         to: { department: String(b.department).trim(), program: String(b.program || '').trim() || 'BS-IT', semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th', session: String(b.session).trim(), shift: String(b.shift).trim() },
         actorId: req.actor.id, actorName: req.actor.name, source: 'register',
       }],
-      cardHistory: [{ kind: 'issue', version: 1, at: new Date().toISOString(), byId: req.actor.id, byName: req.actor.name, reason: 'Initial issue' }],
+      cardHistory: [{ kind: 'issue', version: 1, issuanceId: null, status: 'Active', at: new Date().toISOString(), byId: req.actor.id, byName: req.actor.name, reason: 'Initial issue' }],
     };
+    st.cardHistory[0].issuanceId = st.cardIssuanceId;
     /* Phase 6 cascade: an impossible department/programme/semester
        combination is a per-row rejection, like a duplicate. */
     const rowCascadeErr = cascadeError(st);
@@ -2078,21 +2181,122 @@ app.post('/api/students/:id/reissue-card', ah(async (req, res) => {
       return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
     }
   }
-  st.cardVersion = (st.cardVersion || 1) + 1;
+  ensureCardFields(st);
+  /* Phase 3: the previous issuance is marked superseded
+     ('Reissued') in the history, a NEW version + unique issuance
+     identifier is created, and the current card becomes Active
+     again (a reissue after Lost/Deactivated is exactly how the
+     student gets a working card back). Attendance history is
+     untouched. HONEST LIMIT: the printed QR payload is identical
+     on old and new cards (College Roll No. only), so an old
+     printed copy cannot be rejected at scan level without
+     changing the payload — an owner decision, not taken here. */
+  const previousVersion = st.cardVersion;
+  const previousIssuanceId = st.cardIssuanceId;
+  st.cardHistory.forEach((h) => {
+    if ((h.kind === 'issue' || h.kind === 'reissue') && (h.version || 1) === previousVersion) {
+      h.status = 'Reissued';
+      if (!h.issuanceId) h.issuanceId = previousIssuanceId;
+    }
+  });
+  if (!st.cardHistory.some((h) => (h.kind === 'issue' || h.kind === 'reissue') && (h.version || 1) === previousVersion)) {
+    st.cardHistory.push({
+      kind: previousVersion > 1 ? 'reissue' : 'issue', version: previousVersion,
+      issuanceId: previousIssuanceId, status: 'Reissued',
+      at: st.cardReissuedAt || null, byId: null, byName: null,
+      reason: 'Superseded by reissue (original issue date not recorded)',
+    });
+  }
+  st.cardVersion = previousVersion + 1;
+  st.cardIssuanceId = newCardIssuanceId();
+  st.cardStatus = 'Active';
   st.cardReissuedAt = new Date().toISOString();
   /* Phase 7 (G-20): the reissue is recorded on the student's card
      history with the reason SUPPLIED by the caller (a sensible
      default when none is given). */
   const reissueReason = String((req.body && req.body.reason) || '').trim() || 'Reissue requested';
-  if (!Array.isArray(st.cardHistory)) st.cardHistory = [];
-  st.cardHistory.push({ kind: 'reissue', version: st.cardVersion, at: st.cardReissuedAt, byId: req.actor.id, byName: req.actor.name, reason: reissueReason });
+  st.cardHistory.push({ kind: 'reissue', version: st.cardVersion, issuanceId: st.cardIssuanceId, status: 'Active', at: st.cardReissuedAt, byId: req.actor.id, byName: req.actor.name, reason: reissueReason });
   await addAudit({
     type: 'card-reissue', ...auditActor(req),
     studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
-    reason: `Card reissued (version ${st.cardVersion}): ${reissueReason}`,
+    reason: `Card reissued (version ${previousVersion} ${previousIssuanceId} superseded/Reissued -> version ${st.cardVersion} ${st.cardIssuanceId}, status Active): ${reissueReason}`,
+  });
+  notifyStudent(st, {
+    type: 'card-reissued',
+    title: 'QR ID card reissued',
+    message: `Your QR ID card was reissued (version ${st.cardVersion}, ${st.cardIssuanceId}) and is Active. Print the fresh card from My QR ID Card.`,
+    relatedId: st.id,
   });
   store.persist();
-  res.json({ ok: true, student: safeStudent(st), cardVersion: st.cardVersion });
+  res.json({ ok: true, student: safeStudent(st), cardVersion: st.cardVersion, cardStatus: st.cardStatus, cardIssuanceId: st.cardIssuanceId });
+}));
+
+/* Phase 3 (production-readiness): Admin/HOD sets the CURRENT card
+   status — Lost, Deactivated, or back to Active (reactivate).
+   Teachers and students cannot change it (403). A Lost or
+   Deactivated card is refused by the scan endpoint below; manual
+   roster marking by the teacher stays available (the student may
+   be present without his card). Every change is recorded in the
+   card history, audit-logged, and notified to the student. */
+app.post('/api/students/:id/card-status', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  const status = String((req.body && req.body.status) || '').trim();
+  if (!CARD_STATUSES.includes(status)) {
+    return res.status(400).json({ ok: false, error: `Invalid card status "${status}" — use Active, Lost or Deactivated.` });
+  }
+  ensureCardFields(st);
+  if (st.cardStatus === status) {
+    return res.status(409).json({ ok: false, error: `${st.name}'s card (version ${st.cardVersion}, ${st.cardIssuanceId}) is already ${status}.` });
+  }
+  const previous = st.cardStatus;
+  const reason = String((req.body && req.body.reason) || '').trim()
+    || (status === 'Lost' ? 'Card reported lost' : status === 'Deactivated' ? 'Card deactivated by Admin/HOD' : 'Card reactivated by Admin/HOD');
+  st.cardStatus = status;
+  st.cardHistory.forEach((h) => {
+    if ((h.kind === 'issue' || h.kind === 'reissue') && (h.version || 1) === st.cardVersion) {
+      h.status = status;
+      if (!h.issuanceId) h.issuanceId = st.cardIssuanceId;
+    }
+  });
+  st.cardHistory.push({
+    kind: 'status', status, version: st.cardVersion, issuanceId: st.cardIssuanceId,
+    at: new Date().toISOString(), byId: req.actor.id, byName: req.actor.name, reason,
+  });
+  await addAudit({
+    type: 'card-status', ...auditActor(req),
+    studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+    reason: `Card status ${previous} -> ${status} (version ${st.cardVersion}, ${st.cardIssuanceId}): ${reason}`,
+  });
+  notifyStudent(st, {
+    type: 'card-status',
+    title: `QR ID card ${status === 'Active' ? 'reactivated' : status.toLowerCase()}`,
+    message: status === 'Active'
+      ? `Your QR ID card (version ${st.cardVersion}, ${st.cardIssuanceId}) is Active again and will scan normally.`
+      : `Your QR ID card (version ${st.cardVersion}, ${st.cardIssuanceId}) is now ${status} and will not mark attendance when scanned. Contact the Admin/HOD office.`,
+    relatedId: st.id,
+  });
+  store.persist();
+  res.json({ ok: true, student: safeStudent(st), card: cardView(st) });
+}));
+
+/* Phase 3: card status/version/issuance + history. Admin/HOD see
+   the full issuance + status-event history; the student himself
+   sees his current card only; teachers and other students are
+   refused (403 — existence of another student's card record is
+   not revealed beyond the staff roster they already see). */
+app.get('/api/students/:id/card', ah(async (req, res) => {
+  if (!req.actor) return res.status(401).json({ ok: false, error: 'Login required.' });
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (req.actor.role === 'admin') {
+    return res.json({ ok: true, studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll, card: cardView(st), ...cardHistoryView(st) });
+  }
+  if (req.actor.role === 'student' && req.actor.id === st.id) {
+    return res.json({ ok: true, studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll, card: cardView(st) });
+  }
+  return res.status(403).json({ ok: false, error: 'Forbidden — card history is Admin/HOD only; a student can view his own current card.' });
 }));
 
 /* Staff-issued student password reset code (DP-3): the Super Admin, or
@@ -4072,6 +4276,18 @@ app.post('/api/attendance/scan', ah(async (req, res) => {
     return res.status(404).json({ ok: false, error: `QR code not recognised — no student with College Roll No. "${roll || '?'}" is registered. Attendance not marked.` });
   if (!isActive(student))
     return res.status(400).json({ ok: false, error: `${student.name} (College Roll ${student.collegeRoll}) is deactivated — attendance cannot be marked for this student.` });
+  /* Phase 3: a Lost or Deactivated card never marks attendance.
+     The payload is still only the College Roll No.; the server
+     checks the card status recorded against that student. (An old
+     printed copy after a reissue carries the same payload and so
+     cannot be told apart at scan level — see the honest-limit
+     note at CARD_STATUSES.) */
+  const scanCardStatus = cardStatusOf(student);
+  if (scanCardStatus !== 'Active')
+    return res.status(400).json({
+      ok: false, cardStatus: scanCardStatus,
+      error: `${student.name}'s QR ID card is ${scanCardStatus} (version ${student.cardVersion || 1}${student.cardIssuanceId ? `, ${student.cardIssuanceId}` : ''}) — attendance not marked. ${scanCardStatus === 'Lost' ? 'If the card is found, ask the Admin/HOD to reactivate it, or reissue a new card.' : 'Ask the Admin/HOD to reactivate or reissue the card.'}`,
+    });
   const scopeOf = lecture || { ...b, programme: b.programme || b.program || null, semester: b.semester || null, groupId: b.groupId || null };
   if (!stats.sameScope(scopeOf, student))
     return res.status(400).json({ ok: false, error: `${student.name} is not in the selected class (Department + Session + Shift) — scan refused.` });
@@ -6572,7 +6788,7 @@ app.post('/api/admin/demo-data/seed', ah(async (req, res) => {
           department: g.department, program: g.programme, session: g.session,
           semester: g.semester, shift: g.shift,
           groupId: group ? group.id : null, groupName: g.group,
-          active: true, cardVersion: 1, enrollmentHistory: [], cardHistory: [],
+          active: true, cardVersion: 1, cardStatus: 'Active', cardIssuanceId: newCardIssuanceId(), enrollmentHistory: [], cardHistory: [],
           passwordHash: studentPasswordHash, authStatus: 'active',
           demoData: true, demoSource: DEMO_SOURCE,
         });

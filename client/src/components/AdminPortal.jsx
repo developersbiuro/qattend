@@ -84,6 +84,7 @@ function AuditLog() {
     'class-semester-promotion': 'Class promoted to next semester',
     'attendance-correction': 'Attendance corrected',
     'card-reissue': 'Card reissued',
+    'card-status': 'Card status changed',
     'student-deactivate': 'Student deactivated',
     'student-reactivate': 'Student reactivated',
     'leave-decision': 'Leave decided',

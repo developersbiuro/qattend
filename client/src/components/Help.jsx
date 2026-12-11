@@ -260,7 +260,8 @@ export const GUIDES = {
     steps: [
       'Class me teacher QR scan kar ke attendance mark karta hai — card saath rakhen.',
       'Card Download/Print kar sakte hain.',
-      'Card gum ho jaye to teacher/Admin ko batayen, woh reissue kar dega.',
+      'Card gum ho jaye to foran teacher/Admin ko batayen — woh card ko Lost mark kar ke naya card (new version) reissue kar dega.',
+      'Card ka status (Active / Lost / Deactivated) aur version isi page par dikhta hai. Lost ya Deactivated card scan par attendance mark nahi karta.',
     ],
     notes: ['QR login ke liye nahi hai — login College Roll + password se hota hai.'],
   },

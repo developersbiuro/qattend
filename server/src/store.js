@@ -9,6 +9,7 @@
  * restarts. Any Mongo failure falls back to in-memory mode automatically.
  */
 
+const crypto = require('crypto');
 const { buildSeed, seedAcademic, seedPeriodTemplates, PERIOD_TEMPLATE_SEEDS, inferProgrammeDepartment } = require('./seed');
 const { isHashed, hashPassword } = require('./passwords');
 const sessions = require('./sessions');
@@ -127,6 +128,17 @@ function migrate(data) {
     const patch = records.lectureLifecycleDefaults(l);
     if (Object.keys(patch).length) { Object.assign(l, patch); changed = true; }
   });
+  /* Phase 3 (production-readiness): every student record carries a
+     card status (Active/Lost/Deactivated), a card version and a
+     unique issuance identifier. Existing cards start Active at
+     their recorded version — migration never invents a Lost or
+     Deactivated state, and an issuance id is generated once and
+     then stable (it is printed on the card outside the QR). */
+  const usedIssuanceIds = new Set();
+  (data.students || []).forEach((s) => {
+    if (s.cardIssuanceId) usedIssuanceIds.add(s.cardIssuanceId);
+    (s.cardHistory || []).forEach((h) => { if (h.issuanceId) usedIssuanceIds.add(h.issuanceId); });
+  });
   (data.students || []).forEach((s) => {
     if (!s.program) { s.program = 'BS-IT'; changed = true; }
     if (!s.semester) { s.semester = '7th'; changed = true; }
@@ -147,6 +159,24 @@ function migrate(data) {
        roll-range suggestion, DP-3). */
     if (s.groupId === undefined) { s.groupId = null; changed = true; }
     if (typeof s.groupName !== 'string') { s.groupName = ''; changed = true; }
+    if (!Number.isFinite(s.cardVersion) || s.cardVersion < 1) { s.cardVersion = 1; changed = true; }
+    if (!['Active', 'Lost', 'Deactivated'].includes(s.cardStatus)) { s.cardStatus = 'Active'; changed = true; }
+    if (!s.cardIssuanceId) {
+      let id;
+      do { id = `CID-${crypto.randomBytes(4).toString('hex').toUpperCase()}`; } while (usedIssuanceIds.has(id));
+      usedIssuanceIds.add(id);
+      s.cardIssuanceId = id;
+      changed = true;
+    }
+    /* Backfill issuance-entry status/id truthfully: a superseded
+       version reads 'Reissued'; the current version carries the
+       current status and issuance id. Dates/actors are never
+       invented for legacy entries. */
+    (s.cardHistory || []).forEach((h) => {
+      if (h.kind !== 'issue' && h.kind !== 'reissue') return;
+      if (!h.status) { h.status = (h.version || 1) < s.cardVersion ? 'Reissued' : s.cardStatus; changed = true; }
+      if (!h.issuanceId && (h.version || 1) === s.cardVersion) { h.issuanceId = s.cardIssuanceId; changed = true; }
+    });
   });
   /* Phase 2 teacher model (GAP-006/GAP-019): assignments, permission
      toggles and an active flag. Existing teachers keep working after

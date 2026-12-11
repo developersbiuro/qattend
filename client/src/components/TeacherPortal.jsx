@@ -1423,6 +1423,12 @@ export function PromoteClassPanel({ data, refresh, isAdmin = false, teacher = nu
 export function QrCards({ data, refresh, teacher = null }) {
   /* Phase 2 toggle: card reissue can be switched off per teacher. */
   const canReissue = !teacher || !teacher.permissions || teacher.permissions.canReissueCards !== false;
+  /* Phase 3: card-status changes + full card history are Admin/HOD
+     only (this component renders without `teacher` in the Admin
+     portal). Teachers see the current status and keep reissue. */
+  const isAdmin = !teacher;
+  const [historyFor, setHistoryFor] = useState(null);
+  const [history, setHistory] = useState(null);
   const [f, setF] = useState({ department: '', shift: '' });
   const deptOptions = [...new Set([...academicLists(data).departments, ...data.students.map((x) => x.department)])];
   const [msg, setMsg] = useState('');
@@ -1440,10 +1446,37 @@ export function QrCards({ data, refresh, teacher = null }) {
     setMsg(''); setErr('');
     try {
       const r = await api.post(`/api/students/${s.id}/reissue-card`, { reason: reason.trim() });
-      setMsg(`Card reissued for ${s.name} — card version ${r.cardVersion}. The student can print the fresh card from his portal.`);
+      setMsg(`Card reissued for ${s.name} — card version ${r.cardVersion} (${r.cardIssuanceId}), status Active. The previous version is marked Reissued in the card history. The student can print the fresh card from his portal.`);
       if (refresh) refresh();
     } catch (ex) { setErr(ex.message); }
   }
+
+  async function setCardStatus(s, status) {
+    const verb = status === 'Active' ? 'Reactivate' : status === 'Lost' ? 'Mark as Lost' : 'Deactivate';
+    const reason = window.prompt(`${verb} the QR ID card for "${s.name}" (College Roll ${s.collegeRoll}, card v${s.cardVersion || 1}${s.cardIssuanceId ? `, ${s.cardIssuanceId}` : ''})?\n\n${status === 'Active' ? 'The card will scan normally again.' : 'Scans of this card will be refused until it is reactivated or reissued.'}\n\nReason (optional):`, '');
+    if (reason === null) return;
+    setMsg(''); setErr('');
+    try {
+      const r = await api.post(`/api/students/${s.id}/card-status`, { status, reason: reason.trim() });
+      setMsg(`Card for ${s.name} is now ${r.card.status} (version ${r.card.version}, ${r.card.issuanceId}).`);
+      if (historyFor === s.id) loadHistory(s);
+      if (refresh) refresh();
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  async function loadHistory(s) {
+    setMsg(''); setErr('');
+    try {
+      const r = await api.get(`/api/students/${s.id}/card`);
+      setHistoryFor(s.id); setHistory(r);
+    } catch (ex) { setErr(ex.message); }
+  }
+
+  const cardChip = (s) => {
+    const st = s.cardStatus || 'Active';
+    const cls = st === 'Active' ? 'present' : st === 'Lost' ? 'leave' : 'absent';
+    return <span className={`chip ${cls}`}>Card {st}</span>;
+  };
 
   return (
     <div className="card">
@@ -1458,18 +1491,44 @@ export function QrCards({ data, refresh, teacher = null }) {
             <option value="">All</option>{academicLists(data).shifts.map((s) => <option key={s} value={s}>{s}</option>)}
           </select></div>
       </div>
-      <p className="muted" style={{ marginTop: 8 }}>Printing is the student's own action — each student prints his own card from the Student Portal. Every QR code contains only the student's College Roll No.</p>
+      <p className="muted" style={{ marginTop: 8 }}>Printing is the student's own action — each student prints his own card from the Student Portal. Every QR code contains only the student's College Roll No. The card version and issuance ID printed on the card are outside the QR. A Lost or Deactivated card is refused when scanned; reissuing creates a new version and marks the previous one Reissued in the history. Note: an old printed copy carries the same QR (College Roll No. only), so it cannot be told apart from the new card at scan level — if a lost card may be misused, keep the card Deactivated instead of reissuing, or mark it Lost again if it resurfaces.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
       <div className="cards-grid" style={{ marginTop: 14 }}>
         {list.map((s) => (
           <div key={s.id}>
             <QrCard student={s} />
-            <div className="no-print" style={{ display: 'flex', gap: 6, marginTop: 6, alignItems: 'center' }}>
-              {canReissue && <button type="button" className="btn small ghost" onClick={() => reissue(s)}>↻ Reissue Card</button>}
+            <div className="no-print" style={{ display: 'flex', gap: 6, marginTop: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              {cardChip(s)}
+              <span className="muted">v{s.cardVersion || 1}{s.cardIssuanceId ? ` · ${s.cardIssuanceId}` : ''}</span>
               {s.active === false && <span className="chip absent">Inactive — will not scan</span>}
-              {(s.cardVersion || 1) > 1 && <span className="muted">Card v{s.cardVersion}</span>}
+              {canReissue && <button type="button" className="btn small ghost" onClick={() => reissue(s)}>↻ Reissue Card</button>}
+              {isAdmin && (s.cardStatus || 'Active') !== 'Lost' && <button type="button" className="btn small ghost" onClick={() => setCardStatus(s, 'Lost')}>Mark Lost</button>}
+              {isAdmin && (s.cardStatus || 'Active') !== 'Deactivated' && <button type="button" className="btn small ghost" onClick={() => setCardStatus(s, 'Deactivated')}>Deactivate Card</button>}
+              {isAdmin && (s.cardStatus || 'Active') !== 'Active' && <button type="button" className="btn small ghost" onClick={() => setCardStatus(s, 'Active')}>Reactivate Card</button>}
+              {isAdmin && <button type="button" className="btn small ghost" onClick={() => (historyFor === s.id ? (setHistoryFor(null), setHistory(null)) : loadHistory(s))}>{historyFor === s.id ? 'Hide History' : 'Card History'}</button>}
             </div>
+            {isAdmin && historyFor === s.id && history && (
+              <div className="no-print" style={{ marginTop: 8, fontSize: 13 }}>
+                <b>Card history — {history.studentName} (College Roll {history.collegeRoll})</b>
+                <div className="muted">Current: {history.card.status} · version {history.card.version} · {history.card.issuanceId}</div>
+                {(history.issuances || []).map((i, ix) => (
+                  <div key={`i${ix}`} style={{ marginTop: 4 }}>
+                    <span className={`chip ${i.status === 'Active' ? 'present' : i.status === 'Lost' ? 'leave' : i.status === 'Reissued' ? 'none' : 'absent'}`}>{i.status}</span>{' '}
+                    v{i.version}{i.issuanceId ? ` · ${i.issuanceId}` : ' · issuance ID not recorded'} · {i.kind === 'reissue' ? 'Reissued' : 'Issued'}
+                    {i.at ? ` ${new Date(i.at).toLocaleString()}` : ' (date not recorded)'}
+                    {i.byName ? ` by ${i.byName}` : ''}{i.reason ? ` — ${i.reason}` : ''}
+                  </div>
+                ))}
+                {(history.events || []).map((e, ix) => (
+                  <div key={`e${ix}`} style={{ marginTop: 4 }}>
+                    <span className={`chip ${e.status === 'Active' ? 'present' : e.status === 'Lost' ? 'leave' : 'absent'}`}>{e.status}</span>{' '}
+                    status set {e.at ? new Date(e.at).toLocaleString() : ''}{e.byName ? ` by ${e.byName}` : ''}{e.reason ? ` — ${e.reason}` : ''}
+                  </div>
+                ))}
+                {(history.issuances || []).length === 0 && (history.events || []).length === 0 && <div className="muted">No card events recorded yet.</div>}
+              </div>
+            )}
           </div>
         ))}
         {list.length === 0 && <p className="muted">No students in this filter.</p>}
