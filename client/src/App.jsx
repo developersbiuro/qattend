@@ -11,8 +11,8 @@ const TeacherPortal = lazy(() => import('./components/TeacherPortal.jsx'));
 const AdminPortal = lazy(() => import('./components/AdminPortal.jsx'));
 const StudentPortal = lazy(() => import('./components/StudentPortal.jsx'));
 import { I } from './components/Dashboard.jsx';
-import { ROLLSYNC_LOGO_LIGHT } from './assets/rollsyncLogoLight.js';
-import { ROLLSYNC_LOGO_SIDE } from './assets/rollsyncLogoSide.js';
+import { ROLLSYNC_LOGO_STACKED } from './assets/rollsyncLogoLight.js';
+import { ROLLSYNC_LOGO_HORIZONTAL } from './assets/rollsyncLogoSide.js';
 import { COLLEGE_BUILDING } from './assets/collegeBuilding.js';
 
 const KEY = 'qattend_session';
@@ -256,11 +256,9 @@ export default function App() {
       {drawer && <div className="drawer-overlay no-print" onClick={() => setDrawer(false)} />}
       <aside className={`sidebar no-print ${drawer ? 'open' : ''}`}>
         <div className="side-head">
-          {/* Owner's instruction (Phase 10B): the FULL logo lockup in
-              its LIGHT theme — owner-supplied white/teal artwork,
-              transparent, directly on the navy sidebar (no white
-              panel). Login screens keep the original artwork. */}
-          <div className="side-logo-card"><img src={ROLLSYNC_LOGO_LIGHT} alt="RollSync — Smart University Attendance System" /></div>
+          {/* Owner 2026-12-11: stacked full lockup on a soft light
+              panel so the navy/teal artwork reads on the sidebar. */}
+          <div className="side-logo-card"><img src={ROLLSYNC_LOGO_STACKED} alt="RollSync — Smart University Attendance System" /></div>
         </div>
         <nav className="side-nav">
           {items.map((item, i) => (
@@ -293,11 +291,11 @@ export default function App() {
         <header className="topbar2 no-print">
           <div className="topbar-left">
             <button className="iconbtn hamb" onClick={() => setDrawer(true)} aria-label="Open menu">{I.menu(20)}</button>
-            {/* Owner (2026-12-10): side-by-side lockup in the header
+            {/* Owner 2026-12-11: horizontal lockup in the header
                 LEFT in every portal — his exact artwork; search
                 bar centred. */}
             <div className="brand topbar-brand" aria-label="RollSync">
-              <img src={ROLLSYNC_LOGO_SIDE} alt="RollSync — Smart University Attendance System" />
+              <img src={ROLLSYNC_LOGO_HORIZONTAL} alt="RollSync — Smart University Attendance System" />
             </div>
           </div>
           {session.type !== 'student' ? (

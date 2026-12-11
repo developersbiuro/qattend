@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { COLLEGE_BUILDING } from '../assets/collegeBuilding.js';
-import { ROLLSYNC_MARK_LIGHT } from '../assets/rollsyncMarkLight.js';
+import { ROLLSYNC_EMBLEM } from '../assets/rollsyncMarkLight.js';
 
 /* ------------------------------------------------------------------ */
 /* Small inline SVG icon set (stroke style, no emoji in the new UI).  */
@@ -139,7 +139,7 @@ export function Hero({ heading, showReports, goTo }) {
           hero bounds (kata hua nahi), behind the text. Shared
           Hero = Admin/HOD, Teacher and Student dashboards all
           carry it. */}
-      <img className="hero-watermark" src={ROLLSYNC_MARK_LIGHT} alt="" aria-hidden="true" />
+      <img className="hero-watermark" src={ROLLSYNC_EMBLEM} alt="" aria-hidden="true" />
     </div>
   );
 }

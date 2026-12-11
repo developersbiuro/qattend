@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { api } from '../api.js';
-import { ROLLSYNC_LOGO_SIDE } from '../assets/rollsyncLogoSide.js';
+import { ROLLSYNC_LOGO_STACKED } from '../assets/rollsyncLogoLight.js';
 
 function EyeToggle({ show, onToggle }) {
   return (
@@ -147,7 +147,7 @@ export default function Login({ onLogin, notice }) {
     <div className="login-wrap">
       <form className="login-card" onSubmit={submit}>
         <div className="logo">
-          <img className="brand-logo" src={ROLLSYNC_LOGO_SIDE} alt="RollSync — Smart University Attendance System" />
+          <img className="brand-logo" src={ROLLSYNC_LOGO_STACKED} alt="RollSync — Smart University Attendance System" />
           <div className="muted">Government Graduate College Samanabad, Faisalabad</div>
         </div>
 
