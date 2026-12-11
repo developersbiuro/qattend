@@ -246,7 +246,7 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
    reduced in asset + larger display after 'ye kya krdiya'
    (washed-out/unreadable at sidebar size). */
 .side-logo-card { padding: 0; }
-.side-logo-card img { width: 100%; height: auto; display: block; }
+.side-logo-card img { width: 100%; height: auto; display: block; filter: drop-shadow(0 0 0.2px rgba(126, 226, 200, .55)); }
 .side-nav { padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; }
 /* Phase 10F: grouped sidebar navigation (People / Academics /
    Attendance / Reports) — headings only, nothing hidden. */
@@ -395,12 +395,14 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
   background: #fff; border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow);
   padding: 20px; display: flex; flex-direction: column; justify-content: center; position: relative; overflow: hidden;
 }
-/* Emblem watermark behind the time (owner 2026-12-12): full emblem
-   uncropped, faint, clipped neatly inside the card radius. */
+/* Emblem watermark behind the time (owner 2026-12-12: 'water mark
+   time k piche aay' + 'Ya phir mid me'): centred in the middle of
+   the clock card, behind the time digits; full emblem uncropped,
+   faint, clipped neatly inside the card radius. */
 .clock-watermark {
-  position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
-  height: 88%; width: auto; max-width: 58%; object-fit: contain;
-  opacity: .13; z-index: 0; pointer-events: none; user-select: none;
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  height: 92%; width: auto; max-width: 72%; object-fit: contain;
+  opacity: .11; z-index: 0; pointer-events: none; user-select: none;
 }
 .clock-top, .clock-time, .clock-lbl { position: relative; z-index: 1; }
 .clock-top { display: flex; align-items: center; gap: 11px; }
