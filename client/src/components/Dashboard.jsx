@@ -133,13 +133,6 @@ export function Hero({ heading, showReports, goTo }) {
         </svg>
       </div>
       <div className="hero-cap" aria-hidden="true">{I.cap(120)}</div>
-      {/* Owner's instruction: RollSync mark watermark on the RIGHT
-          side of the hero, in the navy area beside the college
-          photo's curved edge, clearly visible, FULLY inside the
-          hero bounds (kata hua nahi), behind the text. Shared
-          Hero = Admin/HOD, Teacher and Student dashboards all
-          carry it. */}
-      <img className="hero-watermark" src={ROLLSYNC_EMBLEM} alt="" aria-hidden="true" />
     </div>
   );
 }
@@ -157,6 +150,9 @@ export function ClockCard() {
   const time = now.toLocaleTimeString('en', { ...tz, hour: '2-digit', minute: '2-digit', hour12: true });
   return (
     <div className="clockcard">
+      {/* Owner 2026-12-12: emblem watermark behind the time (moved
+          from the hero) — full emblem, faint, clipped by card radius. */}
+      <img className="clock-watermark" src={ROLLSYNC_EMBLEM} alt="" aria-hidden="true" />
       <div className="clock-top">
         <span className="clock-ic">{I.calendar(22)}</span>
         <div>

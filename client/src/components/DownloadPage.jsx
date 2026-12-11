@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ROLLSYNC_LOGO_STACKED } from '../assets/rollsyncLogoLight.js';
+import { ROLLSYNC_LOGO_DARK } from '../assets/rollsyncLogoLight.js';
 import { ROLLSYNC_APP_PREVIEW } from '../assets/downloadPreview.js';
 
 /* Public app download landing page — rollsync.malac.pp.ua/download
@@ -84,7 +84,7 @@ export default function DownloadPage() {
         <div className="dl-hero-glow dl-hero-glow-b" aria-hidden="true" />
         <div className="dl-hero-inner">
           <div className="dl-hero-copy">
-            <img className="dl-logo" src={ROLLSYNC_LOGO_STACKED} alt="RollSync — Smart Attendance System" />
+            <img className="dl-logo" src={ROLLSYNC_LOGO_DARK} alt="RollSync — Smart Attendance System" />
             <p className="dl-eyebrow">Govt. Graduate College Samanabad, Faisalabad</p>
             <h1>RollSync <span className="dl-grad">App</span><br />Download karen</h1>
             <p className="dl-hero-sub">
@@ -280,7 +280,7 @@ export default function DownloadPage() {
 
       {/* ---------- FOOTER ---------- */}
       <footer className="dl-footer">
-        <img className="dl-footer-logo" src={ROLLSYNC_LOGO_STACKED} alt="RollSync" />
+        <img className="dl-footer-logo" src={ROLLSYNC_LOGO_DARK} alt="RollSync" />
         <p>RollSync — Smart Attendance System • Govt. Graduate College Samanabad, Faisalabad</p>
         <p><a href="/">rollsync.malac.pp.ua</a> par wapas jayen aur apne account se login karen.</p>
       </footer>

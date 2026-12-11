@@ -76,7 +76,7 @@ h1, h2, h3 { margin: 0 0 8px; color: var(--navy); }
    (2026-12-10) is taller (1000x320), shown 240x77 desktop so the
    visible lockup/tagline renders large and crisp (owner: "logo
    thora sa bra kro", 2026-12-10 — was 210x67). */
-.topbar-brand img { width: 240px; height: auto; display: block; }
+.topbar-brand img { width: 300px; height: auto; display: block; } /* owner 2026-12-11: header logo bara */
 .topbar-brand .tb-roll { color: #0b2a4a; }
 .topbar-brand .tb-sync { color: #0e9db5; margin-left: -8px; }
 .topbar .sub { font-size: 12px; color: #cbd5e1; }
@@ -120,7 +120,12 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px;
   background: linear-gradient(160deg, var(--navy) 0%, var(--navy2) 52%, var(--teal) 135%); }
 .login-card { background: #fff; border-radius: 18px; padding: 26px; width: 100%; max-width: 420px; box-shadow: 0 18px 40px rgba(0,0,0,.35); }
-.login-card .logo { text-align: center; margin-bottom: 6px; }
+.login-card .logo {
+  text-align: center; margin-bottom: 14px;
+  background: radial-gradient(120% 140% at 50% 0%, #153350 0%, #0B2239 70%);
+  border-radius: 16px; padding: 18px 14px 12px;
+}
+.login-card .logo .muted { color: #C9DCF2; }
 .login-card .logo .q { font-size: 34px; font-weight: 900; color: var(--navy); }
 .login-card .logo .q span { color: var(--gold); }
 .demo-box { background: var(--cream); border: 1px dashed var(--gold); border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-top: 14px; }
@@ -235,14 +240,9 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
   transition: transform .25s ease;
 }
 .side-head { text-align: center; padding: 18px 16px 12px; }
-/* Owner 2026-12-11: stacked full lockup in the sidebar. The exact
-   artwork is navy/teal, so it sits on a soft light panel to stay
-   readable on the navy gradient (artwork colours unchanged). */
-.side-logo-card {
-  background: linear-gradient(160deg, rgba(255,255,255,.97), rgba(226,240,248,.93));
-  border-radius: 16px; padding: 12px 10px;
-  box-shadow: 0 10px 24px rgba(0,0,0,.28), inset 0 1px 0 #fff;
-}
+/* Owner 2026-12-11: dark-UI glowing logo directly on the navy
+   sidebar (black extracted to transparency, glow preserved). */
+.side-logo-card { padding: 0; }
 .side-logo-card img { width: 100%; height: auto; display: block; }
 .side-nav { padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; }
 /* Phase 10F: grouped sidebar navigation (People / Academics /
@@ -388,22 +388,18 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
 .hero-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .hero-swoosh { position: absolute; top: 0; left: -58px; height: 100%; width: 118px; }
 .hero-cap { position: absolute; left: 24px; bottom: -34px; color: rgba(255, 255, 255, .07); z-index: 1; pointer-events: none; }
-/* Owner: hero watermark moved from the LEFT to the right-centre
-   navy area beside the college photo's curved edge ("watermark jo
-   left me hai wo yaha kro"). The photo occupies the right 47%, so
-   right: 44.5% parks the mark's visible tip just short of the
-   gold/teal arc (the PNG carries ~11% transparent padding on its
-   right), fully inside the hero — kata hua nahi — behind the text
-   (z-index 1 under .hero-txt z-index 2), opacity .40 on navy. */
-.hero-watermark {
-  position: absolute; right: 44.5%; top: 50%; transform: translateY(-50%);
-  width: 200px; max-width: 34%; height: auto; max-height: calc(100% - 16px); object-fit: contain;
-  opacity: .40; z-index: 1; pointer-events: none; user-select: none;
-}
 .clockcard {
   background: #fff; border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow);
   padding: 20px; display: flex; flex-direction: column; justify-content: center; position: relative; overflow: hidden;
 }
+/* Emblem watermark behind the time (owner 2026-12-12): full emblem
+   uncropped, faint, clipped neatly inside the card radius. */
+.clock-watermark {
+  position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
+  height: 88%; width: auto; max-width: 58%; object-fit: contain;
+  opacity: .13; z-index: 0; pointer-events: none; user-select: none;
+}
+.clock-top, .clock-time, .clock-lbl { position: relative; z-index: 1; }
 .clock-top { display: flex; align-items: center; gap: 11px; }
 .clock-ic { width: 42px; height: 42px; border-radius: 12px; background: #EAF4F3; color: var(--teal-dark); display: flex; align-items: center; justify-content: center; }
 .clock-day { font-weight: 800; color: var(--navy); font-size: 15px; }
@@ -525,10 +521,6 @@ svg.chart { width: 100%; height: auto; display: block; }
   .hero-txt { max-width: 100%; padding: 22px; }
   .hero-media { display: none; }
   .hero-txt h1 { font-size: 27px; }
-  /* Mobile: photo hidden, so the watermark mirrors to the hero's
-     right edge, fully inside (max-width keeps it uncropped on
-     narrow phones), behind the text. */
-  .hero-watermark { width: 170px; max-width: 48%; left: auto; right: 10px; opacity: .34; }
   .qa-tiles { grid-template-columns: repeat(2, 1fr); }
   .page { padding: 6px 14px 40px; }
   .topbar2 { padding: 9px 12px; gap: 8px; grid-template-columns: 1fr auto; grid-template-areas: "left actions" "search search"; }
@@ -536,7 +528,7 @@ svg.chart { width: 100%; height: auto; display: block; }
   .topbar2 .searchbox, .searchbox-spacer { grid-area: search; }
   .topbar2 .top-actions { grid-area: actions; }
   .topbar-brand { font-size: 16px; gap: 5px; }
-  .topbar-brand img { width: 180px; }
+  .topbar-brand img { width: 215px; }
   .searchbox { height: 40px; padding: 0 12px; }
 }
 @media (max-width: 430px) {
@@ -1080,12 +1072,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   padding: 72px 32px 84px;
   display: grid; grid-template-columns: 1.15fr .85fr; gap: 56px; align-items: center;
 }
-.dl-logo {
-  width: min(360px, 82vw); height: auto; display: block; box-sizing: border-box;
-  background: linear-gradient(160deg, rgba(255,255,255,.97), rgba(226,240,248,.93));
-  border-radius: 20px; padding: 18px 20px;
-  box-shadow: 0 18px 40px rgba(0,0,0,.35), inset 0 1px 0 #fff;
-}
+.dl-logo { width: min(380px, 84vw); height: auto; display: block; }
 .dl-eyebrow {
   margin: 26px 0 14px; display: inline-block;
   background: rgba(126,226,200,.12); border: 1px solid rgba(126,226,200,.45);
@@ -1246,11 +1233,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   color: #c9dcf2; text-align: center; padding: 56px 24px 48px;
   font-size: 16px; line-height: 1.7;
 }
-.dl-footer-logo {
-  width: 240px; max-width: 78vw; height: auto; margin-bottom: 18px; box-sizing: border-box;
-  background: linear-gradient(160deg, rgba(255,255,255,.97), rgba(226,240,248,.93));
-  border-radius: 16px; padding: 12px 14px;
-}
+.dl-footer-logo { width: 260px; max-width: 80vw; height: auto; margin-bottom: 18px; }
 .dl-footer p { margin: 0 0 6px; }
 .dl-footer a { color: #7ee2c8; font-weight: 800; text-decoration: none; }
 .dl-footer a:hover { text-decoration: underline; }
@@ -1373,7 +1356,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
 /* Topbar: at <=1300 the 240px logo no longer fits its grid column
    beside the centred search — shrink logo + search cap first. */
 @media (max-width: 1300px) {
-  .topbar-brand img { width: 200px; }
+  .topbar-brand img { width: 245px; }
   .topbar2 { grid-template-columns: 1fr minmax(0, 400px) 1fr; }
 }
 /* Tablet: sidebar is a drawer (<=900) so the topbar switches to the
@@ -1384,7 +1367,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   .topbar-left { grid-area: left; }
   .topbar2 .searchbox, .searchbox-spacer { grid-area: search; }
   .topbar2 .top-actions { grid-area: actions; }
-  .topbar-brand img { width: 180px; }
+  .topbar-brand img { width: 215px; }
   .searchbox { height: 44px; }
   /* Hero: heading must stay clear of the photo arc on tablet. */
   .hero-txt { max-width: 62%; padding: 24px 26px; }
@@ -1405,7 +1388,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   .side-download { white-space: normal; }
 }
 @media (max-width: 480px) {
-  .topbar-brand img { width: 150px; }
+  .topbar-brand img { width: 175px; }
   .topbar2 { padding: 8px 10px; }
   .page { padding: 6px 12px 40px; }
   /* Login download button: text wrapped/clipped at 320 — let it
@@ -1424,7 +1407,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
 @media (max-width: 380px) {
   /* 320px phones: hamburger + logo + bell + avatar + logout must
      all fit one row without overlap. */
-  .topbar-brand img { width: 118px; }
+  .topbar-brand img { width: 132px; }
   .top-actions { gap: 7px; }
   .iconbtn { width: 38px; height: 38px; }
   .userchip .avatar { width: 38px; height: 38px; font-size: 13px; }

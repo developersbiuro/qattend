@@ -11,7 +11,7 @@ const TeacherPortal = lazy(() => import('./components/TeacherPortal.jsx'));
 const AdminPortal = lazy(() => import('./components/AdminPortal.jsx'));
 const StudentPortal = lazy(() => import('./components/StudentPortal.jsx'));
 import { I } from './components/Dashboard.jsx';
-import { ROLLSYNC_LOGO_STACKED } from './assets/rollsyncLogoLight.js';
+import { ROLLSYNC_LOGO_DARK } from './assets/rollsyncLogoLight.js';
 import { ROLLSYNC_LOGO_HORIZONTAL } from './assets/rollsyncLogoSide.js';
 import { COLLEGE_BUILDING } from './assets/collegeBuilding.js';
 
@@ -256,9 +256,9 @@ export default function App() {
       {drawer && <div className="drawer-overlay no-print" onClick={() => setDrawer(false)} />}
       <aside className={`sidebar no-print ${drawer ? 'open' : ''}`}>
         <div className="side-head">
-          {/* Owner 2026-12-11: stacked full lockup on a soft light
-              panel so the navy/teal artwork reads on the sidebar. */}
-          <div className="side-logo-card"><img src={ROLLSYNC_LOGO_STACKED} alt="RollSync — Smart University Attendance System" /></div>
+          {/* Owner 2026-12-11: dark-UI glowing logo on the navy
+              sidebar (transparent-extracted, no black box). */}
+          <div className="side-logo-card"><img src={ROLLSYNC_LOGO_DARK} alt="RollSync — Smart University Attendance System" /></div>
         </div>
         <nav className="side-nav">
           {items.map((item, i) => (
