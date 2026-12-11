@@ -1041,105 +1041,254 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   .pwa-banner span { flex-basis: 100%; }
 }
 
-/* Public /download page (installable app) — premium navy hero,
-   wide readable device cards. Owner fix 2026-12-11: page must fill
-   the desktop width with large type; no narrow centre column, no
-   clipped inline-button labels. */
-.download-page { min-height: 100vh; background: var(--light); font-size: 16px; }
-.download-hero {
+/* Public /download landing page — modern app-download product page.
+   Owner redesign 2026-12-11 ("ye ajeeb sa style hai koi acha sa bna"):
+   striking hero + real dashboard screenshot in a CSS phone frame,
+   feature highlights, per-device install steps, FAQ. Big bold scale
+   (1320px container, 17-18px base type) so it reads premium even on
+   large screens. Android = APK only (owner: Chrome-install card
+   removed); Windows install + iPhone steps remain. */
+.dl-page { min-height: 100vh; background: #f4f8fc; font-size: 17px; color: var(--text); }
+.dl-wrap { max-width: 1320px; margin: 0 auto; padding: 0 32px; }
+
+/* ----- Hero ----- */
+.dl-hero {
+  position: relative; overflow: hidden; color: #eaf2fb;
   background:
-    radial-gradient(720px 340px at 18% -60px, rgba(23, 163, 152, .38), transparent 65%),
-    radial-gradient(640px 320px at 86% -40px, rgba(240, 178, 62, .22), transparent 65%),
-    linear-gradient(150deg, #081a38 0%, #0a1f44 45%, var(--navy) 75%, var(--navy2) 100%);
-  color: #eaf2fb; text-align: center; padding: 56px 24px 52px;
+    radial-gradient(900px 480px at 12% -120px, rgba(23, 163, 152, .42), transparent 65%),
+    radial-gradient(820px 460px at 92% 0%, rgba(240, 178, 62, .24), transparent 65%),
+    linear-gradient(150deg, #061630 0%, #0a1f44 48%, var(--navy) 78%, var(--navy2) 100%);
 }
-.download-hero-inner { max-width: 860px; margin: 0 auto; }
-.download-logo { width: min(400px, 86vw); height: auto; }
-.download-hero h1 {
-  color: #ffffff; margin: 22px 0 14px; font-weight: 800; letter-spacing: -.01em;
-  font-size: clamp(34px, 5vw, 52px); line-height: 1.12;
+.dl-hero::before {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background-image:
+    linear-gradient(rgba(255,255,255,.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.045) 1px, transparent 1px);
+  background-size: 56px 56px;
+  -webkit-mask-image: radial-gradient(ellipse 90% 80% at 50% 0%, #000 30%, transparent 75%);
+  mask-image: radial-gradient(ellipse 90% 80% at 50% 0%, #000 30%, transparent 75%);
 }
-.download-hero-sub {
-  max-width: 740px; margin: 0 auto 26px; line-height: 1.7;
-  color: #c9dcf2; font-size: 17.5px;
+.dl-hero-glow { position: absolute; border-radius: 50%; filter: blur(70px); pointer-events: none; }
+.dl-hero-glow-a { width: 460px; height: 460px; background: rgba(23,163,152,.35); top: -180px; left: -120px; }
+.dl-hero-glow-b { width: 420px; height: 420px; background: rgba(240,178,62,.22); top: -140px; right: -100px; }
+.dl-hero-inner {
+  position: relative; max-width: 1320px; margin: 0 auto;
+  padding: 72px 32px 84px;
+  display: grid; grid-template-columns: 1.15fr .85fr; gap: 56px; align-items: center;
 }
-.download-cta-row {
-  display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; margin: 4px 0 8px;
+.dl-logo { width: min(340px, 78vw); height: auto; display: block; }
+.dl-eyebrow {
+  margin: 26px 0 14px; display: inline-block;
+  background: rgba(126,226,200,.12); border: 1px solid rgba(126,226,200,.45);
+  color: #7ee2c8; font-size: 14.5px; font-weight: 700; letter-spacing: .04em;
+  padding: 7px 16px; border-radius: 999px;
 }
-.download-install-btn, .download-apk-hero-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-  text-decoration: none; text-align: center; line-height: 1.3;
-  background: linear-gradient(135deg, var(--teal), var(--teal-dark)); color: #fff; border: none;
-  font-size: 19px; font-weight: 800; padding: 17px 38px; border-radius: 16px;
-  box-shadow: 0 14px 32px rgba(23, 163, 152, .45);
-  transition: transform .15s ease, box-shadow .15s ease;
+.dl-hero h1 {
+  color: #fff; margin: 0 0 20px; font-weight: 800; letter-spacing: -.02em;
+  font-size: clamp(46px, 5.2vw, 72px); line-height: 1.06;
 }
-.download-install-btn:hover, .download-apk-hero-btn:hover {
-  color: #fff; transform: translateY(-2px);
-  box-shadow: 0 18px 38px rgba(23, 163, 152, .55);
+.dl-grad {
+  background: linear-gradient(92deg, #2dd4bf, #7ee2c8 55%, var(--gold));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
 }
-.download-apk-hero-btn-ghost {
-  background: rgba(255, 255, 255, .08); border: 1.5px solid rgba(126, 226, 200, .65);
-  box-shadow: none;
+.dl-hero-sub { margin: 0 0 34px; max-width: 620px; font-size: 19.5px; line-height: 1.65; color: #c9dcf2; }
+.dl-cta-row { display: flex; flex-wrap: wrap; gap: 16px; }
+.dl-btn {
+  display: inline-flex; align-items: center; gap: 14px; text-decoration: none;
+  padding: 16px 26px; border-radius: 18px; border: none; cursor: pointer;
+  font-family: inherit; text-align: left; line-height: 1.25;
+  transition: transform .16s ease, box-shadow .16s ease;
 }
-.download-installed { color: #7ee2c8; font-weight: 700; font-size: 17px; margin: 6px 0 10px; }
-.download-hint { color: var(--gold); font-size: 15.5px; line-height: 1.6; max-width: 680px; margin: 12px auto 4px; }
-.download-perks {
-  list-style: none; display: flex; flex-wrap: wrap; gap: 10px 26px; justify-content: center;
-  margin: 22px 0 6px; padding: 0; color: #d7e7f7; font-size: 15.5px; font-weight: 600;
+.dl-btn:hover { transform: translateY(-3px); }
+.dl-btn-primary {
+  background: linear-gradient(135deg, #1db9a8, var(--teal-dark)); color: #fff;
+  box-shadow: 0 18px 40px rgba(23,163,152,.5);
 }
-.download-login-link { margin: 16px 0 0; font-size: 16px; color: #c9dcf2; }
-.download-login-link a, .download-footer a { color: var(--teal); font-weight: 700; }
-.download-grid {
-  display: grid; gap: 24px; max-width: 1260px; margin: 0 auto;
-  padding: 44px 28px 24px; grid-template-columns: repeat(3, 1fr); align-items: start;
+.dl-btn-primary:hover { color: #fff; box-shadow: 0 24px 48px rgba(23,163,152,.6); }
+.dl-btn-ghost {
+  background: rgba(255,255,255,.07); color: #fff;
+  border: 1.5px solid rgba(126,226,200,.6); backdrop-filter: blur(4px);
 }
-.download-card {
-  margin-bottom: 0; padding: 30px 30px 24px; border-radius: 20px;
-  font-size: 16px; line-height: 1.65; color: var(--text);
-  box-shadow: 0 2px 4px rgba(11, 34, 57, .05), 0 16px 36px rgba(11, 34, 57, .09);
-  transition: transform .15s ease, box-shadow .15s ease;
+.dl-btn-ghost:hover { color: #fff; background: rgba(255,255,255,.13); }
+.dl-btn-icon { font-size: 30px; line-height: 1; }
+.dl-btn-text { display: flex; flex-direction: column; }
+.dl-btn-text strong { font-size: 20px; font-weight: 800; }
+.dl-btn-text small { font-size: 14px; opacity: .85; font-weight: 600; }
+.dl-installed { color: #7ee2c8; font-weight: 700; font-size: 19px; margin: 0 0 8px; }
+.dl-perks {
+  list-style: none; display: flex; flex-wrap: wrap; gap: 10px 28px;
+  margin: 30px 0 0; padding: 0; color: #d7e7f7; font-size: 16px; font-weight: 600;
 }
-.download-card:hover {
-  transform: translateY(-3px);
-  box-shadow: 0 4px 8px rgba(11, 34, 57, .06), 0 22px 44px rgba(11, 34, 57, .13);
+.dl-login-link { margin: 22px 0 0; font-size: 16.5px; color: #c9dcf2; }
+.dl-login-link a { color: #7ee2c8; font-weight: 800; text-decoration: none; }
+.dl-login-link a:hover { text-decoration: underline; }
+
+/* Phone mockup (real dashboard screenshot, CSS frame) */
+.dl-hero-visual { position: relative; display: flex; justify-content: center; }
+.dl-phone {
+  position: relative; width: min(330px, 80vw); border-radius: 46px;
+  background: #0b1526; padding: 12px;
+  border: 1px solid rgba(255,255,255,.22);
+  box-shadow: 0 40px 90px rgba(0,0,0,.55), 0 0 0 6px rgba(255,255,255,.05), 0 0 90px rgba(23,163,152,.35);
+  transform: rotate(2.5deg);
 }
-.download-card-head { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }
-.download-card-icon {
-  flex: none; width: 52px; height: 52px; border-radius: 15px; font-size: 26px;
+.dl-phone img { display: block; width: 100%; height: auto; border-radius: 36px; }
+.dl-phone-notch {
+  position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+  width: 110px; height: 24px; background: #0b1526; border-radius: 0 0 16px 16px; z-index: 2;
+}
+.dl-float {
+  position: absolute; display: flex; align-items: center; gap: 9px;
+  background: rgba(255,255,255,.96); color: var(--navy);
+  font-size: 15.5px; font-weight: 800; padding: 12px 18px; border-radius: 16px;
+  box-shadow: 0 18px 40px rgba(0,0,0,.35); white-space: nowrap;
+}
+.dl-float span { color: var(--teal-dark); font-size: 19px; }
+.dl-float-a { top: 12%; left: -2%; transform: rotate(-3deg); }
+.dl-float-b { bottom: 10%; right: -2%; transform: rotate(2.5deg); }
+
+/* ----- Sections ----- */
+.dl-section { padding: 84px 0 20px; }
+.dl-section-alt { background: linear-gradient(180deg, #eaf1f8, #f4f8fc); margin-top: 64px; padding-bottom: 72px; }
+.dl-kicker {
+  margin: 0 0 10px; text-align: center; color: var(--teal-dark);
+  font-size: 15px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase;
+}
+.dl-h2 {
+  margin: 0 0 48px; text-align: center; color: var(--navy);
+  font-size: clamp(32px, 3.6vw, 46px); font-weight: 800; letter-spacing: -.015em; line-height: 1.15;
+}
+
+/* Features */
+.dl-features { display: grid; grid-template-columns: repeat(4, 1fr); gap: 24px; }
+.dl-feature {
+  background: #fff; border: 1px solid var(--border); border-radius: 24px;
+  padding: 34px 30px 30px;
+  box-shadow: 0 2px 4px rgba(11,34,57,.05), 0 18px 40px rgba(11,34,57,.08);
+  transition: transform .16s ease, box-shadow .16s ease;
+}
+.dl-feature:hover { transform: translateY(-5px); box-shadow: 0 4px 8px rgba(11,34,57,.06), 0 26px 52px rgba(11,34,57,.13); }
+.dl-feature-icon {
+  display: flex; align-items: center; justify-content: center;
+  width: 62px; height: 62px; border-radius: 19px; font-size: 30px; margin-bottom: 20px;
+  background: linear-gradient(145deg, rgba(23,163,152,.16), rgba(240,178,62,.18));
+  border: 1px solid rgba(23,163,152,.3);
+}
+.dl-feature h3 { margin: 0 0 10px; color: var(--navy); font-size: 21px; }
+.dl-feature p { margin: 0; font-size: 16px; line-height: 1.65; color: #46586e; }
+
+/* Device install cards */
+.dl-devices-note { margin: -30px auto 40px; text-align: center; font-size: 16.5px; color: #54687f; max-width: 760px; line-height: 1.6; }
+.dl-devices { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; align-items: stretch; }
+.dl-device {
+  background: #fff; border: 1px solid var(--border); border-radius: 24px;
+  padding: 34px 32px 28px;
+  box-shadow: 0 2px 4px rgba(11,34,57,.05), 0 18px 40px rgba(11,34,57,.08);
+  transition: transform .16s ease, box-shadow .16s ease;
+}
+.dl-device:hover { transform: translateY(-5px); box-shadow: 0 4px 8px rgba(11,34,57,.06), 0 26px 52px rgba(11,34,57,.13); }
+.dl-device-current { outline: 2.5px solid var(--teal); outline-offset: -2.5px; }
+.dl-device-head { display: flex; align-items: center; gap: 16px; margin-bottom: 22px; }
+.dl-device-icon {
+  flex: none; width: 60px; height: 60px; border-radius: 18px; font-size: 30px;
   display: flex; align-items: center; justify-content: center;
   background: linear-gradient(145deg, var(--navy2), var(--navy));
-  box-shadow: 0 8px 18px rgba(14, 42, 71, .28);
+  box-shadow: 0 10px 22px rgba(14,42,71,.3);
 }
-.download-card-title { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-.download-card h2 { margin: 0; color: var(--navy); font-size: 21px; line-height: 1.3; }
-.download-device-badge {
-  background: rgba(23, 163, 152, .14); color: var(--teal-dark);
-  border: 1px solid rgba(23, 163, 152, .45); border-radius: 999px;
-  padding: 3px 11px; font-size: 12.5px; font-weight: 800; white-space: nowrap;
+.dl-device-head h3 { margin: 0; color: var(--navy); font-size: 23px; line-height: 1.25; }
+.dl-device-badge {
+  display: inline-block; margin-top: 6px;
+  background: rgba(23,163,152,.14); color: var(--teal-dark);
+  border: 1px solid rgba(23,163,152,.45); border-radius: 999px;
+  padding: 3px 12px; font-size: 13px; font-weight: 800; white-space: nowrap;
 }
-.download-card-current { outline: 2px solid var(--teal); outline-offset: -2px; }
-.download-card p { margin: 0 0 16px; }
-.download-card .help-steps { font-size: 15.5px; line-height: 1.65; margin: 0; padding-left: 24px; }
-.download-card .help-steps li { margin-bottom: 10px; }
-.download-card .help-steps li:last-child { margin-bottom: 2px; }
-.download-apk-btn {
-  display: flex; align-items: center; justify-content: center; width: 100%;
-  text-decoration: none; text-align: center; white-space: normal; line-height: 1.35;
-  background: linear-gradient(135deg, var(--teal), var(--teal-dark)); color: #fff; border: none;
-  font-size: 16.5px; font-weight: 800; padding: 16px 18px; border-radius: 14px;
-  margin: 0 0 18px; box-shadow: 0 10px 24px rgba(23, 163, 152, .38);
+.dl-steps { list-style: none; counter-reset: dlstep; margin: 0; padding: 0; }
+.dl-steps li {
+  counter-increment: dlstep; position: relative;
+  padding: 0 0 16px 46px; font-size: 16.5px; line-height: 1.62; color: #33465e;
+}
+.dl-steps li:last-child { padding-bottom: 2px; }
+.dl-steps li::before {
+  content: counter(dlstep); position: absolute; left: 0; top: 0;
+  width: 32px; height: 32px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(145deg, #1db9a8, var(--teal-dark)); color: #fff;
+  font-size: 15px; font-weight: 800;
+  box-shadow: 0 6px 14px rgba(23,163,152,.4);
+}
+.dl-requirements {
+  margin: 36px auto 0; max-width: 980px; text-align: center;
+  font-size: 16px; line-height: 1.7; color: #54687f;
+  background: #fff; border: 1px dashed rgba(23,163,152,.5); border-radius: 18px; padding: 20px 28px;
+}
+
+/* FAQ */
+.dl-faqs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 24px; padding-bottom: 64px; }
+.dl-faq {
+  background: #fff; border: 1px solid var(--border); border-radius: 24px; padding: 30px 32px;
+  box-shadow: 0 2px 4px rgba(11,34,57,.05), 0 14px 34px rgba(11,34,57,.07);
+}
+.dl-faq h3 { margin: 0 0 10px; color: var(--navy); font-size: 20px; }
+.dl-faq p { margin: 0; font-size: 16.5px; line-height: 1.65; color: #46586e; }
+
+/* Footer */
+.dl-footer {
+  background: linear-gradient(150deg, #061630, #0a1f44 60%, var(--navy));
+  color: #c9dcf2; text-align: center; padding: 56px 24px 48px;
+  font-size: 16px; line-height: 1.7;
+}
+.dl-footer-logo { width: 220px; max-width: 70vw; height: auto; margin-bottom: 18px; }
+.dl-footer p { margin: 0 0 6px; }
+.dl-footer a { color: #7ee2c8; font-weight: 800; text-decoration: none; }
+.dl-footer a:hover { text-decoration: underline; }
+
+@media (max-width: 1080px) {
+  .dl-hero-inner { grid-template-columns: 1fr; gap: 48px; padding: 56px 28px 72px; text-align: center; }
+  .dl-logo { margin: 0 auto; }
+  .dl-hero-sub { margin-left: auto; margin-right: auto; }
+  .dl-cta-row, .dl-perks { justify-content: center; }
+  .dl-features { grid-template-columns: repeat(2, 1fr); }
+  .dl-devices { grid-template-columns: 1fr; max-width: 680px; margin: 0 auto; }
+}
+@media (max-width: 680px) {
+  .dl-wrap { padding: 0 18px; }
+  .dl-hero-inner { padding: 44px 20px 60px; }
+  .dl-hero-sub { font-size: 17.5px; }
+  .dl-cta-row { flex-direction: column; align-items: stretch; }
+  .dl-btn { justify-content: center; text-align: center; }
+  .dl-btn-text { align-items: center; }
+  .dl-phone { width: min(290px, 82vw); }
+  .dl-float { font-size: 14px; padding: 10px 14px; }
+  .dl-float-a { left: 0; } .dl-float-b { right: 0; }
+  .dl-section { padding-top: 60px; }
+  .dl-features, .dl-faqs { grid-template-columns: 1fr; }
+  .dl-feature, .dl-device, .dl-faq { padding: 28px 24px 24px; }
+}
+
+/* Desktop/Android card action buttons (owner final spec 2026-12-11:
+   exactly 3 options — Desktop with browser-install + .exe buttons,
+   Android APK, iPhone steps). */
+.dl-card-btns { display: flex; flex-direction: column; gap: 12px; margin-bottom: 24px; }
+.dl-card-btn {
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  width: 100%; padding: 15px 18px; border-radius: 15px; text-decoration: none;
+  text-align: center; font-family: inherit; font-size: 17.5px; font-weight: 800;
+  line-height: 1.3; cursor: pointer; border: none;
   transition: transform .15s ease, box-shadow .15s ease;
 }
-.download-apk-btn:hover {
-  color: #fff; transform: translateY(-2px);
-  box-shadow: 0 14px 30px rgba(23, 163, 152, .48);
+.dl-card-btn small { font-size: 13.5px; font-weight: 600; opacity: .85; }
+.dl-card-btn-primary {
+  background: linear-gradient(135deg, #1db9a8, var(--teal-dark)); color: #fff;
+  box-shadow: 0 12px 28px rgba(23,163,152,.42);
 }
-.download-footer {
-  text-align: center; padding: 26px 20px 48px; color: var(--muted);
-  font-size: 15px; line-height: 1.7;
+.dl-card-btn-primary:hover { color: #fff; transform: translateY(-2px); }
+.dl-card-btn-ghost {
+  background: #fff; color: var(--navy); border: 2px solid var(--navy);
+  box-shadow: 0 8px 20px rgba(14,42,71,.14);
 }
-.download-footer p { margin: 0 0 6px; }
+.dl-card-btn-ghost:hover { color: var(--navy); transform: translateY(-2px); background: #eef4fb; }
+.dl-card-btn-note { cursor: default; }
+.dl-card-btn-note:hover { transform: none; }
 
 /* Owner 2026-12-11: Download button on the login screen + sidebar,
    both redirecting to /download. Premium teal gradient, theme-matched. */

@@ -96,7 +96,7 @@ test('/download page: public route, install button, all platform steps', () => {
   assert.ok(app.includes("=== '/download'"), 'download route registered');
   const page = fs.readFileSync(path.join(root, 'client', 'src', 'components', 'DownloadPage.jsx'), 'utf8');
   assert.ok(page.includes('Install RollSync App'), 'big install button');
-  assert.ok(page.includes('Windows Desktop') && page.includes('Android') && page.includes('iPhone'),
+  assert.ok(page.includes('Desktop') && page.includes('Android') && page.includes('iPhone'),
     'desktop + Android + iPhone instructions');
   assert.ok(page.includes('Add to Home Screen'), 'iOS steps');
   assert.ok(page.includes('System Requirements'));

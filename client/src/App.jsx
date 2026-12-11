@@ -2,7 +2,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { api } from './api.js';
 import Login from './components/Login.jsx';
 import InstallPrompt from './components/InstallPrompt.jsx';
-import DownloadPage from './components/DownloadPage.jsx';
+const DownloadPage = lazy(() => import('./components/DownloadPage.jsx'));
 /* Perf: portals are code-split — the login/first paint no longer
    downloads and parses every section of every portal (the single
    bundle was ~477 KB gzipped). Each portal chunk loads on first
@@ -77,7 +77,7 @@ export default function App() {
   /* Public app-download page: rollsync.malac.pp.ua/download — no
      login required, works on direct load/refresh (SPA fallback). */
   if (window.location.pathname.replace(/\/+$/, '') === '/download') {
-    return (<><InstallPrompt /><DownloadPage /></>);
+    return (<><InstallPrompt /><Suspense fallback={<div style={{ minHeight: '100vh', background: '#0a1f44' }} />}><DownloadPage /></Suspense></>);
   }
 
   const [session, setSession] = useState(() => {
