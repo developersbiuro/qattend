@@ -246,7 +246,7 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
    reduced in asset + larger display after 'ye kya krdiya'
    (washed-out/unreadable at sidebar size). */
 .side-logo-card { padding: 0; }
-.side-logo-card img { width: 100%; height: auto; display: block; filter: drop-shadow(0 0 0.2px rgba(126, 226, 200, .55)); }
+.side-logo-card img { width: 100%; height: auto; display: block; }
 .side-nav { padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; }
 /* Phase 10F: grouped sidebar navigation (People / Academics /
    Attendance / Reports) — headings only, nothing hidden. */
