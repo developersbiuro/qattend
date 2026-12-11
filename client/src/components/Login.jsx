@@ -274,8 +274,13 @@ export default function Login({ onLogin, notice }) {
         )}
 
         <a className="login-download-btn" href="/download">
-          <span className="login-download-main">📱 RollSync App Download karen</span>
-          <span className="login-download-sub">Desktop + Mobile · Android APK bhi · Bilkul free</span>
+          <span className="login-download-icon" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M4 20h16"/></svg>
+          </span>
+          <span className="login-download-text">
+            <span className="login-download-main">RollSync App Download karen</span>
+            <span className="login-download-sub">Desktop + Mobile · Bilkul free</span>
+          </span>
         </a>
 
         <div className="demo-box">

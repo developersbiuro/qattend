@@ -103,7 +103,7 @@ export default function DownloadPage() {
                       <span className="dl-btn-icon" aria-hidden="true">🪟</span>
                       <span className="dl-btn-text">
                         <strong>.exe File Download karen</strong>
-                        <small>Windows setup · RollSync-Setup.exe</small>
+                        <small>Windows setup · RollSync-Setup.exe · 81 MB</small>
                       </span>
                     </a>
                     {promptEvent ? (
@@ -218,7 +218,7 @@ export default function DownloadPage() {
                 )}
                 <a className="dl-card-btn dl-card-btn-ghost" href="/RollSync-Setup.exe" download="RollSync-Setup.exe">
                   🪟 .exe File Download karen
-                  <small>Windows ke liye setup file</small>
+                  <small>Windows ke liye setup file · 81 MB</small>
                 </a>
               </div>
               <ol className="dl-steps">

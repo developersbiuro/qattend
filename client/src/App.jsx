@@ -279,7 +279,8 @@ export default function App() {
         </nav>
         <div className="side-foot">
           <a className="side-download" href="/download">
-            <span aria-hidden="true">📱</span> RollSync App Download karen
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M4 20h16"/></svg>
+            <span>RollSync App Download karen</span>
           </a>
           <div className="side-photo">
             <img src={COLLEGE_BUILDING} alt="" />
