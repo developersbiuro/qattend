@@ -214,6 +214,7 @@ export const GUIDES = {
       'WhatsApp alerts: pehle ZapClaw me dono templates approve karwayen, phir API key daal kar toggle ON karen.',
       'Demo Dataset card se college timetable wala demo data load/remove hota hai — removal sirf demo records delete karta hai.',
       'Lectures rozana background me bhi generate hote hain (daily maintenance); timetable screen kholne par bhi khud top-up ho jata hai — dono tareeqay duplicate lecture nahi banate.',
+      'MFA (Two-Factor): Settings ke MFA card se ON karen — secret key text me milegi, authenticator app me "Enter a setup key" se likhein (QR code nahi hai), phir app ka 6-digit OTP code de kar confirm karen. Recovery codes sambhal kar rakhen.',
     ],
     notes: ['Policy change audit log me likha jata hai.', 'Demo data remove karne se asal records ko kuch nahi hota.'],
   },

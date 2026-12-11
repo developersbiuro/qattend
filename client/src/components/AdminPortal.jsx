@@ -6,7 +6,6 @@ import { todayLocal } from './Dashboard.jsx';
 const ReportsCenter = lazy(() => import('./ReportsCenter.jsx'));
 import { NewsSection } from './News.jsx';
 import PhoneInput from './PhoneInput.jsx';
-import QRCode from 'qrcode';
 import { formatPkPhone } from '../phone.js';
 const OfferingsSection = lazy(() => import('./Offerings.jsx').then((m) => ({ default: m.OfferingsSection })));
 const TeachingAssignmentsSection = lazy(() => import('./TeachingAssignments.jsx').then((m) => ({ default: m.TeachingAssignmentsSection })));
@@ -1300,9 +1299,10 @@ function SystemHealthCard() {
 }
 
 /* Phase 2 security (DP-B): opt-in TOTP two-factor authentication for
-   the signed-in Super Admin / HOD account. Setup: prove the password
-   → scan the QR (or type the secret) into an authenticator app →
-   enter its first code. Recovery codes are shown ONCE at enrolment.
+   the signed-in Super Admin / HOD account. Owner instruction
+   2026-12-11: NO QR code in MFA — enrolment shows the secret key as
+   text for manual entry into an authenticator app, then the first
+   6-digit OTP code verifies it. Recovery codes shown ONCE.
    Disabling (or regenerating recovery codes) needs the password AND
    a current code. Enabling/disabling signs out other sessions. */
 function MfaSettingsCard() {
@@ -1311,7 +1311,7 @@ function MfaSettingsCard() {
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [password, setPassword] = useState('');
-  const [setup, setSetup] = useState(null); // { secret, otpauthUrl, qr }
+  const [setup, setSetup] = useState(null); // { secret } — text key only, no QR (owner 2026-12-11)
   const [code, setCode] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState(null);
   const [disableForm, setDisableForm] = useState(false);
@@ -1327,8 +1327,7 @@ function MfaSettingsCard() {
     setErr(''); setMsg(''); setBusy(true);
     try {
       const r = await api.post('/api/auth/mfa/setup', { password });
-      const qr = await QRCode.toDataURL(r.otpauthUrl, { width: 220, margin: 1 }).catch(() => null);
-      setSetup({ secret: r.secret, otpauthUrl: r.otpauthUrl, qr });
+      setSetup({ secret: r.secret });
       setPassword('');
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
@@ -1411,9 +1410,18 @@ function MfaSettingsCard() {
       )}
       {setup && (
         <div>
-          <p><b>Step 1:</b> Scan this QR code with your authenticator app — or type the secret key into the app manually:</p>
-          {setup.qr && <img src={setup.qr} alt="MFA setup QR code" width={220} height={220} style={{ background: '#fff', padding: 8, borderRadius: 12 }} />}
-          <p style={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>{setup.secret}</p>
+          <p><b>Step 1:</b> Open your authenticator app, choose <b>“Enter a setup key”</b> (manual entry),
+            account name <b>RollSync</b>, type <b>Time-based</b>, and enter this secret key:</p>
+          <div className="demo-box" style={{ textAlign: 'left' }}>
+            <div style={{ fontFamily: 'monospace', fontSize: '1.15em', letterSpacing: 1, wordBreak: 'break-all' }}>
+              {setup.secret.replace(/(.{4})/g, '$1 ').trim()}
+            </div>
+            <button type="button" className="btn ghost sm" style={{ marginTop: 10 }}
+              onClick={() => { if (navigator.clipboard) navigator.clipboard.writeText(setup.secret).then(() => setMsg('Secret key copied — paste it into your authenticator app.')).catch(() => {}); }}>
+              Copy secret key
+            </button>
+          </div>
+          <p className="muted">Keep this key private — anyone with it can generate your login codes. It is shown only during this setup.</p>
           <form onSubmit={enable}>
             <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
               <div><label><b>Step 2:</b> Enter the 6-digit code the app shows</label>

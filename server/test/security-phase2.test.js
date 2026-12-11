@@ -103,7 +103,10 @@ test('mfa flow: enrol → login step → wrong/replay → recovery → disable; 
   assert.equal((await req('POST', '/api/auth/mfa/setup', { token, body: { password: 'wrong' } })).status, 401);
   const setup = await req('POST', '/api/auth/mfa/setup', { token, body: { password: 'Admin#123' } });
   assert.equal(setup.status, 200);
-  assert.ok(setup.json.secret && setup.json.otpauthUrl.startsWith('otpauth://totp/'));
+  assert.ok(setup.json.secret, 'setup returns the text secret key');
+  // Owner 2026-12-11: no QR code in MFA — setup must not return an
+  // otpauth URL (the QR payload) at all; enrolment is key + OTP only.
+  assert.equal(setup.json.otpauthUrl, undefined, 'MFA setup must not return an otpauth/QR payload');
   const secret = setup.json.secret;
 
   // Wrong verification code does not enable MFA.

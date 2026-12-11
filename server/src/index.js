@@ -1677,8 +1677,10 @@ app.get('/api/auth/mfa/status', (req, res) => {
   });
 });
 
-/* Step 1 of enrolment: prove the password, receive a fresh secret +
-   otpauth URL for the QR code. The secret stays PENDING (10-minute
+/* Step 1 of enrolment: prove the password, receive a fresh secret
+   key as text for manual entry into an authenticator app (owner
+   2026-12-11: no QR code in MFA, OTP only). The secret stays
+   PENDING (10-minute
    expiry) until a valid code from the authenticator proves the
    setup — an abandoned setup changes nothing. */
 app.post('/api/auth/mfa/setup', async (req, res) => {
@@ -1697,7 +1699,6 @@ app.post('/api/auth/mfa/setup', async (req, res) => {
   res.json({
     ok: true,
     secret: a.mfaPendingSecret,
-    otpauthUrl: mfa.otpauthUrl({ secret: a.mfaPendingSecret, account: a.loginId || a.id }),
     expiresAt: a.mfaPendingExpiresAt,
   });
 });
