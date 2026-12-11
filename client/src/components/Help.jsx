@@ -21,7 +21,7 @@ export const GUIDES = {
     title: 'Register Students / Subjects Guide',
     about: 'Yahan naye students aur subjects add hote hain. Har field apni jagah — Department, Programme, Session, Semester, Shift, Group alag alag select karen.',
     steps: [
-      'Student ke liye: Name, College Roll, GC Roll, Phone likhen.',
+      'Student ke liye: Name, College Roll, GC Roll, Phone likhen. Phone 03XX-XXXXXXX format me likhein — dash khud lag jayega, +92 wala number bhi chalega.',
       'Phir Department → Programme → Session → Semester → Shift → Group select karen (Programme department ke hisaab se khud filter hota hai).',
       'Save karen. College Roll duplicate hoga to system rok dega.',
       'Bohat saare students hon to CSV Import use karen — pehle preview dikhega, phir confirm karen.',
@@ -35,7 +35,7 @@ export const GUIDES = {
     about: 'Teacher records, profile, permissions aur account lifecycle yahan hai. Subject assign karna Teaching Assignments se hota hai — ye screen sirf faculty records ke liye hai.',
     steps: [
       'Add Teacher: Student Register tab se name, Teacher ID, home department, shift aur temporary password den. Teacher pehli login par password change karega.',
-      'Profile me employee ID, email, phone, designation aur department memberships set karen — Teaching Assignment sirf usi department ki ho sakti hai jis ka teacher member ho.',
+      'Profile me employee ID, email, phone (03XX-XXXXXXX format), designation aur department memberships set karen — Teaching Assignment sirf usi department ki ho sakti hai jis ka teacher member ho.',
       'Permissions & Legacy Scope me permission toggles (Register students, Approve leaves, Reports waghera) on/off karen.',
       'Purani checkbox classes wahan read-only dikhti hain — woh ab bhi access deti hain. "Convert to Teaching Assignment" se har row ko proper assignment me badal sakte hain.',
       'Subject lagana ho to "Assign a subject" dabayen ya Teaching Assignments section kholen (Teacher → Subject → Class).',
@@ -47,7 +47,7 @@ export const GUIDES = {
     title: 'HODs Guide',
     about: 'HOD accounts sirf Super Admin banata hai. HOD ko full admin powers hain, lekin woh dusre HOD ya Super Admin ko manage nahi kar sakta.',
     steps: [
-      'Add HOD: name, login ID, department aur temporary password den.',
+      'Add HOD: name, login ID, department, phone (optional, 03XX-XXXXXXX format) aur temporary password den.',
       'HOD pehli login par password lazmi change karega.',
       'HOD password bhool jaye to woh request bhejega — yahan Password Reset Requests me Approve karen, one-time code HOD ko den.',
       'Zaroorat paray to HOD ko Deactivate karen — uski sessions foran khatam ho jayengi.',
@@ -268,7 +268,7 @@ export const GUIDES = {
     title: 'Leave Application Guide',
     about: 'Leave ke liye online apply karen. Aap ki class ki details profile se khud aa jati hain.',
     steps: [
-      'From date, To date aur reason select karen, tafseel likhen.',
+      'From date, To date aur reason select karen, tafseel likhen. Contact number 03XX-XXXXXXX format me likhein.',
       'Submit karen — teacher/Admin ko notification chali jayegi.',
       'My Leave Applications me status dekhen: Pending, Approved ya Rejected (remarks ke saath).',
       'Pending application wapas bhi le sakte hain (Withdraw).',

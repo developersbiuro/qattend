@@ -5,6 +5,8 @@ import { Dashboard, Register, QrCards, Leaves, Scanner, LecturesView, ChangePass
 import { todayLocal } from './Dashboard.jsx';
 const ReportsCenter = lazy(() => import('./ReportsCenter.jsx'));
 import { NewsSection } from './News.jsx';
+import PhoneInput from './PhoneInput.jsx';
+import { formatPkPhone } from '../phone.js';
 const OfferingsSection = lazy(() => import('./Offerings.jsx').then((m) => ({ default: m.OfferingsSection })));
 const TeachingAssignmentsSection = lazy(() => import('./TeachingAssignments.jsx').then((m) => ({ default: m.TeachingAssignmentsSection })));
 const TimetableBuilder = lazy(() => import('./TimetableBuilder.jsx').then((m) => ({ default: m.TimetableBuilder })));
@@ -312,7 +314,7 @@ function TeacherManagement({ data, refresh, goTo }) {
     setProfile({
       teacher: t,
       form: {
-        employeeId: t.employeeId || '', email: t.email || '', phone: t.phone || '',
+        employeeId: t.employeeId || '', email: t.email || '', phone: formatPkPhone(t.phone),
         designation: t.designation || '', qualification: t.qualification || '',
         employmentStatus: t.employmentStatus || '',
         departmentMemberships: Array.isArray(t.departmentMemberships) && t.departmentMemberships.length ? t.departmentMemberships : [t.department].filter(Boolean),
@@ -515,7 +517,7 @@ function TeacherManagement({ data, refresh, goTo }) {
           <div className="row">
             <div><label>Employee ID</label><input value={profile.form.employeeId} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, employeeId: e.target.value } }))} /></div>
             <div><label>Email</label><input value={profile.form.email} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, email: e.target.value } }))} /></div>
-            <div><label>Phone</label><input value={profile.form.phone} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, phone: e.target.value } }))} /></div>
+            <div><label>Phone</label><PhoneInput value={profile.form.phone} onChange={(v) => setProfile((x) => ({ ...x, form: { ...x.form, phone: v } }))} /></div>
             <div><label>Designation</label><input value={profile.form.designation} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, designation: e.target.value } }))} placeholder="e.g. Lecturer" /></div>
             <div><label>Qualification</label><input value={profile.form.qualification} onChange={(e) => setProfile((x) => ({ ...x, form: { ...x.form, qualification: e.target.value } }))} placeholder="e.g. MS Computer Science" /></div>
             <div><label>Employment Status</label>
@@ -567,7 +569,7 @@ function TeacherManagement({ data, refresh, goTo }) {
             </td>
           </tr>
           {openId === t.teacherId && (
-            <tr><td colSpan={8}><TeacherPermissionsEditor teacher={t} onSaved={() => refresh()} /><LegacyScopeView teacher={t} goTo={goTo} /></td></tr>
+            <tr><td colSpan={9}><TeacherPermissionsEditor teacher={t} onSaved={() => refresh()} /><LegacyScopeView teacher={t} goTo={goTo} /></td></tr>
           )}
           </React.Fragment>))}
         </tbody></table>
@@ -1369,10 +1371,10 @@ function HodManagement({ data }) {
   const [requests, setRequests] = useState([]);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
-  const [form, setForm] = useState({ name: '', loginId: '', department: '', password: '' });
+  const [form, setForm] = useState({ name: '', loginId: '', department: '', password: '', phone: '' });
   const [newPw, setNewPw] = useState({});
   const [editId, setEditId] = useState('');
-  const [editForm, setEditForm] = useState({ name: '', department: '' });
+  const [editForm, setEditForm] = useState({ name: '', department: '', phone: '' });
   const [issued, setIssued] = useState(null); // { code, name, loginId, expiresAt } — shown once
   const departments = academicLists(data).departments;
 
@@ -1391,7 +1393,7 @@ function HodManagement({ data }) {
     try {
       const r = await api.post('/api/admins', form);
       setMsg(`HOD account created for ${r.admin.name} (${r.admin.loginId}) — he/she signs in with the initial password and must set a new one at first login.`);
-      setForm({ name: '', loginId: '', department: '', password: '' });
+      setForm({ name: '', loginId: '', department: '', password: '', phone: '' });
       load();
     } catch (ex) { setErr(ex.message); }
   }
@@ -1422,7 +1424,7 @@ function HodManagement({ data }) {
 
   function startEdit(a) {
     setEditId(a.id);
-    setEditForm({ name: a.name, department: a.department || '' });
+    setEditForm({ name: a.name, department: a.department || '', phone: formatPkPhone(a.phone) });
     setMsg(''); setErr('');
   }
   async function saveEdit(a) {
@@ -1462,12 +1464,13 @@ function HodManagement({ data }) {
         {msg && <div className="success">{msg}</div>}
         {err && <div className="error">{err}</div>}
         <div className="tbl-wrap">
-          <table><thead><tr><th>Name</th><th>Login ID</th><th>Role</th><th>Home Department</th><th>Status</th><th>Last Login</th><th>Reset Password</th><th>Actions</th></tr></thead>
+          <table><thead><tr><th>Name</th><th>Login ID</th><th>Role</th><th>Phone</th><th>Home Department</th><th>Status</th><th>Last Login</th><th>Reset Password</th><th>Actions</th></tr></thead>
             <tbody>{(admins || []).map((a) => (
               <React.Fragment key={a.id}>
                 <tr>
                   <td><b>{a.name}</b></td><td>{a.loginId || a.id}</td>
                   <td>{a.role === 'superadmin' ? <b>Super Admin</b> : 'HOD'}</td>
+                  <td>{formatPkPhone(a.phone) || '—'}</td>
                   <td>{a.department || '—'}</td>
                   <td>{a.active === false ? <span style={{ color: 'var(--red, #c0392b)' }}><b>Deactivated</b></span> : <span style={{ color: 'var(--green, #1e8449)' }}><b>Active</b></span>}</td>
                   <td>{a.lastLogin ? new Date(a.lastLogin).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'Never'}</td>
@@ -1495,6 +1498,8 @@ function HodManagement({ data }) {
                           <option value="">Select a department…</option>
                           {departments.map((d) => <option key={d} value={d}>{d}</option>)}
                         </select></div>
+                      <div><label>Phone (optional)</label>
+                        <PhoneInput value={editForm.phone} onChange={(v) => setEditForm((f) => ({ ...f, phone: v }))} /></div>
                       <button className="btn small amber" onClick={() => saveEdit(a)}>Save</button>
                       <button className="btn small ghost" onClick={() => setEditId('')}>Cancel</button>
                     </div>
@@ -1522,6 +1527,8 @@ function HodManagement({ data }) {
               </select></div>
             <div><label>Initial Password (at least 6 characters)</label>
               <input type="text" value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} placeholder="Temporary password" required minLength={6} /></div>
+            <div><label>Phone (optional)</label>
+              <PhoneInput value={form.phone} onChange={(v) => setForm((f) => ({ ...f, phone: v }))} /></div>
             <button className="btn amber">Add HOD</button>
           </div>
         </form>

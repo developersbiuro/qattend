@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const { hashPassword, verifyPassword } = require('./passwords');
 const stats = require('./stats');
 const whatsapp = require('./whatsapp');
+const { canonicalPkPhone, PHONE_ERROR } = require('./phone');
 const exportLib = require('./exports');
 const { inferProgrammeDepartment } = require('./seed');
 /* Perf: demo timetable rows load lazily inside the demo-seed handler. */
@@ -531,6 +532,14 @@ function teacherProfileFields(b, base, homeDepartment) {
     designation: text('designation'), qualification: text('qualification'),
     employmentStatus: text('employmentStatus'),
   };
+  /* Phone format (owner 2026-12-11): optional, but when given it must
+     be a valid PK mobile and is stored canonical 03XX-XXXXXXX. An
+     unchanged legacy value is kept as-is so old records stay editable. */
+  if (fields.phone && fields.phone !== String(cur.phone ?? '').trim()) {
+    const canon = canonicalPkPhone(fields.phone);
+    if (!canon) return { error: PHONE_ERROR };
+    fields.phone = canon;
+  }
   if (fields.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fields.email)) {
     return { error: `Email "${fields.email}" does not look like a valid email address.` };
   }
@@ -1497,12 +1506,14 @@ app.post('/api/students', async (req, res) => {
   for (const f of required) if (!b[f] || !String(b[f]).trim()) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
   if (db().students.some((s) => s.collegeRoll === String(b.collegeRoll).trim()))
     return res.status(400).json({ ok: false, error: 'A student with this College Roll No already exists' });
+  const studentPhone = canonicalPkPhone(b.phone);
+  if (!studentPhone) return res.status(400).json({ ok: false, error: PHONE_ERROR });
   const st = {
     id: `ST-${++db().counters.student}`,
     name: String(b.name).trim(),
     collegeRoll: String(b.collegeRoll).trim(),
     gcRoll: String(b.gcRoll).trim(),
-    phone: String(b.phone).trim(),
+    phone: studentPhone,
     department: String(b.department).trim(),
     program: String(b.program || '').trim() || 'BS-IT',
     semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th',
@@ -1589,13 +1600,18 @@ app.post('/api/students/bulk', async (req, res) => {
       results.push({ row, collegeRoll: roll, ok: false, error: 'Outside your assigned classes — skipped' });
       return;
     }
+    const rowPhone = canonicalPkPhone(b.phone);
+    if (!rowPhone) {
+      results.push({ row, collegeRoll: roll, ok: false, error: `Invalid phone "${String(b.phone).trim()}" — ${PHONE_ERROR}` });
+      return;
+    }
     seen.add(roll);
     const st = {
       id: `ST-${++db().counters.student}`,
       name: String(b.name).trim(),
       collegeRoll: roll,
       gcRoll: String(b.gcRoll).trim(),
-      phone: String(b.phone).trim(),
+      phone: rowPhone,
       department: String(b.department).trim(),
       program: String(b.program || '').trim() || 'BS-IT', // optional in CSV — defaults to BS-IT
       semester: SEMESTER_VALUES.includes(String(b.semester || '').trim()) ? String(b.semester).trim() : '7th', // optional in CSV
@@ -1907,9 +1923,11 @@ app.post('/api/admins', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Choose a valid department — the HOD\'s home department must be an active department in Academic Structure.' });
   }
   if (adminByLoginId(loginId)) return res.status(400).json({ ok: false, error: 'An admin with this Login ID already exists' });
+  const hodPhone = String(b.phone || '').trim() ? canonicalPkPhone(b.phone) : '';
+  if (String(b.phone || '').trim() && !hodPhone) return res.status(400).json({ ok: false, error: PHONE_ERROR });
   const initialSecret = String(b.password);
   const a = {
-    id: loginId, loginId, name, role: 'hod', department,
+    id: loginId, loginId, name, role: 'hod', department, phone: hodPhone,
     password: hashPassword(initialSecret),
     active: true, mustChangePassword: true,
     createdAt: new Date().toISOString(), lastLogin: null,
@@ -1941,6 +1959,12 @@ app.put('/api/admins/:id', async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Choose a valid department — it must be an active department in Academic Structure.' });
     }
     if (department !== t.department) { t.department = department; changed.push('department'); }
+  }
+  if (b.phone !== undefined) {
+    const rawPhone = String(b.phone || '').trim();
+    const canon = rawPhone ? canonicalPkPhone(rawPhone) : '';
+    if (rawPhone && !canon) return res.status(400).json({ ok: false, error: PHONE_ERROR });
+    if (canon !== String(t.phone || '')) { t.phone = canon; changed.push('phone'); }
   }
   await addAudit({
     type: 'admin-edit', ...auditActor(req),
@@ -4374,11 +4398,10 @@ app.put('/api/student/profile', ah(async (req, res) => {
   }
   const s = studentById(req.actor.id);
   if (!s) return res.status(404).json({ ok: false, error: 'Student not found' });
-  const phone = String((req.body || {}).phone || '').trim();
-  if (!phone) return res.status(400).json({ ok: false, error: 'Phone is required.' });
-  if (!/^[0-9+\-\s]{7,20}$/.test(phone)) {
-    return res.status(400).json({ ok: false, error: 'Phone looks invalid — use digits, e.g. 0300-0000000.' });
-  }
+  const rawPhone = String((req.body || {}).phone || '').trim();
+  if (!rawPhone) return res.status(400).json({ ok: false, error: 'Phone is required.' });
+  const phone = canonicalPkPhone(rawPhone);
+  if (!phone) return res.status(400).json({ ok: false, error: PHONE_ERROR });
   if (phone === s.phone) return res.json({ ok: true, student: safeStudent(s), unchanged: true });
   const from = s.phone;
   s.phone = phone;
@@ -4568,6 +4591,9 @@ app.post('/api/leaves', ah(async (req, res) => {
       conflict: { id: conflict.id, status: conflict.status, fromDate: conflict.fromDate, toDate: conflict.toDate },
     });
   }
+  const rawContact = b.contact ? String(b.contact).trim() : '';
+  const contact = rawContact ? canonicalPkPhone(rawContact) : (canonicalPkPhone(s.phone) || s.phone || '');
+  if (rawContact && !contact) return res.status(400).json({ ok: false, error: `Contact number: ${PHONE_ERROR}` });
   // Total days, inclusive of both the first and the last day.
   const totalDays = Math.round((new Date(b.toDate) - new Date(b.fromDate)) / 86400000) + 1;
   const leave = {
@@ -4587,7 +4613,7 @@ app.post('/api/leaves', ah(async (req, res) => {
     fromDate: b.fromDate, toDate: b.toDate, totalDays,
     reason: LEAVE_REASONS.includes(b.reason) ? b.reason : String(b.reason).trim(),
     reasonDetail: b.reasonDetail ? String(b.reasonDetail).trim() : '',
-    contact: b.contact ? String(b.contact).trim() : s.phone,
+    contact,
     status: 'Pending', decidedBy: '', decidedAt: '', decisionReason: '', decisionHistory: [],
     appliedOn: todayStr(),
     // Online submission: the application date above is set by the server at
@@ -5258,6 +5284,12 @@ app.put('/api/students/:id', ah(async (req, res) => {
     if (raw === undefined) continue;
     const v = String(raw).trim();
     if (!v) return res.status(400).json({ ok: false, error: `Field "${field}" cannot be empty.` });
+    if (field === 'phone' && v !== String(st.phone ?? '')) {
+      const canon = canonicalPkPhone(v);
+      if (!canon) return res.status(400).json({ ok: false, error: PHONE_ERROR });
+      if (canon !== String(st.phone ?? '')) { changes.push({ field, from: st.phone ?? '', to: canon }); st.phone = canon; }
+      continue;
+    }
     if (field === 'semester' && !SEMESTER_VALUES.includes(v)) {
       return res.status(400).json({ ok: false, error: `Invalid semester "${v}" — use one of ${SEMESTER_VALUES.join(', ')}.` });
     }

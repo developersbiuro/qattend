@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { HelpButton } from './Help.jsx';
 import WhatsAppButton from './WhatsAppButton.jsx';
-import { shortageMessage, contactMessage, senderName } from '../whatsapp.js';
+import { shortageMessage, contactMessage, senderName, waMeLink } from '../whatsapp.js';
+import { formatPkPhone } from '../phone.js';
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists } from '../api.js';
 
 /* ------------------------------------------------------------------ */
@@ -354,9 +355,9 @@ export default function ReportsCenter({ data }) {
                 <h3 style={{ marginTop: 20 }}>Absent Today — WhatsApp Alerts</h3>
                 {absent.map((a) => (
                   <div className="roster-item" key={a.student.id}>
-                    <div><b>{a.student.name}</b><br /><span className="muted">{a.subject} • {a.student.phone}</span></div>
+                    <div><b>{a.student.name}</b><br /><span className="muted">{a.subject} • {formatPkPhone(a.student.phone)}</span></div>
                     <a className="btn small green" target="_blank" rel="noreferrer"
-                      href={`https://wa.me/${('92' + a.student.phone.replace(/[^0-9]/g, '').replace(/^0/, '')).replace(/^920/, '92')}`}>WhatsApp</a>
+                      href={waMeLink(a.student.phone, '')}>WhatsApp</a>
                   </div>
                 ))}
                 {absent.length === 0 && <p className="muted">No absents recorded today in this scope.</p>}

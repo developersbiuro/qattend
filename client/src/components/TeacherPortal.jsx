@@ -7,6 +7,8 @@ import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER
 const QrCard = lazy(() => import('./QrCard.jsx'));
 import LeaveLetter from './LeaveLetter.jsx';
 import WhatsAppButton from './WhatsAppButton.jsx';
+import PhoneInput from './PhoneInput.jsx';
+import { formatPkPhone, canonicalPkPhone, isValidPkMobile } from '../phone.js';
 import { contactMessage, leaveMessage, senderName } from '../whatsapp.js';
 const ReportsCenter = lazy(() => import('./ReportsCenter.jsx'));
 import { NewsSection, LatestNews } from './News.jsx';
@@ -723,7 +725,9 @@ export function CsvImport({ data, refresh, onDone }) {
           });
           const missing = CSV_FIELDS.filter((f) => !values[f]);
           let error = '';
+          if (values.phone && isValidPkMobile(values.phone)) values.phone = canonicalPkPhone(values.phone);
           if (missing.length) error = `Missing: ${missing.join(', ')}`;
+          else if (!isValidPkMobile(values.phone)) error = `Invalid phone "${values.phone}" — 03XX-XXXXXXX format me likhein`;
           else if (existing.has(values.collegeRoll)) error = `College Roll ${values.collegeRoll} is already registered`;
           else if (seenInFile.has(values.collegeRoll)) error = `College Roll ${values.collegeRoll} is repeated in this file`;
           if (!error) seenInFile.add(values.collegeRoll);
@@ -792,7 +796,7 @@ export function CsvImport({ data, refresh, onDone }) {
   return (
     <div style={{ marginTop: 22, borderTop: '1px solid var(--border)', paddingTop: 14 }}>
       <h3>Import Students from CSV</h3>
-      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). Optional <b>program</b> (e.g. BS-IT, ADP-CS — defaults to {DEFAULT_PROGRAM}), <b>semester</b> (1st–8th — defaults to 7th) and <b>group</b> (class group name, e.g. 1-3) columns are also accepted. You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
+      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). Optional <b>program</b> (e.g. BS-IT, ADP-CS — defaults to {DEFAULT_PROGRAM}), <b>semester</b> (1st–8th — defaults to 7th) and <b>group</b> (class group name, e.g. 1-3) columns are also accepted. Phone <b>03XX-XXXXXXX</b> format me likhein (+92 wala number bhi chalega, khud convert ho jayega). You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
       {err && <div className="error">{err}</div>}
       <div className="row" style={{ gap: 8 }}>
         <label className="btn ghost" style={{ textAlign: 'center', margin: 0, display: 'inline-block' }}>
@@ -848,7 +852,7 @@ export function CsvImport({ data, refresh, onDone }) {
 function StudentEditForm({ student, data, onClose, onSaved }) {
   const [form, setForm] = useState({
     name: student.name || '', collegeRoll: student.collegeRoll || '', gcRoll: student.gcRoll || '',
-    phone: student.phone || '', department: student.department || '', program: student.program || DEFAULT_PROGRAM,
+    phone: formatPkPhone(student.phone), department: student.department || '', program: student.program || DEFAULT_PROGRAM,
     semester: student.semester || '7th', session: student.session || '', shift: student.shift || '',
     groupId: student.groupId || '',
     active: student.active !== false,
@@ -902,7 +906,7 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
           <div><label>Full Name</label><input value={form.name} onChange={(e) => set('name', e.target.value)} required /></div>
           <div><label>College Roll No</label><input value={form.collegeRoll} onChange={(e) => set('collegeRoll', e.target.value)} required /></div>
           <div><label>GC Roll No</label><input value={form.gcRoll} onChange={(e) => set('gcRoll', e.target.value)} required /></div>
-          <div><label>Phone Number</label><input value={form.phone} onChange={(e) => set('phone', e.target.value)} required /></div>
+          <div><label>Phone Number</label><PhoneInput value={form.phone} onChange={(v) => set('phone', v)} required /></div>
         </div>
         <div className="row">
           <ListDropdown label="Department" value={form.department} onChange={onDeptChange} options={deptOptions} />
@@ -1147,7 +1151,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
           <div className="row">
             <div><label>College Roll No</label><input value={form.collegeRoll} onChange={(e) => set('collegeRoll', e.target.value)} required /></div>
             <div><label>GC Roll No</label><input value={form.gcRoll} onChange={(e) => set('gcRoll', e.target.value)} required /></div>
-            <div><label>Phone Number</label><input value={form.phone} onChange={(e) => set('phone', e.target.value)} required /></div>
+            <div><label>Phone Number</label><PhoneInput value={form.phone} onChange={(v) => set('phone', v)} required /></div>
           </div>
         )}
         {kind === 'teacher' && (
@@ -1157,7 +1161,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
             <div><label>Password (teacher sets his own)</label><input value={form.password} onChange={(e) => set('password', e.target.value)} required /></div>
             <div><label>Employee ID (optional)</label><input value={form.employeeId} onChange={(e) => set('employeeId', e.target.value)} /></div>
             <div><label>Email (optional)</label><input value={form.email} onChange={(e) => set('email', e.target.value)} /></div>
-            <div><label>Phone (optional)</label><input value={form.phone} onChange={(e) => set('phone', e.target.value)} /></div>
+            <div><label>Phone (optional)</label><PhoneInput value={form.phone} onChange={(v) => set('phone', v)} /></div>
             <div><label>Designation (optional)</label><input value={form.designation} onChange={(e) => set('designation', e.target.value)} placeholder="e.g. Lecturer" /></div>
             <div><label>Qualification (optional)</label><input value={form.qualification} onChange={(e) => set('qualification', e.target.value)} placeholder="e.g. MS Computer Science" /></div>
             <div><label>Employment Status</label>
@@ -1293,7 +1297,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
       <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Group</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>{shownStudents.map((s) => (
           <tr key={s.id} style={s.active === false ? { opacity: 0.65 } : {}}>
-            <td><b>{s.name}</b><br /><span className="muted">{s.phone}</span></td>
+            <td><b>{s.name}</b><br /><span className="muted">{formatPkPhone(s.phone)}</span></td>
             <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.semester || '7th'}</td><td>{s.session}</td><td>{s.shift}</td><td>{s.groupName || '—'}</td>
             <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>

@@ -7,6 +7,8 @@ import { ChangePassword } from './TeacherPortal.jsx';
 import { I, HeroRow, StatCard, AttendanceChart, QuickActions, RecentActivity } from './Dashboard.jsx';
 import { NewsSection, LatestNews } from './News.jsx';
 import { MyTimetable } from './TimetableBuilder.jsx';
+import PhoneInput from './PhoneInput.jsx';
+import { formatPkPhone } from '../phone.js';
 
 function Calendar({ history }) {
   const [cursor, setCursor] = useState(() => {
@@ -118,7 +120,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
   const blankLeave = () => ({
     fromDate: '', toDate: '', leaveType: 'Casual Leave',
     reason: LEAVE_REASONS[0], reasonDetail: '',
-    contact: student.phone || '',
+    contact: formatPkPhone(student.phone),
   });
   const [leave, setLeave] = useState(blankLeave);
   const [printLeaveId, setPrintLeaveId] = useState(null);
@@ -171,7 +173,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
   const [pMsg, setPMsg] = useState('');
   const [pErr, setPErr] = useState('');
   const [pBusy, setPBusy] = useState(false);
-  useEffect(() => { if (sum) setPhone(sum.student.phone || ''); }, [sum && sum.student && sum.student.phone]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (sum) setPhone(formatPkPhone(sum.student.phone)); }, [sum && sum.student && sum.student.phone]); // eslint-disable-line react-hooks/exhaustive-deps
   async function savePhone(e) {
     e.preventDefault();
     setPMsg(''); setPErr(''); setPBusy(true);
@@ -504,7 +506,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
             <label>Details (optional)</label>
             <input value={leave.reasonDetail} onChange={(e) => setLeave({ ...leave, reasonDetail: e.target.value })} placeholder="Any extra detail about the reason…" />
             <label>Contact Number (during leave)</label>
-            <input value={leave.contact} onChange={(e) => setLeave({ ...leave, contact: e.target.value })} required />
+            <PhoneInput value={leave.contact} onChange={(v) => setLeave({ ...leave, contact: v })} required />
             <p className="muted" style={{ marginTop: 6 }}>Date of Application: {new Date().toISOString().slice(0, 10)} — set automatically when you submit online, and your name ({student.name}) is applied as your electronic signature automatically. On the printed copy, the Date and Signature lines are left blank so you can write and sign by hand.</p>
             <button className="btn amber" style={{ marginTop: 6 }}>Submit Application</button>
           </form>
@@ -555,7 +557,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
               <div className="row" style={{ alignItems: 'end' }}>
                 <div style={{ maxWidth: 280 }}>
                   <label>Phone Number</label>
-                  <input value={phone} onChange={(e) => setPhone(e.target.value)} required />
+                  <PhoneInput value={phone} onChange={setPhone} required />
                 </div>
                 <div style={{ flex: '0 0 auto' }}>
                   <button className="btn amber" disabled={pBusy}>{pBusy ? 'Saving…' : 'Save Phone'}</button>

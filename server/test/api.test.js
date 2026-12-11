@@ -3904,13 +3904,13 @@ test('phase10a teacher profile + memberships; student class group assignment', a
   /* Student group: create with group, mismatch refused, edit moves. */
   const grp = await req('POST', '/api/academic/groups', { ...ADM, body: { name: '4-6', department: 'Information Technology', programme: 'BS-IT', session: '2023-2027', semester: '7th', shift: 'Evening' } });
   assert.equal(grp.status, 200);
-  const stu = await req('POST', '/api/students', { ...ADM, body: { name: 'Grouped Student', collegeRoll: '999101', gcRoll: '2001', phone: '0300', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'evening', groupId: grp.json.record.id } });
+  const stu = await req('POST', '/api/students', { ...ADM, body: { name: 'Grouped Student', collegeRoll: '999101', gcRoll: '2001', phone: '0300-0000999', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'evening', groupId: grp.json.record.id } });
   assert.equal(stu.status, 200, JSON.stringify(stu.json));
   assert.equal(stu.json.student.shift, 'Evening', 'shift canonicalised to the managed record spelling');
   assert.equal(stu.json.student.groupName, '4-6');
-  assert.equal((await req('POST', '/api/students', { ...ADM, body: { name: 'Wrong Group', collegeRoll: '999102', gcRoll: '2002', phone: '0300', department: 'Computer Science', program: 'BS-CS', semester: '7th', session: '2023-2027', shift: 'Evening', groupId: grp.json.record.id } })).status, 400,
+  assert.equal((await req('POST', '/api/students', { ...ADM, body: { name: 'Wrong Group', collegeRoll: '999102', gcRoll: '2002', phone: '0300-0000999', department: 'Computer Science', program: 'BS-CS', semester: '7th', session: '2023-2027', shift: 'Evening', groupId: grp.json.record.id } })).status, 400,
     'group of another class refused');
-  assert.equal((await req('POST', '/api/students', { ...ADM, body: { name: 'Bad Shift', collegeRoll: '999103', gcRoll: '2003', phone: '0300', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'Midnight' } })).status, 400,
+  assert.equal((await req('POST', '/api/students', { ...ADM, body: { name: 'Bad Shift', collegeRoll: '999103', gcRoll: '2003', phone: '0300-0000999', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'Midnight' } })).status, 400,
     'unmanaged shift refused');
 
   const cleared = await req('PUT', `/api/students/${stu.json.student.id}`, { ...ADM, body: { groupId: '' } });
@@ -3919,8 +3919,8 @@ test('phase10a teacher profile + memberships; student class group assignment', a
 
   /* CSV import group column resolves by name within the class. */
   const imp = await req('POST', '/api/students/bulk', { ...ADM, body: { students: [
-    { name: 'Import Grouped', collegeRoll: '999104', gcRoll: '2004', phone: '0300', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'Evening', group: '4-6' },
-    { name: 'Import Bad Group', collegeRoll: '999105', gcRoll: '2005', phone: '0300', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'Evening', group: '9-9' },
+    { name: 'Import Grouped', collegeRoll: '999104', gcRoll: '2004', phone: '0300-0000999', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'Evening', group: '4-6' },
+    { name: 'Import Bad Group', collegeRoll: '999105', gcRoll: '2005', phone: '0300-0000999', department: 'Information Technology', program: 'BS-IT', semester: '7th', session: '2023-2027', shift: 'Evening', group: '9-9' },
   ] } });
   assert.equal(imp.status, 200, JSON.stringify(imp.json));
   assert.equal(imp.json.imported, 1);
@@ -5708,5 +5708,66 @@ test('phase10g role matrix: super admin / HOD / teacher / student x key routes',
     'student cannot read another student summary');
 
   assert.deepEqual(failures, [], `role matrix failures:\n${failures.join('\n')}`);
+  await resetAll();
+});
+
+/* Phone format (owner 2026-12-11): every write path validates and
+   stores the canonical 03XX-XXXXXXX form; +92 pastes normalize;
+   invalid numbers are refused with a clear message; CSV rows with
+   a bad phone are per-row rejections. */
+test('phone-format: writes validate + store canonical 03XX-XXXXXXX', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  // Student create: +92 paste normalizes to canonical.
+  const created = await req('POST', '/api/students', { ...ADM, body: { name: 'Phone Probe', collegeRoll: '259001', gcRoll: '139001', phone: '+92 303 6253428', ...SCOPE, program: 'BS-IT', semester: '5th' } });
+  assert.equal(created.status, 200, JSON.stringify(created.json));
+  assert.equal(created.json.student.phone, '0303-6253428');
+  // Invalid phone refused with the format message.
+  const bad = await req('POST', '/api/students', { ...ADM, body: { name: 'Bad Phone', collegeRoll: '259002', gcRoll: '139002', phone: '042-35781234', ...SCOPE } });
+  assert.equal(bad.status, 400);
+  assert.match(bad.json.error, /03XX-XXXXXXX/);
+  // Student edit: bare digits canonicalize; invalid refused.
+  const edited = await req('PUT', `/api/students/${created.json.student.id}`, { ...ADM, body: { phone: '923215550132' } });
+  assert.equal(edited.status, 200, JSON.stringify(edited.json));
+  assert.equal(edited.json.student.phone, '0321-5550132');
+  const badEdit = await req('PUT', `/api/students/${created.json.student.id}`, { ...ADM, body: { phone: '12345' } });
+  assert.equal(badEdit.status, 400);
+  // Same number in another writing = no change recorded.
+  const same = await req('PUT', `/api/students/${created.json.student.id}`, { ...ADM, body: { phone: '03215550132' } });
+  assert.equal(same.status, 200);
+  assert.equal(same.json.changed, false);
+  // Bulk CSV: valid +92 row imports canonical; bad-phone row rejected per-row.
+  const bulk = await req('POST', '/api/students/bulk', { ...ADM, body: { students: [
+    { name: 'Csv Phone Ok', collegeRoll: '259010', gcRoll: '139010', phone: '00923335550147', ...SCOPE },
+    { name: 'Csv Phone Bad', collegeRoll: '259011', gcRoll: '139011', phone: '999', ...SCOPE },
+  ] } });
+  assert.equal(bulk.status, 200, JSON.stringify(bulk.json));
+  assert.equal(bulk.json.imported, 1);
+  assert.equal(bulk.json.results[0].student.phone, '0333-5550147');
+  assert.equal(bulk.json.results[1].ok, false);
+  assert.match(bulk.json.results[1].error, /Invalid phone/);
+  // Teacher create: optional phone canonicalizes; invalid refused.
+  const teacher = await req('POST', '/api/teachers', { ...ADM, body: { name: 'Phone Teacher', teacherId: 'T-901', department: 'Information Technology', shift: 'Evening', password: 'Teacher#901', phone: '03455550110' } });
+  assert.equal(teacher.status, 200, JSON.stringify(teacher.json));
+  assert.equal(teacher.json.teacher.phone, '0345-5550110');
+  const badTeacher = await req('POST', '/api/teachers', { ...ADM, body: { name: 'Bad Phone Teacher', teacherId: 'T-902', department: 'Information Technology', shift: 'Evening', password: 'Teacher#902', phone: '123' } });
+  assert.equal(badTeacher.status, 400);
+  // HOD create/edit: optional phone canonicalizes; invalid refused.
+  const hod = await req('POST', '/api/admins', { ...ADM, body: { name: 'Phone HOD', loginId: 'hod-phone', department: 'Information Technology', password: 'HodPhone#1', phone: '+92 312 5550163' } });
+  assert.equal(hod.status, 200, JSON.stringify(hod.json));
+  assert.equal(hod.json.admin.phone, '0312-5550163');
+  const badHod = await req('POST', '/api/admins', { ...ADM, body: { name: 'Bad HOD', loginId: 'hod-bad', department: 'Information Technology', password: 'HodBad#123', phone: 'xyz' } });
+  assert.equal(badHod.status, 400);
+  const hodEdit = await req('PUT', `/api/admins/${hod.json.admin.id}`, { ...ADM, body: { phone: '03225550175' } });
+  assert.equal(hodEdit.status, 200, JSON.stringify(hodEdit.json));
+  assert.equal(hodEdit.json.admin.phone, '0322-5550175');
+  // Student self-edit: +92 canonicalizes; invalid refused.
+  const stu = await loginStudent();
+  const selfEdit = await req('PUT', '/api/student/profile', { token: stu.token, body: { phone: '+923036253428' } });
+  assert.equal(selfEdit.status, 200, JSON.stringify(selfEdit.json));
+  assert.equal(selfEdit.json.student.phone, '0303-6253428');
+  const selfBad = await req('PUT', '/api/student/profile', { token: stu.token, body: { phone: '0303-123' } });
+  assert.equal(selfBad.status, 400);
+  assert.match(selfBad.json.error, /03XX-XXXXXXX/);
   await resetAll();
 });

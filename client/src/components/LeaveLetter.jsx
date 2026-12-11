@@ -1,4 +1,5 @@
 import React from 'react';
+import { formatPkPhone } from '../phone.js';
 
 // The formal leave application letter (international standard format).
 // Used in the Teacher / Super Admin leave view and when a student prints
@@ -19,7 +20,7 @@ export default function LeaveLetter({ leave: l, footerExtra = null }) {
           <tr><td className="k">Semester</td><td>{l.semester || '—'}</td></tr>
           <tr><td className="k">Leave Type</td><td>{l.leaveType || 'Other'}</td></tr>
           <tr><td className="k">Leave Period</td><td>{l.fromDate} to {l.toDate} — <b>{l.totalDays || 1} day{(l.totalDays || 1) > 1 ? 's' : ''}</b></td></tr>
-          <tr><td className="k">Contact (during leave)</td><td>{l.contact || '—'}</td></tr>
+          <tr><td className="k">Contact (during leave)</td><td>{formatPkPhone(l.contact) || '—'}</td></tr>
           <tr><td className="k">Date of Application</td><td>{l.appliedOn}</td></tr>
         </tbody>
       </table>
