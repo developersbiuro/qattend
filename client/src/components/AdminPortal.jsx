@@ -111,6 +111,8 @@ function AuditLog() {
     'mfa-failed': 'MFA code refused',
     'mfa-recovery-used': 'MFA recovery code used',
     'mfa-recovery-regenerated': 'MFA recovery codes regenerated',
+    'mfa-otp-sent': 'MFA OTP emailed',
+    'mfa-legacy-disabled': 'Old authenticator MFA switched off',
     'backup-completed': 'Backup completed',
     'backup-failed': 'Backup failed',
     'teacher-create': 'Teacher created',
@@ -1277,7 +1279,8 @@ function SystemHealthCard() {
               <tr><td><b>Timetable</b></td><td>{r.timetablePublished} published • {r.timetableDraft} draft</td></tr>
               <tr><td><b>Offerings / Teaching assignments</b></td><td>{r.offerings} / {r.teachingAssignments}</td></tr>
               <tr><td><b>WhatsApp alerts</b></td><td>{r.whatsappAlertsEnabled ? 'Enabled' : 'Off'} • {r.whatsappConfigured ? 'API key saved' : 'no API key saved'} (activation needs owner approval + templates)</td></tr>
-              <tr><td><b>MFA (Admin/HOD)</b></td><td>{r.mfaEnrolledAdmins} of {r.totalAdmins} enrolled</td></tr>
+              <tr><td><b>MFA (Admin/HOD)</b></td><td>{r.mfaEnrolledAdmins} of {r.totalAdmins} enrolled (email OTP)</td></tr>
+              <tr><td><b>Email OTP sending (SMTP)</b></td><td>{r.emailOtpConfigured ? '✅ Configured — OTP emails can be sent' : '⚠️ Email setup pending — set SMTP_HOST, SMTP_USER and SMTP_PASS in Vercel env; MFA enrolment stays paused until then'}</td></tr>
               <tr><td><b>Demo reset endpoint</b></td><td>{r.demoReset ? '⚠️ Enabled (demo mode)' : '✅ Disabled in production'}</td></tr>
             </>);
           })()}
@@ -1298,27 +1301,34 @@ function SystemHealthCard() {
   );
 }
 
-/* Phase 2 security (DP-B): opt-in TOTP two-factor authentication for
-   the signed-in Super Admin / HOD account. Owner instruction
-   2026-12-11: NO QR code in MFA — enrolment shows the secret key as
-   text for manual entry into an authenticator app, then the first
-   6-digit OTP code verifies it. Recovery codes shown ONCE.
-   Disabling (or regenerating recovery codes) needs the password AND
-   a current code. Enabling/disabling signs out other sessions. */
+/* Phase 2 security (DP-B): opt-in email-OTP two-factor
+   authentication for the signed-in Super Admin / HOD account.
+   Owner 2026-12-11: NO authenticator app, NO QR code, NO secret
+   key — enrolment emails a test OTP to the account's address and
+   the returned code turns MFA on; every login then emails a fresh
+   OTP. Recovery codes shown ONCE. Disabling (or regenerating
+   recovery codes) needs the password AND an emailed OTP (or a
+   recovery code). Enabling/disabling signs out other sessions.
+   When SMTP is not configured the card says so honestly. */
 function MfaSettingsCard() {
   const [status, setStatus] = useState(null);
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [password, setPassword] = useState('');
-  const [setup, setSetup] = useState(null); // { secret } — text key only, no QR (owner 2026-12-11)
+  const [email, setEmail] = useState('');
+  const [setup, setSetup] = useState(null); // { maskedEmail } — OTP emailed, awaiting the code
   const [code, setCode] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState(null);
   const [disableForm, setDisableForm] = useState(false);
+  const [otpSentTo, setOtpSentTo] = useState('');
 
   async function load() {
-    try { setStatus(await api.get('/api/auth/mfa/status')); }
-    catch (ex) { setErr(ex.message); }
+    try {
+      const st = await api.get('/api/auth/mfa/status');
+      setStatus(st);
+      if (st.email) setEmail((cur) => cur || st.email);
+    } catch (ex) { setErr(ex.message); }
   }
   useEffect(() => { load(); }, []);
 
@@ -1326,9 +1336,24 @@ function MfaSettingsCard() {
     e.preventDefault();
     setErr(''); setMsg(''); setBusy(true);
     try {
-      const r = await api.post('/api/auth/mfa/setup', { password });
-      setSetup({ secret: r.secret });
+      const r = await api.post('/api/auth/mfa/setup', { password, email: email.trim() });
+      setSetup({ maskedEmail: r.maskedEmail });
       setPassword('');
+      setMsg(r.otpSent === false
+        ? 'OTP pehle hi email ho chuka hai — wahi code likhein, ya thodi dair baad dobara bhejein.'
+        : 'OTP code aap ki email par bhej diya hai — neeche wo code likhein.');
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+
+  async function resendSetupOtp() {
+    setErr(''); setMsg(''); setBusy(true);
+    try {
+      const r = await api.post('/api/auth/mfa/setup', { password, email: email.trim() });
+      setSetup({ maskedEmail: r.maskedEmail });
+      setMsg(r.otpSent === false
+        ? `Code pehle hi bheja ja chuka hai — ${r.resendAfterSeconds || 60} second baad dobara bheja ja sakta hai.`
+        : 'Naya OTP code email kar diya hai.');
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
   }
@@ -1340,8 +1365,20 @@ function MfaSettingsCard() {
       const r = await api.post('/api/auth/mfa/enable', { code: code.trim() });
       setSetup(null); setCode('');
       setRecoveryCodes(r.recoveryCodes || []);
-      setMsg('MFA is now ON for this account. Every future login needs your password + the authenticator code. Other signed-in sessions were signed out.');
+      setMsg('MFA is now ON for this account. Har login par password ke baad OTP code aap ki email par ayega. Other signed-in sessions were signed out.');
       load();
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+
+  async function sendChangeOtp(purpose) {
+    setErr(''); setMsg(''); setBusy(true);
+    try {
+      const r = await api.post('/api/auth/mfa/send-code', { password, purpose });
+      setOtpSentTo(r.maskedEmail || '');
+      setMsg(r.otpSent === false
+        ? 'OTP pehle hi email ho chuka hai — wahi code likhein.'
+        : 'OTP code aap ki email par bhej diya hai — neeche wo code likhein.');
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
   }
@@ -1351,19 +1388,18 @@ function MfaSettingsCard() {
     setErr(''); setMsg(''); setBusy(true);
     try {
       await api.post('/api/auth/mfa/disable', { password, code: code.trim() });
-      setDisableForm(false); setPassword(''); setCode(''); setRecoveryCodes(null);
+      setDisableForm(false); setPassword(''); setCode(''); setRecoveryCodes(null); setOtpSentTo('');
       setMsg('MFA is now OFF for this account — login needs only the password again. Other signed-in sessions were signed out.');
       load();
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
   }
 
-  async function regenerate(e) {
-    e.preventDefault();
+  async function regenerate() {
     setErr(''); setMsg(''); setBusy(true);
     try {
       const r = await api.post('/api/auth/mfa/recovery-codes', { password, code: code.trim() });
-      setDisableForm(false); setPassword(''); setCode('');
+      setDisableForm(false); setPassword(''); setCode(''); setOtpSentTo('');
       setRecoveryCodes(r.recoveryCodes || []);
       setMsg('New recovery codes generated — the previous set no longer works.');
       load();
@@ -1371,64 +1407,71 @@ function MfaSettingsCard() {
     finally { setBusy(false); }
   }
 
+  const emailPending = status && status.emailConfigured === false;
   return (
     <div className="card" style={{ marginTop: 16 }}>
-      <h3>Two-Factor Authentication (MFA)</h3>
+      <h3>Two-Factor Authentication (MFA) — Email OTP</h3>
       <p className="muted">
-        Extra protection for your Super Admin / HOD account: after the password, login also asks for a
-        6-digit code from an authenticator app (Google Authenticator / Microsoft Authenticator / Authy).
+        Extra protection for your Super Admin / HOD account: password ke baad login par ek
+        <b> 6-digit OTP code aap ki email par ayega</b> — koi authenticator app nahi, koi QR code nahi.
         It is <b>optional</b> and only for your own account — nobody else is affected.
       </p>
       {err && <div className="error">{err}</div>}
       {msg && <div className="success">{msg}</div>}
       {!status && !err && <p className="muted">Loading…</p>}
+      {status && status.legacyDisabled && !status.enabled && (
+        <div className="error">Purana authenticator-app MFA band kar diya gaya hai — ab MFA sirf email OTP se chalta hai. Neeche apni email de kar dobara ON kar lein; login band nahi hua.</div>
+      )}
+      {emailPending && (
+        <div className="demo-box" style={{ textAlign: 'left' }}>
+          <b>⚠️ Email setup pending</b> — server par email bhejne ki setting abhi nahi hui, is liye OTP
+          email nahi ho sakta aur MFA enrolment ruka hua hai. Login bilkul wese hi chal raha hai.
+          <br />Owner step: Vercel env me <b>SMTP_HOST</b>, <b>SMTP_USER</b> aur <b>SMTP_PASS</b> set karein
+          (Gmail ke liye App Password), phir ye card khud tayyar ho jayega.
+        </div>
+      )}
       {status && (
         <p>
           Status: {status.enabled
-            ? <b>✅ ON{status.enrolledAt ? ` since ${String(status.enrolledAt).slice(0, 10)}` : ''} — {status.recoveryCodesRemaining} recovery code(s) left</b>
+            ? <b>✅ ON{status.enrolledAt ? ` since ${String(status.enrolledAt).slice(0, 10)}` : ''} — OTP {status.email} par jata hai — {status.recoveryCodesRemaining} recovery code(s) left</b>
             : <b>OFF — login uses only your password</b>}
         </p>
       )}
       {recoveryCodes && recoveryCodes.length > 0 && (
         <div className="demo-box" style={{ textAlign: 'left' }}>
           <b>Recovery codes — save these now, they are shown only once.</b>
-          <br />Each code works once if you lose your phone. Keep them somewhere safe (not on the phone itself).
+          <br />Each code works once if you cannot open your email. Keep them somewhere safe.
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 6, marginTop: 8, fontFamily: 'monospace' }}>
             {recoveryCodes.map((c) => <span key={c}>{c}</span>)}
           </div>
           <button type="button" className="btn ghost sm" style={{ marginTop: 10 }} onClick={() => setRecoveryCodes(null)}>I have saved them</button>
         </div>
       )}
-      {status && !status.enabled && !setup && (
+      {status && !status.enabled && !setup && !emailPending && (
         <form onSubmit={startSetup}>
           <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
+            <div><label>Your email address (OTP yahi ayega)</label>
+              <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="e.g. you@gmail.com" required autoComplete="email" /></div>
             <div><label>Your current password</label>
               <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Prove it is you" required autoComplete="current-password" /></div>
           </div>
-          <button className="btn amber" style={{ marginTop: 12 }} disabled={busy}>{busy ? 'Please wait…' : 'Set up MFA'}</button>
+          <button className="btn amber" style={{ marginTop: 12 }} disabled={busy}>{busy ? 'OTP bhej raha hai…' : 'Email par OTP bhejein'}</button>
         </form>
       )}
       {setup && (
         <div>
-          <p><b>Step 1:</b> Open your authenticator app, choose <b>“Enter a setup key”</b> (manual entry),
-            account name <b>RollSync</b>, type <b>Time-based</b>, and enter this secret key:</p>
-          <div className="demo-box" style={{ textAlign: 'left' }}>
-            <div style={{ fontFamily: 'monospace', fontSize: '1.15em', letterSpacing: 1, wordBreak: 'break-all' }}>
-              {setup.secret.replace(/(.{4})/g, '$1 ').trim()}
-            </div>
-            <button type="button" className="btn ghost sm" style={{ marginTop: 10 }}
-              onClick={() => { if (navigator.clipboard) navigator.clipboard.writeText(setup.secret).then(() => setMsg('Secret key copied — paste it into your authenticator app.')).catch(() => {}); }}>
-              Copy secret key
-            </button>
-          </div>
-          <p className="muted">Keep this key private — anyone with it can generate your login codes. It is shown only during this setup.</p>
+          <p><b>OTP code {setup.maskedEmail} par bhej diya hai.</b> Email khol kar 6-digit code neeche likhein
+            (code 10 minute me expire ho jata hai):</p>
           <form onSubmit={enable}>
             <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
-              <div><label><b>Step 2:</b> Enter the 6-digit code the app shows</label>
-                <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="e.g. 482913" inputMode="numeric" autoComplete="one-time-code" required /></div>
+              <div><label>Email OTP code</label>
+                <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="e.g. 482913" inputMode="numeric" autoComplete="one-time-code" required autoFocus /></div>
+              <div><label>Password (dobara bhejne ke liye, agar code na mile)</label>
+                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Sirf resend ke liye" autoComplete="current-password" /></div>
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
               <button className="btn amber" disabled={busy}>{busy ? 'Please wait…' : 'Turn MFA ON'}</button>
+              <button type="button" className="btn ghost" disabled={busy || !password} onClick={resendSetupOtp}>OTP dobara bhejein</button>
               <button type="button" className="btn ghost" onClick={() => { setSetup(null); setCode(''); }}>Cancel setup</button>
             </div>
           </form>
@@ -1439,18 +1482,21 @@ function MfaSettingsCard() {
       )}
       {status && status.enabled && disableForm && (
         <form onSubmit={disable}>
-          <p className="muted">Enter your password and a current authenticator (or recovery) code, then choose:</p>
+          <p className="muted">Pehle password likh kar email par OTP mangwayein, phir code likh kar choose karein
+            (recovery code bhi chalega{otpSentTo ? <> — OTP <b>{otpSentTo}</b> par bheja gaya hai</> : ''}):</p>
           <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
             <div><label>Your current password</label>
               <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="current-password" /></div>
-            <div><label>Authenticator / recovery code</label>
-              <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="6-digit code, or a recovery code" autoComplete="one-time-code" required /></div>
+            <div><label>Email OTP / recovery code</label>
+              <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="6-digit OTP code, or a recovery code" autoComplete="one-time-code" required /></div>
           </div>
           <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+            <button type="button" className="btn ghost" disabled={busy || !password} onClick={() => sendChangeOtp('disable')}>Email par OTP bhejein</button>
             <button className="btn red" disabled={busy}>{busy ? 'Please wait…' : 'Turn MFA OFF'}</button>
             <button type="button" className="btn ghost" disabled={busy} onClick={regenerate}>Generate new recovery codes</button>
-            <button type="button" className="btn ghost" onClick={() => { setDisableForm(false); setPassword(''); setCode(''); }}>Cancel</button>
+            <button type="button" className="btn ghost" onClick={() => { setDisableForm(false); setPassword(''); setCode(''); setOtpSentTo(''); }}>Cancel</button>
           </div>
+          <p className="muted">New recovery codes ke liye bhi wahi OTP chalega — pehle “Email par OTP bhejein”, phir code likh kar “Generate new recovery codes”.</p>
         </form>
       )}
     </div>

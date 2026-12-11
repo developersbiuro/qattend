@@ -10,6 +10,7 @@ const records = require('./records');
 const crypto = require('crypto');
 const { hashPassword, verifyPassword, staffPasswordError, studentPasswordError } = require('./passwords');
 const mfa = require('./mfa');
+const mailer = require('./mailer');
 const stats = require('./stats');
 const whatsapp = require('./whatsapp');
 const { canonicalPkPhone, PHONE_ERROR } = require('./phone');
@@ -760,14 +761,16 @@ function cardHistoryView(st) {
    section. */
 function safeAdmin(a) {
   if (!a) return a;
-  /* Phase 2 security (DP-B): MFA material (the TOTP secret, a pending
-     enrolment secret and the recovery-code hashes) never leaves the
-     server either — only the boolean `mfaEnabled` is part of the
-     safe shape, so the client can show the account's MFA state. */
+  /* Phase 2 security (DP-B): MFA material (the email-OTP hash and its
+     attempt state, a pending enrolment, the recovery-code hashes —
+     and any legacy TOTP secret still on the record) never leaves
+     the server either — only the boolean `mfaEnabled` is part of
+     the safe shape, so the client can show the account's MFA state. */
   const {
     password, resetCodeHash, resetCodeExpiresAt,
-    mfaSecret, mfaPendingSecret, mfaPendingExpiresAt,
-    mfaRecoveryHashes, mfaLastCounter, ...rest
+    mfaSecret, mfaPendingSecret, mfaPendingExpiresAt, mfaLastCounter,
+    mfaRecoveryHashes, mfaOtp, mfaPendingEmail, mfaLegacyDisabledAt,
+    ...rest
   } = a;
   rest.mfaEnabled = a.mfaEnabled === true;
   return rest;
@@ -779,26 +782,111 @@ function adminById(id) {
   return (db().admins || []).find((x) => x.id === id) || null;
 }
 
-/* Phase 2 security (DP-B): verify a presented MFA code against an
-   admin record — a current TOTP code OR a single-use recovery code.
-   Side effects on success are applied to the record here (the caller
-   persists): the matched TOTP counter is remembered so the same code
-   cannot be replayed inside its 30-second window, and a used
-   recovery code's hash is removed so it can never work twice.
-   Returns { ok, recovery } — recovery=true when a recovery code was
-   consumed (the caller audit-logs that separately). */
-function verifyMfaCode(a, code) {
-  const counter = mfa.verifyTotp(a.mfaSecret, code);
-  if (counter !== null) {
-    if (typeof a.mfaLastCounter === 'number' && counter <= a.mfaLastCounter) {
-      return { ok: false, recovery: false }; // replay of an already-used code
-    }
-    a.mfaLastCounter = counter;
-    return { ok: true, recovery: false };
+/* Phase 2 security (DP-B): email-OTP MFA helpers (owner 2026-12-11:
+   no authenticator app — the second factor is a 6-digit OTP emailed
+   to the account's address; mfa.js holds the primitives, mailer.js
+   the SMTP transport).
+
+   The live OTP lives on the admin record as
+   a.mfaOtp = { hash, purpose, expiresAt, sentAt, attempts } — only
+   the scrypt hash, never the code. Purposes: 'login' | 'enrol' |
+   'disable' | 'recovery'. One slot: issuing a fresh code replaces
+   the old one, so a code can never be replayed after use, expiry,
+   the attempt limit, or a resend. */
+
+/* Accounts enrolled under the old authenticator-app (TOTP) MFA are
+   migrated safely: TOTP is switched off, the secret material is
+   deleted, and the owner is prompted (Settings MFA card) to enrol
+   email OTP instead. Login is NEVER blocked by the migration.
+   Returns true when a migration happened (caller persists/audits). */
+function migrateLegacyMfa(a) {
+  if (!a || (!a.mfaSecret && !a.mfaPendingSecret)) return false;
+  delete a.mfaSecret; delete a.mfaPendingSecret; delete a.mfaPendingExpiresAt;
+  delete a.mfaLastCounter; delete a.mfaRecoveryHashes; delete a.mfaOtp;
+  a.mfaEnabled = false;
+  a.mfaEnrolledAt = null;
+  a.mfaLegacyDisabledAt = new Date().toISOString();
+  return true;
+}
+
+/* Generate + email a fresh OTP for `purpose`. Resend cooldown: if a
+   code for the same purpose was sent under a minute ago and is
+   still valid, nothing is re-sent and the caller tells the user to
+   wait (the earlier code keeps working). Returns
+   { sent, cooldownSeconds, maskedEmail } — throws
+   MAIL_NOT_CONFIGURED when SMTP env vars are missing, and any SMTP
+   failure propagates so the caller can be honest about it. The code
+   itself is never returned, logged, or audit-logged. */
+async function issueMfaOtp(a, purpose, emailOverride) {
+  const email = String(emailOverride || a.mfaEmail || a.email || '').trim();
+  const now = Date.now();
+  const live = a.mfaOtp;
+  if (live && live.purpose === purpose
+    && new Date(live.expiresAt).getTime() > now
+    && now - new Date(live.sentAt).getTime() < mfa.OTP_RESEND_COOLDOWN_MS) {
+    return {
+      sent: false,
+      cooldownSeconds: Math.ceil((mfa.OTP_RESEND_COOLDOWN_MS - (now - new Date(live.sentAt).getTime())) / 1000),
+      maskedEmail: mfa.maskEmail(email),
+    };
   }
-  const idx = mfa.matchRecoveryCode(a.mfaRecoveryHashes, code);
+  const code = mfa.generateOtp();
+  const what = purpose === 'enrol'
+    ? 'confirm turning ON two-factor authentication (MFA) for your RollSync account'
+    : purpose === 'login'
+      ? 'finish signing in to RollSync'
+      : 'confirm this MFA change on your RollSync account';
+  await mailer.sendMail({
+    to: email,
+    subject: 'RollSync OTP code',
+    text: [
+      `Assalam-o-Alaikum ${a.name || ''},`,
+      '',
+      `Your RollSync one-time code is: ${code}`,
+      '',
+      `Use it to ${what}. It works once and expires in 10 minutes.`,
+      'Agar ye code aap ne nahi manga to is email ko ignore kar dein —',
+      'aap ka account mehfooz hai, aur ye code kisi ke sath share na karein.',
+      '',
+      '— RollSync (Govt. Graduate College Samanabad, Faisalabad)',
+    ].join('\n'),
+  });
+  a.mfaOtp = {
+    hash: mfa.hashOtp(code),
+    purpose,
+    expiresAt: new Date(now + mfa.OTP_TTL_MS).toISOString(),
+    sentAt: new Date(now).toISOString(),
+    attempts: 0,
+  };
+  store.persist();
+  return { sent: true, cooldownSeconds: 0, maskedEmail: mfa.maskEmail(email) };
+}
+
+/* Verify a presented code for `purpose`: the emailed OTP (attempts
+   counted; the code dies on success, expiry, or the attempt limit)
+   OR a single-use recovery code. Side effects are applied to the
+   record here — the caller persists. Returns { ok, recovery }. */
+function verifyMfaCode(a, code, purpose) {
+  const presented = String(code || '').trim();
+  const purposes = Array.isArray(purpose) ? purpose : [purpose];
+  const live = a.mfaOtp;
+  if (live && purposes.includes(live.purpose) && /^\d{6}$/.test(presented)) {
+    if (new Date(live.expiresAt).getTime() <= Date.now()) {
+      delete a.mfaOtp;
+      return { ok: false, recovery: false, expired: true };
+    }
+    if (mfa.verifyOtp(presented, live.hash)) {
+      delete a.mfaOtp; // single use — replay is impossible
+      return { ok: true, recovery: false };
+    }
+    live.attempts = (live.attempts || 0) + 1;
+    if (live.attempts >= mfa.OTP_MAX_ATTEMPTS) delete a.mfaOtp;
+    return { ok: false, recovery: false };
+  }
+  const idx = mfa.matchRecoveryCode(a.mfaRecoveryHashes, presented);
   if (idx >= 0) {
     a.mfaRecoveryHashes.splice(idx, 1);
+    if (live && purposes.includes(live.purpose)) delete a.mfaOtp;
     return { ok: true, recovery: true };
   }
   return { ok: false, recovery: false };
@@ -1339,30 +1427,58 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
     await auditAuth('login-failed', 'admin', id, a.name, `${roleName} login refused — account deactivated`);
     return res.status(403).json({ ok: false, error: 'This admin account has been deactivated — contact the Super Admin.' });
   }
-  /* Phase 2 security (DP-B): opt-in TOTP MFA for Super Admin / HOD.
-     The password alone never opens an MFA-enabled account: the
-     caller must also present a current authenticator code (or a
-     single-use recovery code) as `mfaCode`. Asking for the code is
-     not a failure (the login form's first step has no code yet);
-     presenting a WRONG code counts toward the same account+IP
-     throttle as a wrong password and is audit-logged. Accounts
-     without MFA enabled (including every demo account) sign in
-     exactly as before — MFA is never forced. */
+  /* Phase 2 security (DP-B): opt-in email-OTP MFA for Super Admin /
+     HOD (owner 2026-12-11: no authenticator app). The password
+     alone never opens an MFA-enabled account: with no code
+     presented the server emails a fresh 6-digit OTP (resend
+     cooldown applies) and answers mfaRequired; the caller then
+     presents it (or a single-use recovery code) as `mfaCode`.
+     Asking for the code is not a failure; presenting a WRONG code
+     counts toward the same account+IP throttle as a wrong password
+     and is audit-logged. Accounts without MFA enabled (including
+     every demo account) sign in exactly as before — MFA is never
+     forced. A legacy authenticator-app enrolment is migrated off
+     here (never a lockout). */
+  if (migrateLegacyMfa(a)) {
+    store.persist();
+    await auditAuth('mfa-legacy-disabled', 'admin', a.id, a.name, `${roleName} authenticator-app MFA switched off (email OTP is the MFA method now) — enrol email OTP in Settings`);
+  }
   if (a.mfaEnabled === true) {
     const mfaCode = String((req.body && req.body.mfaCode) || '').trim();
     if (!mfaCode) {
-      return res.status(401).json({
-        ok: false, mfaRequired: true,
-        error: 'Enter the 6-digit code from your authenticator app (or a recovery code) to finish signing in. / Apni authenticator app ka 6-digit code likhein.',
-      });
+      try {
+        const issued = await issueMfaOtp(a, 'login');
+        await store.saveNow();
+        await auditAuth('mfa-otp-sent', 'admin', a.id, a.name, issued.sent
+          ? `${roleName} login OTP emailed to ${issued.maskedEmail}`
+          : `${roleName} login OTP resend held by cooldown (${issued.cooldownSeconds}s)`);
+        return res.status(401).json({
+          ok: false, mfaRequired: true, otpSent: issued.sent,
+          maskedEmail: issued.maskedEmail, resendAfterSeconds: issued.cooldownSeconds,
+          error: issued.sent
+            ? `We emailed a 6-digit OTP code to ${issued.maskedEmail} — enter it to finish signing in. / OTP code aap ki email par bhej diya hai — wo code likhein.`
+            : `An OTP code was already emailed to ${issued.maskedEmail} — enter it, or wait ${issued.cooldownSeconds} seconds to resend. / Code pehle hi email ho chuka hai.`,
+        });
+      } catch (err) {
+        /* Email unavailable must not become a silent bypass: the
+           account stays MFA-gated and a recovery code still works. */
+        await auditAuth('mfa-failed', 'admin', a.id, a.name, `${roleName} login OTP could not be emailed (${err && err.code === 'MAIL_NOT_CONFIGURED' ? 'email setup pending' : 'SMTP error'})`);
+        return res.status(401).json({
+          ok: false, mfaRequired: true, otpSent: false,
+          maskedEmail: mfa.maskEmail(a.mfaEmail || a.email),
+          error: 'The OTP email could not be sent right now — enter one of your recovery codes, or try again shortly. / OTP email nahi ja saka — recovery code istemal karein ya thodi dair baad try karein.',
+        });
+      }
     }
-    const verdict = verifyMfaCode(a, mfaCode);
+    const verdict = verifyMfaCode(a, mfaCode, 'login');
     if (!verdict.ok) {
+      store.persist();
       await Promise.all([throttleFailure(req, acctKey, THROTTLE_ACCOUNT),
-        auditAuth('mfa-failed', 'admin', a.id, a.name, `${roleName} login refused — invalid MFA code`)]);
+        auditAuth('mfa-failed', 'admin', a.id, a.name, `${roleName} login refused — invalid or expired email OTP`)]);
       return res.status(401).json({
         ok: false, mfaRequired: true,
-        error: 'That code is not correct or has expired — check your authenticator app and try again. / Code ghalat hai ya expire ho gaya hai — dobara try karein.',
+        maskedEmail: mfa.maskEmail(a.mfaEmail || a.email),
+        error: 'That code is not correct or has expired — check your email and try again, or resend a new code. / Code ghalat hai ya expire ho gaya hai — email check kar ke dobara try karein.',
       });
     }
     if (verdict.recovery) {
@@ -1648,16 +1764,21 @@ app.post('/api/auth/change-password', async (req, res) => {
 });
 
 /* ---------------- Phase 2 security: MFA (DP-B) --------------------
-   Opt-in TOTP two-factor authentication for Super Admin + HOD
-   accounts. Enrolment is per account and self-service only: an
-   admin enrols (or disables) MFA for his OWN account, proving his
-   password first; nobody can enrol or disable MFA for someone else.
-   Enabling MFA signs out every OTHER session of the account (a
-   session opened before MFA existed must not survive it), and so
-   does disabling. Recovery codes are generated at enrolment, shown
-   once, stored only as hashes, and each works exactly once.
-   Demo accounts are never forced into MFA — enrolment is a choice
-   the account owner makes in Settings. */
+   Opt-in email-OTP two-factor authentication for Super Admin + HOD
+   accounts (owner 2026-12-11: no authenticator app, no QR code, no
+   secret key — a 6-digit OTP is emailed to the account's address).
+   Enrolment is per account and self-service only: an admin enrols
+   (or disables) MFA for his OWN account, proving his password
+   first; nobody can enrol or disable MFA for someone else.
+   Enrolment proves control of the mailbox with a test OTP before
+   MFA turns on. Enabling MFA signs out every OTHER session of the
+   account (a session opened before MFA existed must not survive
+   it), and so does disabling. Recovery codes are generated at
+   enrolment, shown once, stored only as hashes, and each works
+   exactly once. Demo accounts are never forced into MFA.
+   When SMTP is not configured the enrolment endpoints answer an
+   honest "email setup pending" (503, emailSetupPending) — existing
+   logins are unaffected. */
 
 function requireMfaAdmin(req, res) {
   if (req.actor.role !== 'admin') {
@@ -1667,24 +1788,36 @@ function requireMfaAdmin(req, res) {
   return req.actor.record;
 }
 
-app.get('/api/auth/mfa/status', (req, res) => {
+app.get('/api/auth/mfa/status', async (req, res) => {
   const a = requireMfaAdmin(req, res); if (!a) return;
+  if (migrateLegacyMfa(a)) {
+    store.persist();
+    await auditAuth('mfa-legacy-disabled', 'admin', a.id, a.name, 'Authenticator-app MFA switched off (email OTP is the MFA method now) — enrol email OTP in Settings');
+  }
   res.json({
     ok: true,
     enabled: a.mfaEnabled === true,
     enrolledAt: a.mfaEnrolledAt || null,
+    email: a.mfaEmail || a.email || '',
+    emailConfigured: mailer.isConfigured(),
+    legacyDisabled: Boolean(a.mfaLegacyDisabledAt) && a.mfaEnabled !== true,
     recoveryCodesRemaining: Array.isArray(a.mfaRecoveryHashes) ? a.mfaRecoveryHashes.length : 0,
   });
 });
 
-/* Step 1 of enrolment: prove the password, receive a fresh secret
-   key as text for manual entry into an authenticator app (owner
-   2026-12-11: no QR code in MFA, OTP only). The secret stays
-   PENDING (10-minute
-   expiry) until a valid code from the authenticator proves the
-   setup — an abandoned setup changes nothing. */
+function emailSetupPending(res) {
+  return res.status(503).json({
+    ok: false, emailSetupPending: true,
+    error: 'Email sending is not set up on the server yet, so the OTP cannot be emailed. / Email setup abhi pending hai — OTP nahi bheja ja sakta. (Owner step: set SMTP_HOST, SMTP_USER and SMTP_PASS in Vercel.)',
+  });
+}
+
+/* Step 1 of enrolment: prove the password, confirm the email
+   address, and receive a test OTP on it. The address stays PENDING
+   until the OTP comes back — an abandoned setup changes nothing. */
 app.post('/api/auth/mfa/setup', async (req, res) => {
   const a = requireMfaAdmin(req, res); if (!a) return;
+  migrateLegacyMfa(a);
   if (a.mfaEnabled === true) {
     return res.status(400).json({ ok: false, error: 'MFA is already enabled for this account — disable it first if you want to set it up again.' });
   }
@@ -1692,55 +1825,97 @@ app.post('/api/auth/mfa/setup', async (req, res) => {
   if (!password || !verifyPassword(password, a.password)) {
     return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
   }
-  a.mfaPendingSecret = mfa.generateSecret();
-  a.mfaPendingExpiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-  store.persist();
-  await store.saveNow();
-  res.json({
-    ok: true,
-    secret: a.mfaPendingSecret,
-    expiresAt: a.mfaPendingExpiresAt,
-  });
+  const email = String((req.body || {}).email || a.email || '').trim().toLowerCase();
+  if (!mfa.isValidEmail(email)) {
+    return res.status(400).json({ ok: false, error: 'Enter a valid email address — the OTP code will be sent there. / Sahi email address likhein — OTP code wahi ayega.' });
+  }
+  if (!mailer.isConfigured()) return emailSetupPending(res);
+  try {
+    const issued = await issueMfaOtp(a, 'enrol', email);
+    a.mfaPendingEmail = email;
+    store.persist();
+    await store.saveNow();
+    await auditAuth('mfa-otp-sent', 'admin', a.id, a.name, `MFA enrolment OTP emailed to ${issued.maskedEmail}`);
+    res.json({
+      ok: true, otpSent: issued.sent, maskedEmail: issued.maskedEmail,
+      resendAfterSeconds: issued.cooldownSeconds,
+      expiresAt: a.mfaOtp ? a.mfaOtp.expiresAt : null,
+    });
+  } catch (err) {
+    if (err && err.code === 'MAIL_NOT_CONFIGURED') return emailSetupPending(res);
+    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA enrolment OTP could not be emailed (SMTP error)');
+    return res.status(502).json({ ok: false, error: 'The OTP email could not be sent — check the email address and try again. / OTP email nahi ja saka — email address check kar ke dobara try karein.' });
+  }
 });
 
-/* Step 2: the authenticator's first code turns MFA on. Recovery
-   codes are returned in THIS response only — never stored in
-   plaintext, never shown again. Other sessions are revoked. */
+/* Step 2: the emailed OTP turns MFA on and fixes the verified
+   address on the account. Recovery codes are returned in THIS
+   response only — never stored in plaintext, never shown again.
+   Other sessions are revoked. */
 app.post('/api/auth/mfa/enable', async (req, res) => {
   const a = requireMfaAdmin(req, res); if (!a) return;
   if (a.mfaEnabled === true) {
     return res.status(400).json({ ok: false, error: 'MFA is already enabled for this account.' });
   }
-  if (!a.mfaPendingSecret || !a.mfaPendingExpiresAt
-    || new Date(a.mfaPendingExpiresAt).getTime() <= Date.now()) {
-    delete a.mfaPendingSecret; delete a.mfaPendingExpiresAt; store.persist();
+  if (!a.mfaPendingEmail || !a.mfaOtp || a.mfaOtp.purpose !== 'enrol') {
     return res.status(400).json({ ok: false, error: 'This MFA setup has expired — start the setup again.' });
   }
-  const counter = mfa.verifyTotp(a.mfaPendingSecret, String((req.body || {}).code || '').trim());
-  if (counter === null) {
-    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA enrolment refused — invalid verification code');
-    return res.status(401).json({ ok: false, error: 'That code is not correct — check your authenticator app and try again. / Code ghalat hai — dobara try karein.' });
+  const verdict = verifyMfaCode(a, String((req.body || {}).code || '').trim(), 'enrol');
+  if (!verdict.ok) {
+    store.persist();
+    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA enrolment refused — invalid or expired email OTP');
+    return res.status(401).json({ ok: false, error: 'That code is not correct or has expired — check your email and try again. / Code ghalat hai ya expire ho gaya hai — email check kar ke dobara try karein.' });
   }
   const recovery = mfa.generateRecoveryCodes();
-  a.mfaSecret = a.mfaPendingSecret;
-  delete a.mfaPendingSecret; delete a.mfaPendingExpiresAt;
+  a.mfaEmail = a.mfaPendingEmail;
+  a.email = a.mfaPendingEmail;
+  delete a.mfaPendingEmail;
+  delete a.mfaLegacyDisabledAt;
   a.mfaEnabled = true;
   a.mfaEnrolledAt = new Date().toISOString();
   a.mfaRecoveryHashes = recovery.hashes;
-  a.mfaLastCounter = counter;
   store.persist();
   await sessions.removeForUser('admin', a.id, req.actor.token);
   await store.saveNow();
   await addAudit({
     type: 'mfa-enrolled', ...auditActor(req),
-    reason: `MFA (authenticator app) enabled for ${a.name} (${a.loginId || a.id}); recovery codes issued; other sessions signed out`,
+    reason: `MFA (email OTP to ${mfa.maskEmail(a.mfaEmail)}) enabled for ${a.name} (${a.loginId || a.id}); recovery codes issued; other sessions signed out`,
   });
   store.persist();
-  res.json({ ok: true, enabled: true, recoveryCodes: recovery.codes });
+  res.json({ ok: true, enabled: true, email: a.mfaEmail, recoveryCodes: recovery.codes });
 });
 
-/* Disabling needs BOTH the password and a current MFA code (TOTP or
-   a recovery code) — a hijacked session alone cannot turn MFA off.
+/* Send an OTP for a sensitive MFA change (disable / new recovery
+   codes). Password proof first, so a hijacked session alone cannot
+   even trigger the email. */
+app.post('/api/auth/mfa/send-code', async (req, res) => {
+  const a = requireMfaAdmin(req, res); if (!a) return;
+  if (a.mfaEnabled !== true) {
+    return res.status(400).json({ ok: false, error: 'MFA is not enabled for this account.' });
+  }
+  const purpose = String((req.body || {}).purpose || '');
+  if (!['disable', 'recovery'].includes(purpose)) {
+    return res.status(400).json({ ok: false, error: 'Unknown MFA code purpose.' });
+  }
+  const { password } = req.body || {};
+  if (!password || !verifyPassword(password, a.password)) {
+    return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
+  }
+  if (!mailer.isConfigured()) return emailSetupPending(res);
+  try {
+    const issued = await issueMfaOtp(a, purpose);
+    await store.saveNow();
+    await auditAuth('mfa-otp-sent', 'admin', a.id, a.name, `MFA ${purpose} OTP emailed to ${issued.maskedEmail}`);
+    res.json({ ok: true, otpSent: issued.sent, maskedEmail: issued.maskedEmail, resendAfterSeconds: issued.cooldownSeconds });
+  } catch (err) {
+    if (err && err.code === 'MAIL_NOT_CONFIGURED') return emailSetupPending(res);
+    await auditAuth('mfa-failed', 'admin', a.id, a.name, `MFA ${purpose} OTP could not be emailed (SMTP error)`);
+    return res.status(502).json({ ok: false, error: 'The OTP email could not be sent — try again shortly, or use a recovery code. / OTP email nahi ja saka — recovery code istemal karein.' });
+  }
+});
+
+/* Disabling needs BOTH the password and an emailed OTP (or a
+   recovery code) — a hijacked session alone cannot turn MFA off.
    Other sessions are revoked, exactly as on enrolment. */
 app.post('/api/auth/mfa/disable', async (req, res) => {
   const a = requireMfaAdmin(req, res); if (!a) return;
@@ -1751,13 +1926,14 @@ app.post('/api/auth/mfa/disable', async (req, res) => {
   if (!password || !verifyPassword(password, a.password)) {
     return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
   }
-  const verdict = verifyMfaCode(a, String(code || '').trim());
+  const verdict = verifyMfaCode(a, String(code || '').trim(), ['disable', 'recovery']);
   if (!verdict.ok) {
-    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA disable refused — invalid MFA code');
+    store.persist();
+    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA disable refused — invalid or expired email OTP');
     return res.status(401).json({ ok: false, error: 'That code is not correct or has expired — MFA stays enabled. / Code ghalat hai — MFA on rahega.' });
   }
-  delete a.mfaSecret; delete a.mfaRecoveryHashes; delete a.mfaLastCounter;
-  delete a.mfaPendingSecret; delete a.mfaPendingExpiresAt;
+  delete a.mfaRecoveryHashes; delete a.mfaOtp; delete a.mfaPendingEmail;
+  delete a.mfaSecret; delete a.mfaPendingSecret; delete a.mfaPendingExpiresAt; delete a.mfaLastCounter;
   a.mfaEnabled = false;
   a.mfaEnrolledAt = null;
   store.persist();
@@ -1765,14 +1941,15 @@ app.post('/api/auth/mfa/disable', async (req, res) => {
   await store.saveNow();
   await addAudit({
     type: 'mfa-disabled', ...auditActor(req),
-    reason: `MFA disabled for ${a.name} (${a.loginId || a.id}) with password + ${verdict.recovery ? 'recovery code' : 'authenticator code'}; other sessions signed out`,
+    reason: `MFA disabled for ${a.name} (${a.loginId || a.id}) with password + ${verdict.recovery ? 'recovery code' : 'email OTP'}; other sessions signed out`,
   });
   store.persist();
   res.json({ ok: true, enabled: false });
 });
 
 /* Fresh recovery codes (the old set stops working immediately).
-   Same proof as disabling: password + a current MFA code. */
+   Same proof as disabling: password + an emailed OTP (or a
+   recovery code from the current set). */
 app.post('/api/auth/mfa/recovery-codes', async (req, res) => {
   const a = requireMfaAdmin(req, res); if (!a) return;
   if (a.mfaEnabled !== true) {
@@ -1782,9 +1959,10 @@ app.post('/api/auth/mfa/recovery-codes', async (req, res) => {
   if (!password || !verifyPassword(password, a.password)) {
     return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
   }
-  const verdict = verifyMfaCode(a, String(code || '').trim());
+  const verdict = verifyMfaCode(a, String(code || '').trim(), ['disable', 'recovery']);
   if (!verdict.ok) {
-    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'Recovery-code regeneration refused — invalid MFA code');
+    store.persist();
+    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'Recovery-code regeneration refused — invalid or expired email OTP');
     return res.status(401).json({ ok: false, error: 'That code is not correct or has expired. / Code ghalat hai — dobara try karein.' });
   }
   const recovery = mfa.generateRecoveryCodes();
@@ -2410,9 +2588,11 @@ app.post('/api/admins', async (req, res) => {
   if (adminByLoginId(loginId)) return res.status(400).json({ ok: false, error: 'An admin with this Login ID already exists' });
   const hodPhone = String(b.phone || '').trim() ? canonicalPkPhone(b.phone) : '';
   if (String(b.phone || '').trim() && !hodPhone) return res.status(400).json({ ok: false, error: PHONE_ERROR });
+  const hodEmail = String(b.email || '').trim().toLowerCase();
+  if (hodEmail && !mfa.isValidEmail(hodEmail)) return res.status(400).json({ ok: false, error: 'Email address does not look valid. / Email address sahi nahi lag raha.' });
   const initialSecret = String(b.password);
   const a = {
-    id: loginId, loginId, name, role: 'hod', department, phone: hodPhone,
+    id: loginId, loginId, name, role: 'hod', department, phone: hodPhone, email: hodEmail,
     password: hashPassword(initialSecret),
     active: true, mustChangePassword: true,
     createdAt: new Date().toISOString(), lastLogin: null,
@@ -2450,6 +2630,11 @@ app.put('/api/admins/:id', async (req, res) => {
     const canon = rawPhone ? canonicalPkPhone(rawPhone) : '';
     if (rawPhone && !canon) return res.status(400).json({ ok: false, error: PHONE_ERROR });
     if (canon !== String(t.phone || '')) { t.phone = canon; changed.push('phone'); }
+  }
+  if (b.email !== undefined) {
+    const email = String(b.email || '').trim().toLowerCase();
+    if (email && !mfa.isValidEmail(email)) return res.status(400).json({ ok: false, error: 'Email address does not look valid. / Email address sahi nahi lag raha.' });
+    if (email !== String(t.email || '')) { t.email = email; changed.push('email'); }
   }
   await addAudit({
     type: 'admin-edit', ...auditActor(req),
@@ -7922,6 +8107,7 @@ app.get('/api/admin/storage', ah(async (req, res) => {
     whatsappAlertsEnabled: settings.whatsappAlertsEnabled === true,
     whatsappConfigured: !!String(settings.whatsappZapclawApiKey || '').trim(),
     mfaEnrolledAdmins: admins.filter((a) => a.mfaEnabled === true).length,
+    emailOtpConfigured: mailer.isConfigured(),
     totalAdmins: admins.filter((a) => a.active !== false).length,
   };
   res.json({
@@ -7985,3 +8171,6 @@ app.throttle = throttle;
 // Exposed for the Phase 8 tests: the WhatsApp sender (its transport
 // can be replaced with a recording fake; no real message is sent).
 app.whatsapp = whatsapp;
+// Exposed for the MFA email-OTP tests: the mailer (its transport can
+// be replaced with a recording fake; no real email is sent).
+app.mailer = mailer;

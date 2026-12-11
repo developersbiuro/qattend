@@ -1020,3 +1020,48 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
 @media print {
   input, select, textarea, .btn, .card { box-shadow: none !important; transform: none !important; }
 }
+
+/* PWA install / offline / update banners (navy+teal theme). Fixed to
+   the bottom so they never shift layout; safe-area aware for phones. */
+.pwa-banner {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  z-index: 1200; display: flex; align-items: center; gap: 12px;
+  width: min(680px, calc(100vw - 24px));
+  background: linear-gradient(135deg, #0a1f44, var(--navy2));
+  color: #eaf2fb; border: 1px solid rgba(23, 163, 152, .55);
+  border-radius: 14px; padding: 12px 14px; font-size: 13.5px;
+  box-shadow: 0 14px 34px rgba(6, 20, 42, .38);
+}
+.pwa-banner span { flex: 1; line-height: 1.45; }
+.pwa-banner .btn { flex: none; }
+.pwa-offline { border-color: rgba(240, 178, 62, .7); }
+@media (max-width: 560px) {
+  .pwa-banner { flex-wrap: wrap; }
+  .pwa-banner span { flex-basis: 100%; }
+}
+
+/* Public /download page (installable app) — navy hero, premium cards. */
+.download-page { min-height: 100vh; background: var(--light); }
+.download-hero {
+  background: linear-gradient(150deg, #0a1f44 0%, var(--navy) 55%, var(--navy2) 100%);
+  color: #eaf2fb; text-align: center; padding: 44px 20px 38px;
+}
+.download-logo { width: min(340px, 82vw); height: auto; }
+.download-hero h1 { color: #ffffff; margin: 18px 0 10px; font-size: clamp(26px, 5vw, 40px); }
+.download-hero p { max-width: 640px; margin: 0 auto 14px; line-height: 1.6; color: #c9dcf2; }
+.download-install-btn {
+  background: linear-gradient(135deg, var(--teal), var(--teal-dark)); color: #fff; border: none;
+  font-size: 18px; font-weight: 800; padding: 15px 34px; border-radius: 14px;
+  margin: 8px 0 6px; box-shadow: 0 12px 28px rgba(23, 163, 152, .45);
+}
+.download-installed { color: #7ee2c8 !important; font-weight: 700; }
+.download-hint { color: var(--gold) !important; }
+.download-login-link a, .download-footer a { color: var(--teal); font-weight: 700; }
+.download-grid {
+  display: grid; gap: 16px; max-width: 1080px; margin: 0 auto;
+  padding: 26px 16px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+}
+.download-card h2 { margin-top: 0; color: var(--navy); font-size: 19px; }
+.download-card-current { outline: 2px solid var(--teal); outline-offset: -2px; }
+.download-footer { text-align: center; padding: 8px 16px 34px; color: var(--muted); font-size: 13.5px; }

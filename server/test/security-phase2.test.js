@@ -1,9 +1,11 @@
 'use strict';
 
 /* Phase 2 security tests (production-readiness programme):
-   - DP-B: opt-in TOTP MFA for Super Admin / HOD (enrol, login step,
-     wrong code, replay refusal, recovery codes single-use, disable,
-     other-session revocation, audit entries, demo not forced).
+   - DP-B: opt-in email-OTP MFA for Super Admin / HOD (enrol by
+     emailed test OTP, login OTP step, wrong code, replay refusal,
+     recovery codes single-use, disable, other-session revocation,
+     audit entries, demo not forced). No authenticator app (owner
+     2026-12-11); mail goes to a recording fake transport.
    - DP-H: staff password policy (8+ with letter+digit) at creation
      and change/reset; students keep 6; existing passwords keep
      working until changed.
@@ -57,19 +59,21 @@ after(() => server.close());
 
 /* ------------------------- MFA primitives ------------------------- */
 
-test('mfa unit: RFC 4226 vectors, window, recovery codes', () => {
-  // RFC 4226 test secret "12345678901234567890" in base32.
-  const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
-  assert.equal(mfa.hotp(secret, 0), '755224');
-  assert.equal(mfa.hotp(secret, 1), '287082');
-  assert.equal(mfa.hotp(secret, 2), '359152');
-  const now = Date.now();
-  const code = mfa.totp(secret, now);
-  assert.equal(mfa.verifyTotp(secret, code, now), Math.floor(now / 30000));
-  assert.equal(mfa.verifyTotp(secret, '000000', now) === null
-    || mfa.totp(secret, now) === '000000', true);
-  assert.equal(mfa.verifyTotp(secret, 'not-a-code', now), null);
-  assert.equal(mfa.verifyTotp(secret, '12345', now), null);
+const sentMail = [];
+function lastOtp() {
+  const mail = sentMail[sentMail.length - 1];
+  assert.ok(mail, 'an OTP email was sent');
+  return mail.text.match(/one-time code is: (\d{6})/)[1];
+}
+
+test('mfa unit: email OTP primitives, masking, recovery codes', () => {
+  const code = mfa.generateOtp();
+  assert.match(code, /^\d{6}$/);
+  const hash = mfa.hashOtp(code);
+  assert.equal(mfa.verifyOtp(code, hash), true);
+  assert.equal(mfa.verifyOtp(code === '000000' ? '111111' : '000000', hash), false);
+  assert.equal(mfa.verifyOtp('not-a-code', hash), false);
+  assert.equal(mfa.maskEmail('developersbiuro@gmail.com'), 'de***@gmail.com');
   const { codes, hashes } = mfa.generateRecoveryCodes();
   assert.equal(codes.length, 8);
   assert.equal(hashes.length, 8);
@@ -78,12 +82,19 @@ test('mfa unit: RFC 4226 vectors, window, recovery codes', () => {
   assert.equal(mfa.matchRecoveryCode(hashes, codes[3]), 3);
   assert.equal(mfa.matchRecoveryCode(hashes, codes[3].replace(/-/g, '').toLowerCase()), 3);
   assert.equal(mfa.matchRecoveryCode(hashes, 'AAAA-BBBB-CCCC'), -1);
+  // Authenticator-app material is gone (owner 2026-12-11).
+  assert.equal(mfa.totp, undefined);
+  assert.equal(mfa.generateSecret, undefined);
 });
 
 /* --------------------------- MFA flow ----------------------------- */
 
 test('mfa flow: enrol → login step → wrong/replay → recovery → disable; demo never forced', async () => {
   await app.throttle._clearForTest();
+  process.env.SMTP_HOST = 'smtp.example.invalid';
+  process.env.SMTP_USER = 'rollsync@example.com';
+  process.env.SMTP_PASS = 'test-only';
+  app.mailer._setTransportForTest(async (mail) => { sentMail.push(mail); return { delivered: true }; });
   // Demo admin signs in with password only — MFA is opt-in.
   const first = await loginAdmin();
   assert.equal(first.status, 200);
@@ -98,24 +109,25 @@ test('mfa flow: enrol → login step → wrong/replay → recovery → disable; 
     { enabled: status0.json.enabled, left: status0.json.recoveryCodesRemaining },
     { enabled: false, left: 0 },
   );
+  assert.equal(status0.json.emailConfigured, true);
 
-  // Setup requires the password.
-  assert.equal((await req('POST', '/api/auth/mfa/setup', { token, body: { password: 'wrong' } })).status, 401);
-  const setup = await req('POST', '/api/auth/mfa/setup', { token, body: { password: 'Admin#123' } });
-  assert.equal(setup.status, 200);
-  assert.ok(setup.json.secret, 'setup returns the text secret key');
-  // Owner 2026-12-11: no QR code in MFA — setup must not return an
-  // otpauth URL (the QR payload) at all; enrolment is key + OTP only.
+  // Setup requires the password + email; the test OTP is emailed.
+  assert.equal((await req('POST', '/api/auth/mfa/setup', { token, body: { password: 'wrong', email: 'owner@example.com' } })).status, 401);
+  const setup = await req('POST', '/api/auth/mfa/setup', { token, body: { password: 'Admin#123', email: 'owner@example.com' } });
+  assert.equal(setup.status, 200, JSON.stringify(setup.json));
+  assert.equal(setup.json.otpSent, true);
+  // Owner 2026-12-11: no QR code, no secret key in MFA at all.
+  assert.equal(setup.json.secret, undefined, 'MFA setup must not return a secret key');
   assert.equal(setup.json.otpauthUrl, undefined, 'MFA setup must not return an otpauth/QR payload');
-  const secret = setup.json.secret;
+  const enrolCode = lastOtp();
 
   // Wrong verification code does not enable MFA.
-  const badEnable = await req('POST', '/api/auth/mfa/enable', { token, body: { code: '000000' } });
-  if (mfa.totp(secret) !== '000000') assert.equal(badEnable.status, 401);
+  const badEnable = await req('POST', '/api/auth/mfa/enable', { token, body: { code: enrolCode === '000000' ? '111111' : '000000' } });
+  assert.equal(badEnable.status, 401);
   assert.equal((await req('GET', '/api/auth/mfa/status', { token })).json.enabled, false);
 
-  // Correct code enables; recovery codes shown once.
-  const enable = await req('POST', '/api/auth/mfa/enable', { token, body: { code: mfa.totp(secret) } });
+  // Correct emailed code enables; recovery codes shown once.
+  const enable = await req('POST', '/api/auth/mfa/enable', { token, body: { code: enrolCode } });
   assert.equal(enable.status, 200, JSON.stringify(enable.json));
   assert.equal(enable.json.recoveryCodes.length, 8);
   const recoveryCodes = enable.json.recoveryCodes;
@@ -127,34 +139,32 @@ test('mfa flow: enrol → login step → wrong/replay → recovery → disable; 
   assert.equal((await req('GET', '/api/bootstrap', { token: second.json.token })).status, 401);
   assert.equal((await req('GET', '/api/bootstrap', { token })).status, 200);
 
-  // No MFA secret material leaks through admin listings / bootstrap.
+  // No MFA OTP material leaks through admin listings / bootstrap.
   const admins = await req('GET', '/api/admins', { token });
-  assert.ok(!JSON.stringify(admins.json).includes(secret), 'admins list leaks MFA secret');
-  assert.ok(!JSON.stringify(admins.json).includes('mfaSecret'));
+  assert.ok(!JSON.stringify(admins.json).includes(enrolCode), 'admins list leaks MFA OTP');
+  assert.ok(!JSON.stringify(admins.json).includes('mfaOtp'));
   assert.ok(!JSON.stringify(admins.json).includes('scrypt$'));
   assert.equal(admins.json.admins[0].mfaEnabled, true);
 
-  // Password alone no longer opens the account.
+  // Password alone: server emails the login OTP, answers mfaRequired.
   const noCode = await loginAdmin();
   assert.equal(noCode.status, 401);
   assert.equal(noCode.json.mfaRequired, true);
+  assert.equal(noCode.json.otpSent, true);
+  assert.equal(noCode.json.maskedEmail, 'ow***@example.com');
   assert.ok(!noCode.json.token);
+  const loginCode = lastOtp();
 
   // Wrong code refused (and throttled like a wrong password).
-  const wrongCode = mfa.totp(secret, Date.now() + 10 * 60000) === mfa.totp(secret)
-    ? '111111' : mfa.totp(secret, Date.now() + 10 * 60000);
-  const wrong = await loginAdmin({ mfaCode: wrongCode });
+  const wrong = await loginAdmin({ mfaCode: loginCode === '000000' ? '111111' : '000000' });
   assert.equal(wrong.status, 401);
   assert.equal(wrong.json.mfaRequired, true);
 
-  // Replay: the enrolment code itself cannot be reused.
-  const replay = await loginAdmin({ mfaCode: mfa.totp(secret) });
-  assert.equal(replay.status, 401, 'same TOTP code must not work twice');
-
-  // Next-step code (inside the ±1 window, fresh counter) signs in.
-  const okLogin = await loginAdmin({ mfaCode: mfa.totp(secret, Date.now() + 30000) });
+  // Correct code signs in; replay of the same code is refused.
+  const okLogin = await loginAdmin({ mfaCode: loginCode });
   assert.equal(okLogin.status, 200, JSON.stringify(okLogin.json));
   assert.ok(okLogin.json.token);
+  assert.equal((await loginAdmin({ mfaCode: loginCode })).status, 401, 'same OTP must not work twice');
 
   // Recovery code signs in once — and only once.
   const recLogin = await loginAdmin({ mfaCode: recoveryCodes[0] });
@@ -163,14 +173,18 @@ test('mfa flow: enrol → login step → wrong/replay → recovery → disable; 
   assert.equal(recReuse.status, 401, 'recovery code must be single-use');
   assert.equal((await req('GET', '/api/auth/mfa/status', { token })).json.recoveryCodesRemaining, 7);
 
-  // Disable needs password AND a valid code.
+  // Disable needs password AND a valid code (emailed OTP or recovery).
+  const sendDisable = await req('POST', '/api/auth/mfa/send-code', {
+    token, body: { password: 'Admin#123', purpose: 'disable' },
+  });
+  assert.equal(sendDisable.status, 200, JSON.stringify(sendDisable.json));
+  const disableCode = lastOtp();
   assert.equal((await req('POST', '/api/auth/mfa/disable', {
-    token, body: { password: 'Admin#123', code: wrongCode },
+    token, body: { password: 'Admin#123', code: disableCode === '000000' ? '111111' : '000000' },
   })).status, 401);
   assert.equal((await req('GET', '/api/auth/mfa/status', { token })).json.enabled, true);
-  // A recovery code also satisfies the disable proof.
   const disable = await req('POST', '/api/auth/mfa/disable', {
-    token, body: { password: 'Admin#123', code: recoveryCodes[1] },
+    token, body: { password: 'Admin#123', code: disableCode },
   });
   assert.equal(disable.status, 200, JSON.stringify(disable.json));
   assert.equal((await req('GET', '/api/auth/mfa/status', { token })).json.enabled, false);
@@ -179,10 +193,11 @@ test('mfa flow: enrol → login step → wrong/replay → recovery → disable; 
   assert.equal((await loginAdmin()).status, 200);
   const audit = await req('GET', '/api/audit?limit=200', { token });
   const types = audit.json.audit.map((e) => e.type);
-  for (const t of ['mfa-enrolled', 'mfa-failed', 'mfa-recovery-used', 'mfa-disabled']) {
+  for (const t of ['mfa-enrolled', 'mfa-otp-sent', 'mfa-failed', 'mfa-recovery-used', 'mfa-disabled']) {
     assert.ok(types.includes(t), `audit missing ${t}`);
   }
-  assert.ok(!JSON.stringify(audit.json).includes(secret), 'audit leaks MFA secret');
+  assert.ok(!JSON.stringify(audit.json).includes(enrolCode), 'audit leaks MFA OTP');
+  assert.ok(!JSON.stringify(audit.json).includes(loginCode), 'audit leaks MFA OTP');
 });
 
 test('mfa: teacher/student cannot use MFA endpoints', async () => {

@@ -31,14 +31,18 @@ export default function Login({ onLogin, notice }) {
   const [reqBusy, setReqBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   /* Phase 2 security (DP-B): when the admin account has MFA enabled,
-     the server answers the password step with mfaRequired and the
-     form switches to the authenticator-code step. */
+     the server emails a 6-digit OTP and answers the password step
+     with mfaRequired (+ the masked email); the form switches to the
+     email-OTP step. No authenticator app (owner 2026-12-11). */
   const [mfaNeeded, setMfaNeeded] = useState(false);
   const [mfaCode, setMfaCode] = useState('');
+  const [mfaMaskedEmail, setMfaMaskedEmail] = useState('');
+  const [mfaResendBusy, setMfaResendBusy] = useState(false);
 
   function switchView(v) {
     setMfaNeeded(false);
     setMfaCode('');
+    setMfaMaskedEmail('');
     setView(v);
     setError('');
     setDone('');
@@ -62,6 +66,21 @@ export default function Login({ onLogin, notice }) {
     } finally {
       setReqBusy(false);
     }
+  }
+
+  /* Resend the login OTP: a password-only submit asks the server for
+     a fresh code (its 60-second cooldown answers honestly if the
+     previous code was just sent). */
+  async function resendMfaOtp() {
+    setError(''); setDone(''); setMfaResendBusy(true);
+    try {
+      await api.post('/api/auth/admin-login', { adminId: teacherId, password });
+    } catch (err) {
+      if (err.data && err.data.mfaRequired) {
+        if (err.data.maskedEmail) setMfaMaskedEmail(err.data.maskedEmail);
+        setDone(err.message);
+      } else setError(err.message);
+    } finally { setMfaResendBusy(false); }
   }
 
   async function submit(e) {
@@ -89,6 +108,7 @@ export default function Login({ onLogin, notice }) {
           if (err.data && err.data.mfaRequired) {
             setMfaNeeded(true);
             setMfaCode('');
+            if (err.data.maskedEmail) setMfaMaskedEmail(err.data.maskedEmail);
             if (!mfaNeeded) setError('');
             else setError(err.message);
             return;
@@ -214,9 +234,12 @@ export default function Login({ onLogin, notice }) {
             </div>
             {mode === 'admin' && mfaNeeded && (
               <>
-                <label>Authenticator Code (MFA)</label>
-                <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="6-digit code, or a recovery code" inputMode="numeric" autoComplete="one-time-code" required autoFocus />
-                <p className="muted">This account has two-factor authentication on. Enter the 6-digit code from your authenticator app — or one of your recovery codes if the phone is not with you. / Apni authenticator app ka 6-digit code likhein.</p>
+                <label>Email OTP Code (MFA)</label>
+                <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="6-digit OTP code, or a recovery code" inputMode="numeric" autoComplete="one-time-code" required autoFocus />
+                <p className="muted">OTP aap ki email{mfaMaskedEmail ? <> (<b>{mfaMaskedEmail}</b>)</> : ''} par bheja gaya hai — wo 6-digit code likhein. Code 10 minute me expire ho jata hai. Email na mile to recovery code bhi chalega.</p>
+                <button type="button" className="btn ghost sm" onClick={resendMfaOtp} disabled={mfaResendBusy}>
+                  {mfaResendBusy ? 'Bhej raha hai…' : 'OTP dobara bhejein (Resend)'}
+                </button>
               </>
             )}
             {mode === 'admin' && <p className="muted">The Super Admin and HOD accounts sign in here — full control over the whole college: all departments, teachers and reports.</p>}

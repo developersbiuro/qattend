@@ -176,8 +176,8 @@ async function apiCall(baseUrl, p, { token, method = 'GET', body } = {}) {
    not "Not Marked" are real attendance records. */
 async function snapshotFromApi(baseUrl, adminId, password, mfaCode) {
   /* Phase 2 security (DP-B): if the backup admin account has MFA
-     enabled, the caller passes a current authenticator code (the CLI
-     derives it from ROLLSYNC_ADMIN_TOTP_SECRET when configured). */
+     (email OTP) enabled, the caller passes a current OTP/recovery
+     code via ROLLSYNC_ADMIN_MFA_CODE for a manual run. */
   const login = await apiCall(baseUrl, '/api/auth/admin-login', {
     method: 'POST',
     body: { adminId, password, ...(mfaCode ? { mfaCode } : {}) },

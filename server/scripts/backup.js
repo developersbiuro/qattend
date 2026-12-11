@@ -36,12 +36,13 @@
  * lists), never logged, never committed. Without it, backups keep
  * working unencrypted exactly as before.
  *
- * MFA (DP-B): if the backup admin account has MFA enabled, set
- * ROLLSYNC_ADMIN_TOTP_SECRET (the account's base32 secret) in the
- * job environment and the tool presents a fresh code at login;
- * ROLLSYNC_ADMIN_MFA_CODE (a one-off code) also works for a manual
- * run. Without either, an MFA-enabled account's API backup fails
- * loudly and the failure alert fires — it never silently skips.
+ * MFA (DP-B): MFA is email OTP now — there is no standing secret a
+ * job could present. If the backup admin account has MFA enabled,
+ * set ROLLSYNC_ADMIN_MFA_CODE to a current emailed OTP (or a
+ * recovery code) for a manual run. Without it, an MFA-enabled
+ * account's API backup fails loudly and the failure alert fires —
+ * it never silently skips. (Scheduled jobs should use a dedicated
+ * backup account without MFA, or direct MONGO_URI mode.)
  *
  * Note: when this runs outside a network namespace with direct egress
  * (the ops sandbox), Node's fetch needs NODE_USE_ENV_PROXY=1 to honour
@@ -52,13 +53,10 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const lib = require('./backup-lib');
-const mfa = require('../src/mfa');
 
 /* A current MFA code for the backup admin login, when configured. */
 function adminMfaCode() {
-  if (process.env.ROLLSYNC_ADMIN_MFA_CODE) return process.env.ROLLSYNC_ADMIN_MFA_CODE;
-  if (process.env.ROLLSYNC_ADMIN_TOTP_SECRET) return mfa.totp(process.env.ROLLSYNC_ADMIN_TOTP_SECRET);
-  return undefined;
+  return process.env.ROLLSYNC_ADMIN_MFA_CODE || undefined;
 }
 
 function arg(name, fallback) {

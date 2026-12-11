@@ -1,108 +1,63 @@
 'use strict';
 
-/* TOTP multi-factor authentication (Phase 2 security, DP-B) —
-   RFC 4226 (HOTP) / RFC 6238 (TOTP), implemented on Node's built-in
-   crypto only (no extra dependency, same rule as passwords.js).
+/* Email-OTP multi-factor authentication (Phase 2 security, DP-B;
+   owner 2026-12-11: "authenticator app wala chakkar khatam kr do" —
+   no authenticator app, no QR code, no secret key; the second
+   factor is a plain 6-digit OTP emailed to the account's address).
 
-   - Secrets are 20 random bytes, base32-encoded (the format every
-     authenticator app — Google Authenticator, Microsoft
-     Authenticator, Authy — accepts via the otpauth:// QR URL or by
-     manual entry).
-   - Codes are 6 digits, 30-second step, HMAC-SHA1 (the interoperable
-     default). Verification accepts the previous, current and next
-     step (±30 s clock skew) and reports WHICH counter matched so the
-     caller can refuse a replay of the same code inside its window.
-   - Recovery codes are single-use fallbacks for a lost phone:
+   - OTPs are 6 digits from crypto.randomInt, valid 10 minutes,
+     single-use, with a per-code attempt limit enforced by the
+     caller. Only a scrypt hash is stored (passwords.js format) —
+     a leaked database cannot be brute-forced for a live code
+     inside its 10-minute window.
+   - Recovery codes are single-use fallbacks for a lost mailbox:
      8 codes of 12 hex characters (48 bits each), shown to the owner
      exactly once at enrolment; only SHA-256 hashes are stored (the
      codes themselves are high-entropy random, so a fast hash is the
-     right storage — unlike human passwords, which stay scrypt). */
+     right storage — unlike human passwords, which stay scrypt).
+
+   The old TOTP implementation is gone. Accounts enrolled under it
+   are migrated by the caller (index.js): TOTP is switched off and
+   the owner is prompted to enrol email OTP — login is never blocked
+   by the migration. */
 
 const crypto = require('crypto');
+const { hashPassword, verifyPassword } = require('./passwords');
 
-const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 
-function base32Encode(buf) {
-  let bits = 0;
-  let value = 0;
-  let out = '';
-  for (const byte of buf) {
-    value = (value << 8) | byte;
-    bits += 8;
-    while (bits >= 5) {
-      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
-      bits -= 5;
-    }
-  }
-  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
-  return out;
+function generateOtp() {
+  return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
 }
 
-function base32Decode(str) {
-  const clean = String(str || '').toUpperCase().replace(/[\s=-]/g, '');
-  let bits = 0;
-  let value = 0;
-  const bytes = [];
-  for (const ch of clean) {
-    const idx = BASE32_ALPHABET.indexOf(ch);
-    if (idx === -1) return null;
-    value = (value << 5) | idx;
-    bits += 5;
-    if (bits >= 8) {
-      bytes.push((value >>> (bits - 8)) & 255);
-      bits -= 8;
-    }
-  }
-  return Buffer.from(bytes);
+function hashOtp(code) {
+  return hashPassword(String(code || '').trim());
 }
 
-function generateSecret() {
-  return base32Encode(crypto.randomBytes(20));
+/* Constant-shape check: a malformed code is simply no match. */
+function verifyOtp(code, storedHash) {
+  const presented = String(code || '').trim();
+  if (!/^\d{6}$/.test(presented) || !storedHash) return false;
+  return verifyPassword(presented, storedHash);
 }
 
-const STEP_MS = 30000;
-
-function hotp(secretBase32, counter) {
-  const key = base32Decode(secretBase32);
-  if (!key || key.length === 0) return null;
-  const msg = Buffer.alloc(8);
-  msg.writeBigUInt64BE(BigInt(counter));
-  const digest = crypto.createHmac('sha1', key).update(msg).digest();
-  const offset = digest[digest.length - 1] & 0x0f;
-  const binary = ((digest[offset] & 0x7f) << 24)
-    | ((digest[offset + 1] & 0xff) << 16)
-    | ((digest[offset + 2] & 0xff) << 8)
-    | (digest[offset + 3] & 0xff);
-  return String(binary % 1000000).padStart(6, '0');
+/* "developersbiuro@gmail.com" → "de***@gmail.com" — enough for the
+   owner to recognise his mailbox on the login screen, not enough
+   for a stranger who guessed the password to learn the address. */
+function maskEmail(email) {
+  const e = String(email || '').trim();
+  const at = e.indexOf('@');
+  if (at <= 0) return '';
+  const local = e.slice(0, at);
+  const shown = local.slice(0, Math.min(2, local.length));
+  return `${shown}***@${e.slice(at + 1)}`;
 }
 
-function totp(secretBase32, atMs = Date.now()) {
-  return hotp(secretBase32, Math.floor(atMs / STEP_MS));
-}
-
-/* Verify a presented code. Returns the matched counter (so the caller
-   can store it and refuse the same code twice), or null. Comparison
-   is constant-time; a malformed code is simply no match. */
-function verifyTotp(secretBase32, code, atMs = Date.now()) {
-  const presented = String(code || '').replace(/\s/g, '');
-  if (!/^\d{6}$/.test(presented)) return null;
-  const counter = Math.floor(atMs / STEP_MS);
-  for (const delta of [0, -1, 1]) {
-    const expected = hotp(secretBase32, counter + delta);
-    if (expected
-      && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(presented))) {
-      return counter + delta;
-    }
-  }
-  return null;
-}
-
-function otpauthUrl({ secret, account, issuer = 'RollSync' }) {
-  const label = encodeURIComponent(`${issuer}:${account}`);
-  const params = new URLSearchParams({
-    secret, issuer, algorithm: 'SHA1', digits: '6', period: '30',
-  });
-  return `otpauth://totp/${label}?${params.toString()}`;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function isValidEmail(email) {
+  return EMAIL_RE.test(String(email || '').trim());
 }
 
 /* ------------------------- recovery codes ------------------------- */
@@ -144,8 +99,9 @@ function matchRecoveryCode(hashes, code) {
 }
 
 module.exports = {
-  base32Encode, base32Decode, generateSecret,
-  hotp, totp, verifyTotp, otpauthUrl,
+  OTP_TTL_MS, OTP_MAX_ATTEMPTS, OTP_RESEND_COOLDOWN_MS,
+  generateOtp, hashOtp, verifyOtp,
+  maskEmail, isValidEmail,
   RECOVERY_CODE_COUNT, generateRecoveryCodes, matchRecoveryCode,
   hashRecoveryCode, normalizeRecoveryCode,
 };

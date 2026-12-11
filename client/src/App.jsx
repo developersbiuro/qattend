@@ -1,6 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { api } from './api.js';
 import Login from './components/Login.jsx';
+import InstallPrompt from './components/InstallPrompt.jsx';
+import DownloadPage from './components/DownloadPage.jsx';
 /* Perf: portals are code-split — the login/first paint no longer
    downloads and parses every section of every portal (the single
    bundle was ~477 KB gzipped). Each portal chunk loads on first
@@ -72,6 +74,12 @@ const NAV = {
 const initials = (name) => String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
 
 export default function App() {
+  /* Public app-download page: rollsync.malac.pp.ua/download — no
+     login required, works on direct load/refresh (SPA fallback). */
+  if (window.location.pathname.replace(/\/+$/, '') === '/download') {
+    return (<><InstallPrompt /><DownloadPage /></>);
+  }
+
   const [session, setSession] = useState(() => {
     try {
       const s = JSON.parse(localStorage.getItem(KEY)) || null;
@@ -201,7 +209,7 @@ export default function App() {
     setSession(null);
   }
 
-  if (!session) return <Login onLogin={onLogin} notice={loginNotice} />;
+  if (!session) return (<><InstallPrompt /><Login onLogin={onLogin} notice={loginNotice} /></>);
 
   const who = session.type === 'teacher' ? session.teacher : session.type === 'admin' ? session.admin : session.student;
   /* Phase 8 (Part 2): an HOD signs in through the same admin session;
@@ -244,6 +252,7 @@ export default function App() {
 
   return (
     <div className="shell">
+      <InstallPrompt />
       {drawer && <div className="drawer-overlay no-print" onClick={() => setDrawer(false)} />}
       <aside className={`sidebar no-print ${drawer ? 'open' : ''}`}>
         <div className="side-head">

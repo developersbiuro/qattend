@@ -1,0 +1,128 @@
+import React, { useEffect, useState } from 'react';
+import { ROLLSYNC_LOGO_LIGHT } from '../assets/rollsyncLogoLight.js';
+
+/* Public app download page — rollsync.malac.pp.ua/download
+   No login required. One big Install button where the browser
+   supports the install prompt (Android + Windows Chrome/Edge);
+   clear step-by-step instructions for every platform, including
+   iPhone Safari which has no prompt API. Same account, same live
+   data as the website — the installed app IS RollSync. */
+
+const isStandalone = () =>
+  window.matchMedia('(display-mode: standalone)').matches ||
+  window.navigator.standalone === true;
+
+function detectPlatform() {
+  const ua = window.navigator.userAgent;
+  if (/iphone|ipad|ipod/i.test(ua) ||
+      (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1)) return 'ios';
+  if (/android/i.test(ua)) return 'android';
+  return 'desktop';
+}
+
+export default function DownloadPage() {
+  const [promptEvent, setPromptEvent] = useState(() => window.__rollsyncInstallPrompt || null);
+  const [installed, setInstalled] = useState(isStandalone);
+  const [platform] = useState(detectPlatform);
+
+  useEffect(() => {
+    document.title = 'Download RollSync App — Desktop + Mobile';
+    const onAvailable = () => setPromptEvent(window.__rollsyncInstallPrompt || null);
+    const onInstalled = () => { setInstalled(true); setPromptEvent(null); };
+    window.addEventListener('rollsync-install-available', onAvailable);
+    window.addEventListener('rollsync-installed', onInstalled);
+    return () => {
+      window.removeEventListener('rollsync-install-available', onAvailable);
+      window.removeEventListener('rollsync-installed', onInstalled);
+      document.title = 'RollSync — Smart Attendance System';
+    };
+  }, []);
+
+  async function install() {
+    if (!promptEvent) return;
+    promptEvent.prompt();
+    const choice = await promptEvent.userChoice.catch(() => null);
+    window.__rollsyncInstallPrompt = null;
+    setPromptEvent(null);
+    if (choice && choice.outcome === 'accepted') setInstalled(true);
+  }
+
+  return (
+    <div className="download-page">
+      <header className="download-hero">
+        <img className="download-logo" src={ROLLSYNC_LOGO_LIGHT} alt="RollSync — Smart Attendance System" />
+        <h1>RollSync App Download karen</h1>
+        <p>
+          Desktop aur mobile dono ke liye ek hi app — wahi account, wahi live data.
+          Teacher camera se QR scan bhi app me kar sakta hai. Koi alag file download nahi,
+          browser se seedha install hoti hai, bilkul free.
+        </p>
+        {installed ? (
+          <p className="download-installed">✓ App install ho chuki hai — home screen / desktop se RollSync kholen.</p>
+        ) : promptEvent ? (
+          <button type="button" className="btn download-install-btn" onClick={install}>
+            ⬇ Install RollSync App
+          </button>
+        ) : (
+          <p className="download-hint">
+            {platform === 'ios'
+              ? 'iPhone/iPad par neeche diye gaye 3 steps se install karen (Apple khud prompt nahi deta).'
+              : 'Agar Install button nazar na aye to neeche apne device ke steps follow karen — browser menu me "Install app" / "Add to Home Screen" milega.'}
+          </p>
+        )}
+        <p className="download-login-link">
+          Pehle se account hai? <a href="/">Login karen →</a>
+        </p>
+      </header>
+
+      <main className="download-grid">
+        <section className={`card download-card ${platform === 'desktop' ? 'download-card-current' : ''}`}>
+          <h2>🖥 Windows Desktop (Chrome / Edge)</h2>
+          <ol className="help-steps">
+            <li>Chrome ya Edge me <strong>rollsync.malac.pp.ua/download</strong> kholen.</li>
+            <li>Upar wala <strong>Install RollSync App</strong> button dabayen — ya address bar ke right side install icon (⊕ / monitor wala) dabayen.</li>
+            <li><strong>Install</strong> confirm karen.</li>
+            <li>App alag window me khul jayegi; Desktop, Start menu aur taskbar par pin bhi kar sakte hain.</li>
+          </ol>
+        </section>
+
+        <section className={`card download-card ${platform === 'android' ? 'download-card-current' : ''}`}>
+          <h2>📱 Android (Chrome)</h2>
+          <ol className="help-steps">
+            <li>Chrome me <strong>rollsync.malac.pp.ua/download</strong> kholen.</li>
+            <li><strong>Install RollSync App</strong> button dabayen, phir <strong>Install</strong> confirm karen.</li>
+            <li>Button na aye to Chrome menu (⋮) → <strong>Install app</strong> / <strong>Add to Home Screen</strong> chunen.</li>
+            <li>RollSync ka icon home screen par aa jayega — tap karen aur login karen.</li>
+          </ol>
+        </section>
+
+        <section className={`card download-card ${platform === 'ios' ? 'download-card-current' : ''}`}>
+          <h2>🍎 iPhone / iPad (Safari)</h2>
+          <ol className="help-steps">
+            <li>Safari me <strong>rollsync.malac.pp.ua/download</strong> kholen.</li>
+            <li>Neeche wala <strong>Share</strong> button dabayen (square + upar arrow).</li>
+            <li>List me <strong>“Add to Home Screen”</strong> chunen.</li>
+            <li><strong>Add</strong> dabayen — RollSync ka icon home screen par aa jayega.</li>
+          </ol>
+        </section>
+
+        <section className="card download-card">
+          <h2>System Requirements</h2>
+          <ul className="help-steps">
+            <li><strong>Desktop:</strong> Windows 10/11, Chrome ya Edge browser.</li>
+            <li><strong>Android:</strong> Android 8 ya naya, Chrome browser.</li>
+            <li><strong>iPhone/iPad:</strong> iOS 14 ya naya, Safari browser.</li>
+            <li><strong>Internet:</strong> lazmi hai — attendance aur data live server se aata hai, offline attendance save nahi hoti.</li>
+            <li><strong>Camera:</strong> QR scan ke liye teacher ke device me camera + permission chahiye.</li>
+            <li>App ki size bohat chhoti hai (chand MB) aur naya version khud update ho jata hai.</li>
+          </ul>
+        </section>
+      </main>
+
+      <footer className="download-footer">
+        <p>RollSync — Smart Attendance System • Govt. Graduate College Samanabad, Faisalabad</p>
+        <p><a href="/">rollsync.malac.pp.ua</a> par wapas jayen aur apne account se login karen.</p>
+      </footer>
+    </div>
+  );
+}

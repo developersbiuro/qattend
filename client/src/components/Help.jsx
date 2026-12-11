@@ -214,7 +214,7 @@ export const GUIDES = {
       'WhatsApp alerts: pehle ZapClaw me dono templates approve karwayen, phir API key daal kar toggle ON karen.',
       'Demo Dataset card se college timetable wala demo data load/remove hota hai — removal sirf demo records delete karta hai.',
       'Lectures rozana background me bhi generate hote hain (daily maintenance); timetable screen kholne par bhi khud top-up ho jata hai — dono tareeqay duplicate lecture nahi banate.',
-      'MFA (Two-Factor): Settings ke MFA card se ON karen — secret key text me milegi, authenticator app me "Enter a setup key" se likhein (QR code nahi hai), phir app ka 6-digit OTP code de kar confirm karen. Recovery codes sambhal kar rakhen.',
+      'MFA (Two-Factor): Settings ke MFA card se ON karen — apni email likhein, OTP code aap ki email par ayega, wo 6-digit code de kar confirm karen. Koi authenticator app nahi chahiye. Har login par password ke baad OTP email par ayega. Recovery codes sambhal kar rakhen.',
     ],
     notes: ['Policy change audit log me likha jata hai.', 'Demo data remove karne se asal records ko kuch nahi hota.'],
   },
@@ -301,6 +301,22 @@ export const GUIDES = {
       'Subject missing ho ya teacher assign na ho to apne teacher/HOD ko batayen.',
     ],
     notes: ['Attendance har subject ki My Attendance me alag dikhti hai.', 'Schedule My Timetable me hai.'],
+  },
+  install: {
+    title: 'RollSync App Install Guide (Desktop + Mobile)',
+    about: 'RollSync website hi app ban jati hai — install karne par desktop par window aur mobile par home-screen icon milta hai. Wahi account, wahi live data; camera se QR scan bhi app me chalta hai.',
+    steps: [
+      'Sab se asaan: rollsync.malac.pp.ua/download kholen — wahan bara Install button aur har device ke steps hain, login ki zaroorat nahi.',
+      'Desktop (Windows, Chrome/Edge): site kholen, neeche "Install App" banner par click karen — ya address bar ke right side install icon dabayen. App alag window me khulegi, taskbar/Start me bhi mil jayegi.',
+      'Android (Chrome): "Install App" banner dabayen, phir Install confirm karen. Icon home screen par aa jayega.',
+      'iPhone/iPad (Safari): Share button dabayen → "Add to Home Screen" → Add. Apple khud prompt nahi deta, is liye ye steps khud karne hote hain.',
+      'Install ke baad login wahi purana hai — Admin, HOD, Teacher, Student sab ke account waisay hi chalte hain.',
+      'Naya version aye to app khud "Naya version tayyar hai — Refresh karen" bata degi; purani app par atakne ka khatra nahi.',
+    ],
+    notes: [
+      'Attendance aur data ke liye internet lazmi hai — offline attendance save nahi hoti, app saaf bata degi ke internet nahi hai.',
+      'Banner band kar den to 7 din tak dobara nahi ayega; browser menu se kabhi bhi install kar sakte hain.',
+    ],
   },
   account: {
     title: 'My Account Guide',
