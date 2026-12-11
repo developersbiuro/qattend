@@ -1231,7 +1231,7 @@ function SystemHealthCard() {
       {err && <div className="error">{err}</div>}
       {!info && !err && <p className="muted">Loading…</p>}
       {info && (
-        <table><tbody>
+        <div className="tbl-wrap"><table><tbody>
           <tr><td style={{ width: 220 }}><b>Database mode</b></td><td>{String(info.mode ?? info.dbMode ?? info.storageMode ?? '—')}</td></tr>
           <tr><td><b>Legacy storage</b></td><td>{info.legacy ? 'Yes — reading the legacy document arrays' : 'No'}</td></tr>
           <tr><td><b>Demo reset</b></td><td>{info.demoReset ? 'Enabled' : 'Disabled'}</td></tr>
@@ -1265,6 +1265,23 @@ function SystemHealthCard() {
               ))}
             </td></tr>
           )}
+          {/* Phase 6 (production readiness): go-live checks, read-only.
+              The server returns booleans/counts only — no secret values. */}
+          {info.readiness && (() => {
+            const r = info.readiness;
+            return (<>
+              <tr><td><b>Daily cron secret (CRON_SECRET)</b></td><td>{r.cronSecretConfigured ? '✅ Configured — daily lecture generation can run' : '⚠️ Not configured — set CRON_SECRET in Vercel env (generation-on-read still works)'}</td></tr>
+              <tr><td><b>Backup encryption</b></td><td>{r.lastBackupEncrypted ? '🔒 Last backup was encrypted' : '⚠️ Last backup not encrypted — set the backup passphrase in the backup job'}</td></tr>
+              <tr><td><b>Demo accounts</b></td><td>{r.demoAccountsPresent
+                ? `⚠️ Present (Super Admin demo: ${r.demoAccounts.superAdmin ? 'yes' : 'no'}, demo teachers: ${r.demoAccounts.teachers}, demo student: ${r.demoAccounts.students}) — remove/rotate after teacher testing ends`
+                : '✅ None detected'}</td></tr>
+              <tr><td><b>Timetable</b></td><td>{r.timetablePublished} published • {r.timetableDraft} draft</td></tr>
+              <tr><td><b>Offerings / Teaching assignments</b></td><td>{r.offerings} / {r.teachingAssignments}</td></tr>
+              <tr><td><b>WhatsApp alerts</b></td><td>{r.whatsappAlertsEnabled ? 'Enabled' : 'Off'} • {r.whatsappConfigured ? 'API key saved' : 'no API key saved'} (activation needs owner approval + templates)</td></tr>
+              <tr><td><b>MFA (Admin/HOD)</b></td><td>{r.mfaEnrolledAdmins} of {r.totalAdmins} enrolled</td></tr>
+              <tr><td><b>Demo reset endpoint</b></td><td>{r.demoReset ? '⚠️ Enabled (demo mode)' : '✅ Disabled in production'}</td></tr>
+            </>);
+          })()}
           {countsRows(info.documentCounts || info.document).map(([k, v]) => (
             <tr key={`doc-${k}`}><td><b>Document — {k}</b></td><td>{v}</td></tr>
           ))}
@@ -1273,7 +1290,7 @@ function SystemHealthCard() {
           ))}
           {info.documentCount != null && <tr><td><b>Document records</b></td><td>{info.documentCount}</td></tr>}
           {info.collectionCount != null && <tr><td><b>Collection records</b></td><td>{info.collectionCount}</td></tr>}
-        </tbody></table>
+        </tbody></table></div>
       )}
       <div style={{ marginTop: 10 }}>
         <button className="btn small ghost" onClick={load} disabled={busy}>{busy ? 'Refreshing…' : '↻ Refresh'}</button>

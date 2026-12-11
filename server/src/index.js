@@ -7890,10 +7890,44 @@ for (const action of ['deactivate', 'reactivate']) {
 app.get('/api/admin/storage', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const collections = await records.counts();
+  /* Phase 6 (production readiness): read-only go-live checks for the
+     System Health card. Booleans/counts only — secret VALUES are
+     never returned. The backup passphrase lives in the backup job's
+     environment (not necessarily this API process), so the honest
+     proof of encryption is the last reported backup's encrypted
+     flag; the env flag here only says whether this process can see
+     one. Demo-account detection names the seeded demo identities so
+     the warning disappears by itself once they are removed/rotated
+     after teacher testing (owner decision, BUG-01). */
+  const tt = timetableList().filter((e) => e.active !== false);
+  const admins = db().admins || [];
+  const settings = db().settings || {};
+  const demoAccounts = {
+    superAdmin: admins.some((a) => (a.loginId || a.id) === 'admin' && a.active !== false),
+    teachers: (db().teachers || []).filter((t) => ['T-101', 'T-102'].includes(t.teacherId) && t.active !== false).length,
+    students: (db().students || []).filter((s) => String(s.collegeRoll) === '232838' && s.active !== false).length,
+  };
+  const readiness = {
+    cronSecretConfigured: !!String(process.env.CRON_SECRET || '').trim(),
+    backupPassphraseVisibleToApi: !!String(process.env.ROLLSYNC_BACKUP_PASSPHRASE || '').trim(),
+    lastBackupEncrypted: !!(db().backupStatus && db().backupStatus.lastEncrypted),
+    demoReset: demoResetEnabled(),
+    demoAccounts,
+    demoAccountsPresent: demoAccounts.superAdmin || demoAccounts.teachers > 0 || demoAccounts.students > 0,
+    timetablePublished: tt.filter(entryPublished).length,
+    timetableDraft: tt.filter((e) => !entryPublished(e)).length,
+    offerings: collections.offerings ?? (db().offerings || []).length,
+    teachingAssignments: collections.teachingAssignments ?? (db().teachingAssignments || []).length,
+    whatsappAlertsEnabled: settings.whatsappAlertsEnabled === true,
+    whatsappConfigured: !!String(settings.whatsappZapclawApiKey || '').trim(),
+    mfaEnrolledAdmins: admins.filter((a) => a.mfaEnabled === true).length,
+    totalAdmins: admins.filter((a) => a.active !== false).length,
+  };
   res.json({
     ok: true,
     mode: records.mode(),
     legacy: process.env.ROLLSYNC_LEGACY_STORAGE === '1',
+    readiness,
     document: {
       lectures: (db().lectures || []).length,
       attendance: (db().attendance || []).length,
