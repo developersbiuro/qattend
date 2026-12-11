@@ -315,12 +315,19 @@ export function Dashboard({ data, teacher = null, goTo }) {
   }, [home, isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const lectureRows = todayLecs.map((l) => ({ ...l, ...lectureProgress(l) }));
+  /* Server-computed distinct-student + present counts (dashboard
+     payload no longer embeds rosters); roster fallback for safety. */
   const classStudents = new Set();
   let presentToday = 0;
-  todayLecs.forEach((l) => (l.roster || []).forEach((s) => {
-    classStudents.add(s.id);
-    if (s.status === 'Present' || s.status === 'Late') presentToday++;
-  }));
+  if (home && home.todaySummary) {
+    presentToday = home.todaySummary.presentToday || 0;
+  } else {
+    todayLecs.forEach((l) => (l.roster || []).forEach((s) => {
+      classStudents.add(s.id);
+      if (s.status === 'Present' || s.status === 'Late') presentToday++;
+    }));
+  }
+  const classStudentCount = home && home.todaySummary ? (home.todaySummary.classStudents || 0) : classStudents.size;
   const seriesPresent = series.reduce((a, d) => a + d.present, 0);
   const seriesMarked = series.reduce((a, d) => a + d.marked, 0);
   const myRate = seriesMarked ? `${Math.round((seriesPresent / seriesMarked) * 1000) / 10}%` : '–';
@@ -349,7 +356,7 @@ export function Dashboard({ data, teacher = null, goTo }) {
         ) : (
           <>
             <StatCard color="navy" icon={I.clock(26)} label="My Lectures Today" value={todayLecs.length} />
-            <StatCard color="green" icon={I.users(26)} label="Students in My Classes" value={classStudents.size} />
+            <StatCard color="green" icon={I.users(26)} label="Students in My Classes" value={classStudentCount} />
             <StatCard color="teal" icon={I.checkCircle(26)} label="Present Today" value={presentToday} />
             <StatCard color="gold" icon={I.chart(26)} label={`My Attendance Rate (${range === 'week' ? 'This Week' : 'This Month'})`} value={myRate} />
           </>

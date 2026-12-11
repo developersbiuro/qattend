@@ -90,6 +90,15 @@ export async function fetchDailySeries(dates, teacherId) {
 /* Lecture progress → status pill (lectures have no clock time in the
    data, so status honestly reflects marking progress). */
 export function lectureProgress(lecture) {
+  /* Dashboard payload sends counts only (scaling fix); register /
+     marking payloads still embed the roster — support both. */
+  if (typeof lecture.rosterTotal === 'number') {
+    const total = lecture.rosterTotal;
+    const marked = lecture.rosterMarked || 0;
+    const present = lecture.rosterPresent || 0;
+    const status = total > 0 && marked >= total ? 'Completed' : marked > 0 ? 'Ongoing' : 'Upcoming';
+    return { total, marked, present, status };
+  }
   const roster = lecture.roster || [];
   const total = roster.length;
   const marked = roster.filter((s) => s.status).length;

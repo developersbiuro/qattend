@@ -4834,6 +4834,7 @@ app.get('/api/dashboard/class-attendance', ah(async (req, res) => {
 
 function overviewPayload(data, { f, subject = '', teacherId = '', from = '', to = '' }) {
   const idx = stats.buildIndex(data);
+  const policy = stats.policyOf(data);
   const students = data.students.filter((x) => inScope(x, f));
   /* Phase 7 (G-08): optional from/to range — when present, the
      lecture set behind overall / byDepartment / bySubject is
@@ -4843,29 +4844,41 @@ function overviewPayload(data, { f, subject = '', teacherId = '', from = '', to 
   const lectures = (from || to)
     ? lecturesAll.filter((l) => (!from || l.date >= from) && (!to || l.date <= to))
     : lecturesAll;
-
-  const aggregate = (lecs) => {
-    let attended = 0; let eligible = 0;
-    students.forEach((x) => {
-      const agg = stats.studentStats(data, idx, x, lecs);
-      attended += agg.attended; eligible += agg.eligible;
-    });
-    return { present: attended, total: eligible, percentage: stats.pct(attended, eligible) };
-  };
-
   const today = todayStr();
-  /* 'today' is literal today even when a range is in force — it is
-     computed from the unranged (scope-filtered) lecture set. */
   const todayLectures = lecturesAll.filter((l) => l.date === today);
-  const overall = aggregate(lectures);
-  const todayAgg = aggregate(todayLectures);
 
-  const groupSummary = (keyFn, keys) =>
-    keys.map((key) => {
-      const ls = lectures.filter((l) => keyFn(l) === key);
-      const agg = aggregate(ls);
-      return { name: key, lectures: ls.length, present: agg.present, total: agg.total, percentage: agg.percentage };
+  /* Dashboard scaling (2026-12-11): ONE pass over each student's
+     eligible rows (scope-bucketed) feeds overall + today +
+     byDepartment + bySubject. Previously every aggregate re-scanned
+     every student × every lecture — at 2,000 students that was the
+     bulk of the 6.2 s dashboard. Numbers are identical: attended =
+     Present + Late (when the policy counts Late), total = eligible. */
+  const blank = () => ({ present: 0, total: 0 });
+  const overallAgg = blank(); const todayAgg = blank();
+  const deptAgg = new Map(); const subjectAgg = new Map();
+  const rowIndex = stats.makeRowIndex(lecturesAll);
+  const inRange = (l) => (!from || l.date >= from) && (!to || l.date <= to);
+  students.forEach((x) => {
+    stats.studentRowsIndexed(idx, x, rowIndex).forEach((r) => {
+      const attended = r.status === 'Present' || (r.status === 'Late' && policy.lateCountsAsAttended) ? 1 : 0;
+      if (r.lecture.date === today) { todayAgg.present += attended; todayAgg.total++; }
+      if (!inRange(r.lecture)) return;
+      overallAgg.present += attended; overallAgg.total++;
+      if (!deptAgg.has(r.lecture.department)) deptAgg.set(r.lecture.department, blank());
+      const d = deptAgg.get(r.lecture.department); d.present += attended; d.total++;
+      if (!subjectAgg.has(r.lecture.subject)) subjectAgg.set(r.lecture.subject, blank());
+      const s = subjectAgg.get(r.lecture.subject); s.present += attended; s.total++;
+    });
+  });
+  const finish = (a) => ({ present: a.present, total: a.total, percentage: stats.pct(a.present, a.total) });
+  const groupSummary = (keyFn, keys, aggMap) => {
+    const lectureCounts = new Map();
+    lectures.forEach((l) => lectureCounts.set(keyFn(l), (lectureCounts.get(keyFn(l)) || 0) + 1));
+    return keys.map((key) => {
+      const agg = aggMap.get(key) || blank();
+      return { name: key, lectures: lectureCounts.get(key) || 0, present: agg.present, total: agg.total, percentage: stats.pct(agg.present, agg.total) };
     }).filter((x) => x.lectures > 0);
+  };
 
   /* Phase 7 (G-08): filtered counts — with a department filter,
      teachers count when their home department matches OR they hold
@@ -4887,13 +4900,12 @@ function overviewPayload(data, { f, subject = '', teacherId = '', from = '', to 
       lectures: lectures.length,
       todayLectures: todayLectures.length,
     },
-    overall,
-    today: todayAgg,
-    byDepartment: groupSummary((l) => l.department, [...new Set(data.lectures.map((l) => l.department))]),
-    bySubject: groupSummary((l) => l.subject, [...new Set(data.lectures.map((l) => l.subject))]),
+    overall: finish(overallAgg),
+    today: finish(todayAgg),
+    byDepartment: groupSummary((l) => l.department, [...new Set(data.lectures.map((l) => l.department))], deptAgg),
+    bySubject: groupSummary((l) => l.subject, [...new Set(data.lectures.map((l) => l.subject))], subjectAgg),
   };
 }
-
 app.get('/api/overview', ah(async (req, res) => {
   /* Dashboard data feed, already scoped to the teacher's own lectures
      by the token — not part of the canViewReports toggle. */
@@ -4940,21 +4952,52 @@ app.get('/api/dashboard/home', ah(async (req, res) => {
     if (!attByLecture.has(a.lectureId)) attByLecture.set(a.lectureId, []);
     attByLecture.get(a.lectureId).push(a);
   });
-  const rosterOf = (lecture) => {
+  /* Dashboard scaling (2026-12-11): today's lectures used to embed
+     the FULL roster (every student object) per lecture — the bulk of
+     the 1.14 MB payload at 2,000 students. The dashboard only renders
+     counts (marked/total, present, distinct students), so the server
+     now sends those counts, computed with the exact roster rule
+     (sameScope students + anyone holding a record in the lecture).
+     Full rosters still come from /api/reports/register where the
+     marking screens need them. */
+  const studentsByScope = new Map();
+  const studentMap = new Map();
+  data.students.forEach((x) => {
+    studentMap.set(x.id, x);
+    const k = stats.scopeKey(x);
+    if (!studentsByScope.has(k)) studentsByScope.set(k, []);
+    studentsByScope.get(k).push(x);
+  });
+  const todayStudentIds = new Set();
+  let presentToday = 0;
+  const progressOf = (lecture) => {
     const recs = attByLecture.get(lecture.id) || [];
     const byStudent = new Map(recs.map((a) => [a.studentId, a]));
-    return data.students
-      .filter((x) => stats.sameScope(lecture, x) || byStudent.has(x.id))
-      .map((x) => {
-        const rec = byStudent.get(x.id);
-        const row = { ...x, status: rec ? rec.status : null };
-        return isTeacher ? safeStudent(row, { gcRoll: false }) : safeStudent(row);
-      });
+    const bucket = studentsByScope.get(stats.scopeKey(lecture)) || [];
+    const inBucket = new Set(bucket.map((x) => x.id));
+    let total = 0; let marked = 0; let present = 0;
+    const visit = (x) => {
+      total++;
+      todayStudentIds.add(x.id);
+      const rec = byStudent.get(x.id);
+      if (rec && rec.status) {
+        marked++;
+        if (rec.status === 'Present' || rec.status === 'Late') { present++; presentToday++; }
+      }
+    };
+    bucket.forEach((x) => { if (stats.sameScope(lecture, x) || byStudent.has(x.id)) visit(x); });
+    byStudent.forEach((rec, sid) => {
+      if (inBucket.has(sid)) return;
+      const x = studentMap.get(sid);
+      if (x) visit(x);
+    });
+    return { rosterTotal: total, rosterMarked: marked, rosterPresent: present };
   };
   const todayLectures = data.lectures
     .filter((l) => l.date === today && (!teacherId || l.teacherId === teacherId))
     .sort((a, b) => a.subject.localeCompare(b.subject))
-    .map((l) => ({ ...l, roster: rosterOf(l) }));
+    .map((l) => ({ ...l, ...progressOf(l) }));
+  const todaySummary = { classStudents: todayStudentIds.size, presentToday };
   const canReports = !isTeacher || actorCan(req, 'canViewReports');
   let absentToday = null;
   if (canReports) {
@@ -4967,10 +5010,15 @@ app.get('/api/dashboard/home', ah(async (req, res) => {
   }
   /* Daily present-% series (week Mon-Fri + month-to-date), computed
      here from the same load — replaces one register request per day. */
+  const lecturesByDate = new Map();
+  data.lectures.forEach((l) => {
+    if (teacherId && l.teacherId !== teacherId) return;
+    if (!lecturesByDate.has(l.date)) lecturesByDate.set(l.date, []);
+    lecturesByDate.get(l.date).push(l);
+  });
   const seriesFor = (dates) => dates.map((date) => {
     let present = 0; let marked = 0;
-    data.lectures.forEach((l) => {
-      if (l.date !== date || (teacherId && l.teacherId !== teacherId)) return;
+    (lecturesByDate.get(date) || []).forEach((l) => {
       (attByLecture.get(l.id) || []).forEach((a) => {
         if (a.status) { marked++; if (a.status === 'Present' || a.status === 'Late') present++; }
       });
@@ -5009,6 +5057,7 @@ app.get('/api/dashboard/home', ah(async (req, res) => {
     classAttendance: await classAttendancePayload(req, data, isTeacher ? await tasPromise : null),
     absentToday,
     todayLectures,
+    todaySummary,
     series: { week: seriesFor(weekDates), month: seriesFor(monthDates) },
     news,
     activity: { leaves: recentLeaves, audit: recentAudit },
@@ -5040,11 +5089,14 @@ app.get('/api/reports/register', ah(async (req, res) => {
    stripped; GC Roll admin-only, exactly like bootstrap/summary). */
 async function scopedStudentPercentages(data, f, subject, teacherId, actorRole) {
   const idx = stats.buildIndex(data);
+  const policy = stats.policyOf(data);
+  const rowIndex = stats.makeRowIndex(data.lectures.filter(
+    (l) => (!subject || l.subject === subject) && (!teacherId || l.teacherId === teacherId)
+  ));
   return data.students.filter((x) => inScope(x, f)).map((x) => {
-    const lectures = data.lectures.filter(
-      (l) => stats.sameScope(l, x) && (!subject || l.subject === subject) && (!teacherId || l.teacherId === teacherId)
-    );
-    const agg = stats.studentStats(data, idx, x, lectures);
+    /* sameScope filter preserves this endpoint's historic lecture set
+       exactly (it pre-filtered by sameScope before the scaling fix). */
+    const agg = stats.summarise(stats.studentRowsIndexed(idx, x, rowIndex).filter((r) => stats.sameScope(r.lecture, x)), policy);
     return {
       student: safeStudent(x, { gcRoll: actorRole !== 'teacher' }), present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
       notMarked: agg.notMarked, total: agg.eligible, percentage: agg.percentage,
