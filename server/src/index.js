@@ -52,7 +52,37 @@ app.use(cors({
     return cb(null, false);
   },
 }));
+/* Standard security headers on every API response (Spec 3 Part 3;
+   BUG-04, 2026-12-11). Registered BEFORE the body parser so even a
+   malformed-JSON 400 carries them. The API serves JSON/downloads
+   only, so its CSP allows nothing to load or frame it; the HTML
+   shell's CSP lives in vercel.json (the static host sets it).
+   (Transport security is Vercel's TLS.) */
+app.use((req, res, next) => {
+  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  next();
+});
+
 app.use(express.json({ limit: '2mb' }));
+
+/* BUG-02 (2026-12-11): a malformed JSON body is the client's error,
+   not a server fault — answer 400 with the standard error shape and
+   never leak the parser's message/stack. Oversized bodies get the
+   same treatment (413). Anything else falls through to the tail. */
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in err))) {
+    return res.status(400).json({ ok: false, error: 'Invalid JSON' });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ ok: false, error: 'Request body too large' });
+  }
+  return next(err);
+});
 
 /* Perf: any mutation invalidates the dataView cache (before handling
    and again when the response finishes, so a read racing the write
@@ -62,17 +92,6 @@ app.use((req, res, next) => {
     invalidateDataView();
     res.on('finish', invalidateDataView);
   }
-  next();
-});
-
-/* Standard security headers on every API response (Spec 3 Part 3).
-   The API serves JSON only — no framing, no sniffing, no referrer
-   leakage. (Transport security is Vercel's TLS.) */
-app.use((req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('X-DNS-Prefetch-Control', 'off');
   next();
 });
 
@@ -1504,8 +1523,11 @@ app.post('/api/students', async (req, res) => {
   }
   const required = ['name', 'collegeRoll', 'gcRoll', 'phone', 'department', 'session', 'shift'];
   for (const f of required) if (!b[f] || !String(b[f]).trim()) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
+  /* BUG-03 (2026-12-11): duplicate College Roll is a conflict (409),
+     matching duplicate offerings/assignments/timetable entries and
+     the student-edit roll clash below. No record is created. */
   if (db().students.some((s) => s.collegeRoll === String(b.collegeRoll).trim()))
-    return res.status(400).json({ ok: false, error: 'A student with this College Roll No already exists' });
+    return res.status(409).json({ ok: false, error: `A student with College Roll No. ${String(b.collegeRoll).trim()} already exists` });
   const studentPhone = canonicalPkPhone(b.phone);
   if (!studentPhone) return res.status(400).json({ ok: false, error: PHONE_ERROR });
   const st = {
@@ -1589,7 +1611,10 @@ app.post('/api/students/bulk', async (req, res) => {
     }
     const roll = String(b.collegeRoll).trim();
     if (seen.has(roll)) {
-      results.push({ row, collegeRoll: roll, ok: false, error: `Duplicate College Roll No. ${roll} — already registered or repeated in this file` });
+      /* BUG-03: per-row semantics stay — the import as a whole still
+         answers 200 with counts; the duplicate row carries the same
+         409 a single create would return. */
+      results.push({ row, collegeRoll: roll, ok: false, status: 409, error: `Duplicate College Roll No. ${roll} — already registered or repeated in this file` });
       return;
     }
     if (req.actor.role === 'teacher' && !scopeAssigned(req.actor.record, {
@@ -7017,8 +7042,13 @@ app.get('/api/admin/storage', ah(async (req, res) => {
 /* Error tail: anything escaping an async handler lands here —
    logged and answered with a plain 500, never a crashed process. */
 app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in err))) {
+    if (!res.headersSent) return res.status(400).json({ ok: false, error: 'Invalid JSON' });
+    return undefined;
+  }
   console.error('[RollSync] request error:', err && err.message);
   if (!res.headersSent) res.status(500).json({ ok: false, error: 'Server error — please try again.' });
+  return undefined;
 });
 
 // Initialise the data store. In demo mode (no MONGO_URI) the seed data is

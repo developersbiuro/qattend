@@ -68,3 +68,19 @@ test('phone-format: WhatsApp href correct for canonical + legacy formats', async
   }
   assert.equal(waMeLink('042-35781234', 'hi'), '');
 });
+
+/* Owner bug report 2026-12-11: red phone error under the EMPTY,
+   untouched Student Register field. The component must only show
+   the error after blur-with-content or a submit attempt, and must
+   forget interaction state when the value empties (clear / form
+   reset after save). Browser-verified in the same push; this guard
+   keeps the timing rules from regressing in source. */
+test('phone-format: PhoneInput error only after content-blur or submit', () => {
+  const fs = require('node:fs');
+  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'client', 'src', 'components', 'PhoneInput.jsx'), 'utf8');
+  assert.match(src, /onBlur=\{\(\) => \{ if \(!empty\) setBlurredWithContent\(true\); \}\}/, 'blur on empty must not arm the error');
+  assert.match(src, /blurredWithContent && badFormat/, 'error needs blurred-with-content + bad format');
+  assert.match(src, /submitAttempted && \(\(required && empty\) \|\| badFormat\)/, 'submit attempt may flag empty/invalid');
+  assert.match(src, /if \(empty\) \{ setBlurredWithContent\(false\); setSubmitAttempted\(false\); \}/, 'empty value resets interaction state');
+  assert.doesNotMatch(src, /touched && \(\(required/, 'old premature-error rule is gone');
+});

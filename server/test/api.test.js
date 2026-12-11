@@ -451,9 +451,9 @@ test('regression: register/import/scan/correction/deactivate/reissue/leave/reset
   });
   assert.equal(bulk.json.imported, 1);
   assert.equal(bulk.json.results[0].student.semester, '2nd');
-  // Duplicate roll rejected
+  // Duplicate roll rejected (BUG-03: 409 Conflict, was 400)
   const dup = await req('POST', '/api/students', { token: tokens.t101, body: { name: 'Dup', collegeRoll: '900010', gcRoll: 'x', phone: 'x', ...SCOPE } });
-  assert.equal(dup.status, 400);
+  assert.equal(dup.status, 409);
   // Correction requires a reason and is audit-logged with a lecture snapshot
   const sid = bulk.json.results[0].student.id;
   await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-04', studentId: sid, status: 'Present' } });
@@ -5770,4 +5770,75 @@ test('phone-format: writes validate + store canonical 03XX-XXXXXXX', async () =>
   assert.equal(selfBad.status, 400);
   assert.match(selfBad.json.error, /03XX-XXXXXXX/);
   await resetAll();
+});
+
+/* QA BUG-02 (2026-12-11): malformed JSON is a client error — 400 with
+   the standard {ok:false,error:"Invalid JSON"} shape, security headers
+   still present, no parser internals leaked. */
+test('qa bug-02: malformed JSON returns 400 Invalid JSON', async () => {
+  await resetAll();
+  for (const path of ['/api/auth/admin-login', '/api/students']) {
+    const res = await fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokens.admin}` },
+      body: '{bad json',
+    });
+    const json = await res.json();
+    assert.equal(res.status, 400, path);
+    assert.deepEqual(json, { ok: false, error: 'Invalid JSON' });
+    assert.match(res.headers.get('content-security-policy') || '', /default-src 'none'/);
+  }
+  // Server unharmed: a well-formed login still works afterwards.
+  assert.equal((await req('POST', '/api/auth/admin-login', { body: { adminId: 'admin', password: 'Admin#123' } })).status, 200);
+});
+
+/* QA BUG-03 (2026-12-11): duplicate College Roll on single create is
+   409 Conflict (bulk import keeps per-row semantics, row carries 409);
+   no duplicate record is created on either path. */
+test('qa bug-03: duplicate College Roll returns 409, no duplicate record', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const before = (await req('GET', '/api/students', ADM)).json.students.length;
+  const dup = await req('POST', '/api/students', { ...ADM, body: { name: 'Dup Roll', collegeRoll: '232838', gcRoll: '999001', phone: '0300-1112223', ...SCOPE, program: 'BS-IT', semester: '5th' } });
+  assert.equal(dup.status, 409, JSON.stringify(dup.json));
+  assert.equal(dup.json.ok, false);
+  assert.match(dup.json.error, /232838.*already exists/);
+  const bulk = await req('POST', '/api/students/bulk', { ...ADM, body: { students: [
+    { name: 'Dup Csv', collegeRoll: '232838', gcRoll: '999002', phone: '0300-1112224', ...SCOPE },
+    { name: 'Fresh Csv', collegeRoll: '259100', gcRoll: '139100', phone: '0300-1112225', ...SCOPE },
+    { name: 'Repeat Csv', collegeRoll: '259100', gcRoll: '139101', phone: '0300-1112226', ...SCOPE },
+  ] } });
+  assert.equal(bulk.status, 200, JSON.stringify(bulk.json));
+  assert.equal(bulk.json.imported, 1);
+  assert.equal(bulk.json.duplicates, 2);
+  assert.equal(bulk.json.results[0].status, 409);
+  assert.equal(bulk.json.results[2].status, 409);
+  const after = (await req('GET', '/api/students', ADM)).json.students;
+  assert.equal(after.length, before + 1, 'only the fresh row was added');
+  assert.equal(after.filter((s) => s.collegeRoll === '232838').length, 1);
+  await resetAll();
+});
+
+/* QA BUG-04 (2026-12-11): restrictive CSP — API JSON allows nothing
+   (default-src 'none'); the HTML shell policy in vercel.json allows
+   only self + Google Fonts, with data:/blob: images for the embedded
+   assets/QR and unsafe-inline styles for React style attributes. */
+test('qa bug-04: CSP headers on API and in vercel.json shell policy', async () => {
+  const health = await req('GET', '/api/health');
+  assert.equal(health.status, 200);
+  const apiCsp = health.headers.get('content-security-policy') || '';
+  assert.match(apiCsp, /default-src 'none'/);
+  assert.match(apiCsp, /frame-ancestors 'none'/);
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vercel = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'vercel.json'), 'utf8'));
+  const shell = (vercel.headers || []).flatMap((h) => h.headers || [])
+    .find((h) => h.key === 'Content-Security-Policy');
+  assert.ok(shell, 'vercel.json carries a CSP header');
+  assert.match(shell.value, /default-src 'self'/);
+  assert.match(shell.value, /script-src 'self'/);
+  assert.doesNotMatch(shell.value, /script-src[^;]*unsafe-inline/);
+  assert.doesNotMatch(shell.value, /unsafe-eval/);
+  assert.match(shell.value, /img-src 'self' data: blob:/);
+  assert.match(shell.value, /frame-ancestors 'none'/);
 });

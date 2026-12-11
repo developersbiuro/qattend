@@ -103,7 +103,7 @@ h1, h2, h3 { margin: 0 0 8px; color: var(--navy); }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--light); }
 th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
-.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-start; }
 .row > div { flex: 1; min-width: 150px; }
 .error { background: #fef2f2; color: var(--red); border: 1px solid #fecaca; padding: 10px 12px; border-radius: 8px; margin: 10px 0; font-size: 14px; }
 .success { background: #f0fdf4; color: var(--green); border: 1px solid #bbf7d0; padding: 10px 12px; border-radius: 8px; margin: 10px 0; font-size: 14px; }
