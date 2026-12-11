@@ -417,8 +417,8 @@ function subjectCodeLookup(db) {
   };
 }
 
-function classWiseAttendance(db, { threshold = 75, studentVisible = null, subjectVisible = null } = {}) {
-  const idx = buildIndex(db);
+function classWiseAttendance(db, { threshold = 75, studentVisible = null, subjectVisible = null, idx: prebuiltIdx = null } = {}) {
+  const idx = prebuiltIdx || buildIndex(db);
   const policy = policyOf(db);
   const codeOf = subjectCodeLookup(db);
   const rowIndex = makeRowIndex(db.lectures || []);
@@ -496,8 +496,8 @@ function classWiseAttendance(db, { threshold = 75, studentVisible = null, subjec
    `teacherVisible(teacherId)` applies server scoping (a teacher sees
    only himself). Teachers with no held lectures still appear with an
    empty breakdown when visible. */
-function teacherWiseAttendance(db, { threshold = 75, teacherVisible = null } = {}) {
-  const idx = buildIndex(db);
+function teacherWiseAttendance(db, { threshold = 75, teacherVisible = null, idx: prebuiltIdx = null } = {}) {
+  const idx = prebuiltIdx || buildIndex(db);
   const policy = policyOf(db);
   const codeOf = subjectCodeLookup(db);
   const rowIndex = makeRowIndex(db.lectures || []);

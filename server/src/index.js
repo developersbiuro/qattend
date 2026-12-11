@@ -4809,10 +4809,11 @@ app.post('/api/admin/backup-status', ah(async (req, res) => {
    assigned classes and, within them, his assigned subjects (empty
    subject list = all subjects of that class). Students get nothing.
    All numbers from stats.classWiseAttendance — the one policy. */
-async function classAttendancePayload(req, data, preloadedTas = null) {
+async function classAttendancePayload(req, data, preloadedTas = null, prebuiltIdx = null) {
   const teacher = req.actor.role === 'teacher' ? req.actor.record : null;
   const dashboardTeachingAssignments = teacher ? (preloadedTas || await loadTeachingAssignments()) : [];
   const result = stats.classWiseAttendance(data, {
+    idx: prebuiltIdx,
     threshold: defaulterThreshold(),
     studentVisible: teacher ? (s) => studentScopeAssigned(teacher, s, dashboardTeachingAssignments) : null,
     subjectVisible: teacher
@@ -4820,6 +4821,7 @@ async function classAttendancePayload(req, data, preloadedTas = null) {
       : null,
   });
   const teacherWise = stats.teacherWiseAttendance(data, {
+    idx: prebuiltIdx,
     threshold: defaulterThreshold(),
     teacherVisible: teacher ? (id) => id === req.actor.id : null,
   });
@@ -4832,8 +4834,8 @@ app.get('/api/dashboard/class-attendance', ah(async (req, res) => {
   res.json({ ok: true, ...(await classAttendancePayload(req, data)) });
 }));
 
-function overviewPayload(data, { f, subject = '', teacherId = '', from = '', to = '' }) {
-  const idx = stats.buildIndex(data);
+function overviewPayload(data, { f, subject = '', teacherId = '', from = '', to = '', idx: prebuiltIdx = null }) {
+  const idx = prebuiltIdx || stats.buildIndex(data);
   const policy = stats.policyOf(data);
   const students = data.students.filter((x) => inScope(x, f));
   /* Phase 7 (G-08): optional from/to range — when present, the
@@ -5051,10 +5053,13 @@ app.get('/api/dashboard/home', ah(async (req, res) => {
     .sort((a, b) => String(b.signedAt || b.appliedOn || '').localeCompare(String(a.signedAt || a.appliedOn || '')))
     .slice(0, 4);
   const recentAudit = await recentAuditPromise;
+  /* One shared attendance index for overview + class/teacher views
+     (each used to rebuild the 60k-record map at college scale). */
+  const sharedIdx = stats.buildIndex(data);
   res.json({
     ok: true,
-    overview: overviewPayload(data, { f: { department: '', session: '', shift: '' }, teacherId }),
-    classAttendance: await classAttendancePayload(req, data, isTeacher ? await tasPromise : null),
+    overview: overviewPayload(data, { f: { department: '', session: '', shift: '' }, teacherId, idx: sharedIdx }),
+    classAttendance: await classAttendancePayload(req, data, isTeacher ? await tasPromise : null, sharedIdx),
     absentToday,
     todayLectures,
     todaySummary,
