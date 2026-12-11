@@ -273,6 +273,11 @@ export default function Login({ onLogin, notice }) {
           </div>
         )}
 
+        <a className="login-download-btn" href="/download">
+          <span className="login-download-main">📱 RollSync App Download karen</span>
+          <span className="login-download-sub">Desktop + Mobile · Android APK bhi · Bilkul free</span>
+        </a>
+
         <div className="demo-box">
           <b>Demo logins</b>
           <br />Teacher: <b>T-101</b> / <b>Ayesha#101</b> (also T-102 / Bilal#102, T-103 / Fatima#103)

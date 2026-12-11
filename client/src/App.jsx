@@ -278,6 +278,9 @@ export default function App() {
           ))}
         </nav>
         <div className="side-foot">
+          <a className="side-download" href="/download">
+            <span aria-hidden="true">📱</span> RollSync App Download karen
+          </a>
           <div className="side-photo">
             <img src={COLLEGE_BUILDING} alt="" />
             <span className="cap">{I.pin(14)} GGC Samanabad, Faisalabad</span>
