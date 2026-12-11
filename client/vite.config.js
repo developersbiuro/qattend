@@ -3,6 +3,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { PWA_MANIFEST, serviceWorkerSource } from './pwa.js';
 import { PWA_ICONS } from './pwaIcons.js';
+import { ROLLSYNC_APK_BASE64 } from './apkAsset.js';
 
 /* PWA emit: manifest, service worker and icons are generated at build
    time from text sources (pwa.js + pwaIcons.js base64) so the repo
@@ -24,6 +25,9 @@ function rollsyncPwa() {
       emit('icons/icon-512.png', Buffer.from(PWA_ICONS.icon512, 'base64'));
       emit('icons/icon-maskable-512.png', Buffer.from(PWA_ICONS.iconMaskable512, 'base64'));
       emit('icons/apple-touch-icon.png', Buffer.from(PWA_ICONS.appleTouch180, 'base64'));
+      /* Android APK (signed, com.rollsync.app) — served at /RollSync.apk
+         so the /download page button downloads it directly. */
+      emit('RollSync.apk', Buffer.from(ROLLSYNC_APK_BASE64, 'base64'));
     },
   };
 }

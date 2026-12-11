@@ -105,12 +105,33 @@ function isEligible(idx, student, lecture) {
   return true;
 }
 
+/* Dashboard scaling (2026-12-11): a lecture can only ever produce a
+   row for a student when department+session+shift match (both the
+   sameScope branch and the real-record branch of studentRows require
+   it), so lectures are bucketed once by that scope key and each
+   student scans only his own bucket instead of every lecture in the
+   college. At 2,008 students / 752 lectures the old full scan ran
+   per student per aggregate (overview + class-wise + teacher-wise)
+   and cost ~6 s; bucketed, the same numbers cost milliseconds.
+   Semantics are unchanged — the per-lecture checks below are the
+   exact original ones, applied to the bucket. */
+function makeRowIndex(lectures) {
+  const byScope = new Map();
+  (lectures || []).forEach((l) => {
+    const k = scopeKey(l);
+    if (!byScope.has(k)) byScope.set(k, []);
+    byScope.get(k).push(l);
+  });
+  return { byScope };
+}
+
 /* One row per eligible lecture for this student (from the given lecture
    list, which the caller has already filtered). Status is the record's
    status, or "Not Marked" when the lecture was held but this student
    has no record in it. */
-function studentRows(idx, student, lectures) {
+function studentRowsIndexed(idx, student, rowIndex) {
   const rows = [];
+  const lectures = rowIndex.byScope.get(scopeKey(student)) || [];
   lectures.forEach((l) => {
     const rec = idx.recMap.get(`${l.id}|${student.id}`);
     /* A real attendance record is history: it stays eligible even if
@@ -129,6 +150,29 @@ function studentRows(idx, student, lectures) {
     rows.push({ lecture: l, status: rec ? rec.status : 'Not Marked', record: rec || null });
   });
   return rows;
+}
+
+function studentRows(idx, student, lectures) {
+  return studentRowsIndexed(idx, student, makeRowIndex(lectures));
+}
+
+/* Counter form of summarise(): aggregates accumulate counts instead
+   of retaining every row object (60k rows at college scale). */
+function emptyCounts() {
+  return { present: 0, late: 0, absent: 0, leave: 0, notMarked: 0, eligible: 0 };
+}
+function addStatus(counts, status) {
+  counts.eligible++;
+  if (status === 'Present') counts.present++;
+  else if (status === 'Late') counts.late++;
+  else if (status === 'Absent') counts.absent++;
+  else if (status === 'Leave') counts.leave++;
+  else counts.notMarked++;
+}
+function countsAgg(counts, policy) {
+  const lateCounts = !policy || policy.lateCountsAsAttended !== false;
+  const attended = counts.present + (lateCounts ? counts.late : 0);
+  return { ...counts, attended, percentage: pct(attended, counts.eligible) };
 }
 
 function summarise(rows, policy) {
@@ -194,6 +238,7 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
 
   const detailedAll = [];
   const summary = [];
+  const rowIndex = makeRowIndex(lectures);
   students.forEach((s) => {
     /* A student belongs in the summary when his class actually had
        lectures inside the filtered set — in an empty range (e.g. a
@@ -202,7 +247,7 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
        a semester filter, "his lectures" means lectures OF that
        semester (per-lecture semester, fallback above). */
     if (!lectures.some((l) => (sameScope(l, s) || idx.recMap.has(`${l.id}|${s.id}`)) && (!f.semester || rowSemester(l, s) === f.semester))) return;
-    const rows = studentRows(idx, s, lectures)
+    const rows = studentRowsIndexed(idx, s, rowIndex)
       .filter((r) => !f.semester || rowSemester(r.lecture, s) === f.semester);
     const agg = summarise(rows, policy);
     summary.push({
@@ -253,8 +298,9 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
     }
     teacherWiseMap.get(l.teacherId).lectures++;
   });
+  const teacherRowIndex = makeRowIndex(lecturesForTeachers);
   students.forEach((s) => {
-    studentRows(idx, s, lecturesForTeachers)
+    studentRowsIndexed(idx, s, teacherRowIndex)
       .filter((r) => !f.semester || rowSemester(r.lecture, s) === f.semester)
       .forEach((r) => {
         const t = teacherWiseMap.get(r.lecture.teacherId);
@@ -358,14 +404,24 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
    strictly below the threshold (exactly at it is NOT a defaulter).
    Classes sort worst-attendance first (no eligible lectures last),
    subjects likewise. */
+function subjectCodeLookup(db) {
+  const byDept = new Map(); const byName = new Map();
+  (db.subjects || []).forEach((x) => {
+    const k = `${x.name}|${x.department}`;
+    if (!byDept.has(k)) byDept.set(k, x);
+    if (!byName.has(x.name)) byName.set(x.name, x);
+  });
+  return (name, department) => {
+    const s = byDept.get(`${name}|${department}`) || byName.get(name);
+    return (s && s.code) || '';
+  };
+}
+
 function classWiseAttendance(db, { threshold = 75, studentVisible = null, subjectVisible = null } = {}) {
   const idx = buildIndex(db);
   const policy = policyOf(db);
-  const codeOf = (name, department) => {
-    const s = (db.subjects || []).find((x) => x.name === name && x.department === department)
-      || (db.subjects || []).find((x) => x.name === name);
-    return (s && s.code) || '';
-  };
+  const codeOf = subjectCodeLookup(db);
+  const rowIndex = makeRowIndex(db.lectures || []);
   const classes = new Map();
   /* Deactivated students stay in the aggregation exactly as in the
      overview/reports (their held lectures are history); isEligible
@@ -380,33 +436,37 @@ function classWiseAttendance(db, { threshold = 75, studentVisible = null, subjec
         classes.set(key, {
           key, department: s.department, programme, session: s.session,
           semester: s.semester || '', shift: s.shift, group: groupName,
-          students: 0, rows: [], defaulters: 0, subjects: new Map(),
+          students: 0, counts: emptyCounts(), defaulters: 0, subjects: new Map(),
         });
       }
       const cls = classes.get(key);
       cls.students++;
-      const rows = studentRows(idx, s, db.lectures || [])
-        .filter((r) => !subjectVisible || subjectVisible(s, r.lecture.subject));
-      cls.rows.push(...rows);
-      const agg = summarise(rows, policy);
-      if (agg.eligible > 0 && agg.percentage < threshold) cls.defaulters++;
-      const bySubject = new Map();
-      rows.forEach((r) => {
-        if (!bySubject.has(r.lecture.subject)) bySubject.set(r.lecture.subject, []);
-        bySubject.get(r.lecture.subject).push(r);
+      const mine = emptyCounts();
+      const bySubject = new Map(); // subject -> { counts, lectureIds }
+      studentRowsIndexed(idx, s, rowIndex).forEach((r) => {
+        if (subjectVisible && !subjectVisible(s, r.lecture.subject)) return;
+        addStatus(cls.counts, r.status);
+        addStatus(mine, r.status);
+        if (!bySubject.has(r.lecture.subject)) bySubject.set(r.lecture.subject, { counts: emptyCounts(), lectureIds: [] });
+        const b = bySubject.get(r.lecture.subject);
+        addStatus(b.counts, r.status);
+        b.lectureIds.push(r.lecture.id);
       });
-      bySubject.forEach((srows, subject) => {
+      const agg = countsAgg(mine, policy);
+      if (agg.eligible > 0 && agg.percentage < threshold) cls.defaulters++;
+      bySubject.forEach((b, subject) => {
         if (!cls.subjects.has(subject)) {
-          cls.subjects.set(subject, { subject, code: codeOf(subject, s.department), lectureIds: new Set(), rows: [], defaulters: 0 });
+          cls.subjects.set(subject, { subject, code: codeOf(subject, s.department), lectureIds: new Set(), counts: emptyCounts(), defaulters: 0 });
         }
         const e = cls.subjects.get(subject);
-        srows.forEach((r) => { e.lectureIds.add(r.lecture.id); e.rows.push(r); });
-        const sagg = summarise(srows, policy);
+        b.lectureIds.forEach((id) => e.lectureIds.add(id));
+        ['present', 'late', 'absent', 'leave', 'notMarked', 'eligible'].forEach((k) => { e.counts[k] += b.counts[k]; });
+        const sagg = countsAgg(b.counts, policy);
         if (sagg.eligible > 0 && sagg.percentage < threshold) e.defaulters++;
       });
     });
   const out = [...classes.values()].map((cls) => {
-    const agg = summarise(cls.rows, policy);
+    const agg = countsAgg(cls.counts, policy);
     return {
       key: cls.key, department: cls.department, programme: cls.programme,
       session: cls.session, semester: cls.semester, shift: cls.shift, group: cls.group,
@@ -414,7 +474,7 @@ function classWiseAttendance(db, { threshold = 75, studentVisible = null, subjec
       leave: agg.leave, eligible: agg.eligible, attended: agg.attended,
       percentage: agg.percentage, defaulters: cls.defaulters,
       subjects: [...cls.subjects.values()].map((e) => {
-        const sagg = summarise(e.rows, policy);
+        const sagg = countsAgg(e.counts, policy);
         return {
           subject: e.subject, code: e.code, lectures: e.lectureIds.size,
           present: sagg.present, late: sagg.late, absent: sagg.absent, leave: sagg.leave,
@@ -439,22 +499,19 @@ function classWiseAttendance(db, { threshold = 75, studentVisible = null, subjec
 function teacherWiseAttendance(db, { threshold = 75, teacherVisible = null } = {}) {
   const idx = buildIndex(db);
   const policy = policyOf(db);
-  const codeOf = (name, department) => {
-    const s = (db.subjects || []).find((x) => x.name === name && x.department === department)
-      || (db.subjects || []).find((x) => x.name === name);
-    return (s && s.code) || '';
-  };
+  const codeOf = subjectCodeLookup(db);
+  const rowIndex = makeRowIndex(db.lectures || []);
   const teachers = new Map();
   (db.teachers || [])
     .filter((t) => t.active !== false)
     .filter((t) => !teacherVisible || teacherVisible(t.teacherId || t.id))
     .forEach((t) => {
       const id = t.teacherId || t.id;
-      teachers.set(id, { teacherId: id, name: t.name, department: t.department || '', rows: [], entries: new Map() });
+      teachers.set(id, { teacherId: id, name: t.name, department: t.department || '', counts: emptyCounts(), entries: new Map() });
     });
   (db.students || []).forEach((s) => {
-    const perEntry = new Map();
-    studentRows(idx, s, db.lectures || []).forEach((r) => {
+    const perEntry = new Map(); // key -> { counts, teacherId }
+    studentRowsIndexed(idx, s, rowIndex).forEach((r) => {
       const t = teachers.get(r.lecture.teacherId);
       if (!t) return;
       const programme = s.programme || s.program || '';
@@ -464,31 +521,30 @@ function teacherWiseAttendance(db, { threshold = 75, teacherVisible = null } = {
         t.entries.set(key, {
           key, subject: r.lecture.subject, code: codeOf(r.lecture.subject, s.department),
           department: s.department, programme, session: s.session, semester,
-          shift: s.shift, group: s.groupName || '', lectureIds: new Set(), rows: [], defaulters: 0,
+          shift: s.shift, group: s.groupName || '', lectureIds: new Set(), counts: emptyCounts(), defaulters: 0,
         });
       }
       const e = t.entries.get(key);
       e.lectureIds.add(r.lecture.id);
-      e.rows.push(r);
-      t.rows.push(r);
-      if (!perEntry.has(key)) perEntry.set(key, []);
-      perEntry.get(key).push(r);
+      addStatus(e.counts, r.status);
+      addStatus(t.counts, r.status);
+      if (!perEntry.has(key)) perEntry.set(key, { counts: emptyCounts(), teacherId: r.lecture.teacherId });
+      addStatus(perEntry.get(key).counts, r.status);
     });
-    perEntry.forEach((rows, key) => {
-      const agg = summarise(rows, policy);
+    perEntry.forEach((b, key) => {
+      const agg = countsAgg(b.counts, policy);
       if (agg.eligible > 0 && agg.percentage < threshold) {
-        const tid = rows[0].lecture.teacherId;
-        teachers.get(tid).entries.get(key).defaulters++;
+        teachers.get(b.teacherId).entries.get(key).defaulters++;
       }
     });
   });
   const out = [...teachers.values()].map((t) => {
-    const agg = summarise(t.rows, policy);
+    const agg = countsAgg(t.counts, policy);
     return {
       teacherId: t.teacherId, name: t.name, department: t.department,
       eligible: agg.eligible, attended: agg.attended, percentage: agg.percentage,
       entries: [...t.entries.values()].map((e) => {
-        const eagg = summarise(e.rows, policy);
+        const eagg = countsAgg(e.counts, policy);
         return {
           key: e.key, subject: e.subject, code: e.code, department: e.department,
           programme: e.programme, session: e.session, semester: e.semester,
@@ -505,4 +561,4 @@ function teacherWiseAttendance(db, { threshold = 75, teacherVisible = null } = {
   return { threshold, teachers: out };
 }
 
-module.exports = { pct, scopeKey, sameScope, eachDate, buildIndex, isEligible, studentRows, summarise, studentStats, runReportQuery, policyOf, classWiseAttendance, teacherWiseAttendance };
+module.exports = { pct, scopeKey, sameScope, eachDate, buildIndex, isEligible, studentRows, makeRowIndex, studentRowsIndexed, summarise, studentStats, runReportQuery, policyOf, classWiseAttendance, teacherWiseAttendance };

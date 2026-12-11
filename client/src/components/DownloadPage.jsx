@@ -54,8 +54,8 @@ export default function DownloadPage() {
         <h1>RollSync App Download karen</h1>
         <p>
           Desktop aur mobile dono ke liye ek hi app — wahi account, wahi live data.
-          Teacher camera se QR scan bhi app me kar sakta hai. Koi alag file download nahi,
-          browser se seedha install hoti hai, bilkul free.
+          Teacher camera se QR scan bhi app me kar sakta hai. Browser se seedha
+          install karen, ya Android ke liye neeche se APK file download karen — bilkul free.
         </p>
         {installed ? (
           <p className="download-installed">✓ App install ho chuki hai — home screen / desktop se RollSync kholen.</p>
@@ -93,6 +93,27 @@ export default function DownloadPage() {
             <li><strong>Install RollSync App</strong> button dabayen, phir <strong>Install</strong> confirm karen.</li>
             <li>Button na aye to Chrome menu (⋮) → <strong>Install app</strong> / <strong>Add to Home Screen</strong> chunen.</li>
             <li>RollSync ka icon home screen par aa jayega — tap karen aur login karen.</li>
+          </ol>
+        </section>
+
+        <section className={`card download-card ${platform === 'android' ? 'download-card-current' : ''}`}>
+          <h2>🤖 Android APK (asal app file)</h2>
+          <p>
+            Browser install ke ilawa RollSync ki <strong>APK file</strong> bhi hai —
+            download kar ke install karen, camera se QR scan app ke andar hota hai.
+            Size sirf takreeban 0.2 MB hai.
+          </p>
+          <p>
+            <a className="btn download-install-btn" href="/RollSync.apk" download="RollSync.apk">
+              ⬇ RollSync.apk Download karen (v1.0.0)
+            </a>
+          </p>
+          <ol className="help-steps">
+            <li>Upar wale button se <strong>RollSync.apk</strong> download karen.</li>
+            <li>Download hui file par tap karen.</li>
+            <li>Android pehli dafa ijazat mangega — <strong>“Install unknown apps”</strong> me apne browser ko allow karen, phir <strong>Install</strong> dabayen. Ye warning har Play Store se bahar wali app par ati hai.</li>
+            <li>Google Play Protect roke to <strong>“Install anyway”</strong> chunen.</li>
+            <li>RollSync ka icon home screen par aa jayega — khol kar wahi account se login karen.</li>
           </ol>
         </section>
 
