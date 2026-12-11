@@ -239,9 +239,11 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
   color: #fff; display: flex; flex-direction: column; overflow-y: auto;
   transition: transform .25s ease;
 }
-.side-head { text-align: center; padding: 18px 16px 12px; }
+.side-head { text-align: center; padding: 14px 8px 8px; }
 /* Owner 2026-12-11: dark-UI glowing logo directly on the navy
-   sidebar (black extracted to transparency, glow preserved). */
+   sidebar (black extracted to transparency). 2026-12-12: glow
+   reduced in asset + larger display after 'ye kya krdiya'
+   (washed-out/unreadable at sidebar size). */
 .side-logo-card { padding: 0; }
 .side-logo-card img { width: 100%; height: auto; display: block; }
 .side-nav { padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; }
