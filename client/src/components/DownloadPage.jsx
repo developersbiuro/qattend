@@ -131,7 +131,7 @@ export default function DownloadPage() {
                       <span className="dl-btn-icon" aria-hidden="true">🤖</span>
                       <span className="dl-btn-text">
                         <strong>Android APK</strong>
-                        <small>Download karen · v1.0.0 · 0.18 MB</small>
+                        <small>Download karen · v1.0.1 · 0.19 MB</small>
                       </span>
                     </a>
                     {promptEvent && (
@@ -232,7 +232,7 @@ export default function DownloadPage() {
               <div className="dl-card-btns">
                 <a className="dl-card-btn dl-card-btn-primary" href="/RollSync.apk" download="RollSync.apk">
                   🤖 APK Download karen
-                  <small>RollSync.apk · v1.0.0 · 0.18 MB</small>
+                  <small>RollSync.apk · v1.0.1 · 0.19 MB</small>
                 </a>
               </div>
               <ol className="dl-steps">
