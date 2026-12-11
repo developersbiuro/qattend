@@ -303,7 +303,20 @@ function migrate(data) {
     if (typeof x.subjectType !== 'string' || !x.subjectType) { x.subjectType = 'Theory'; changed = true; }
     if (!Array.isArray(x.programmes)) { x.programmes = x.programme ? [x.programme] : []; changed = true; }
     if (typeof x.typicalSemester !== 'string') { x.typicalSemester = x.semester || ''; changed = true; }
+    /* Phase 4 (shared subjects): a catalogue subject may be marked
+       shared/common (e.g. THQ) and offered across departments from
+       ONE record. Existing subjects start NOT shared — nothing
+       about their current applicability changes. */
+    if (typeof x.shared !== 'boolean') { x.shared = false; changed = true; }
   });
+  /* Phase 5 (leave documents): attachment bytes live in the records
+     layer's leavedocuments collection; the document array is the
+     demo/rollback copy, exactly like offerings. */
+  if (!Array.isArray(data.leaveDocuments)) { data.leaveDocuments = []; changed = true; }
+  if (!Number.isFinite(Number(data.counters && data.counters.leaveDocument))) {
+    if (!data.counters) data.counters = {};
+    data.counters.leaveDocument = 0; changed = true;
+  }
   /* Phase 10A — ONE-TIME stamped seeding of the two reference
      period templates (Evening Mon-Thu + Evening Friday, modelled on
      the college paper timetable). The stamp guarantees this never

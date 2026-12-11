@@ -872,6 +872,8 @@ function WhatsAppAlertsCard() {
 function AnnouncementCard() {
   const [audience, setAudience] = useState('all');
   const [message, setMessage] = useState('');
+  const [startsAt, setStartsAt] = useState('');
+  const [expiresAt, setExpiresAt] = useState('');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
@@ -880,9 +882,12 @@ function AnnouncementCard() {
     if (!message.trim()) { setErr('Write the announcement first.'); return; }
     setBusy(true);
     try {
-      const r = await api.post('/api/notifications/announce', { audience, message: message.trim() });
-      setMsg(`Announcement sent to ${r.sent} recipient(s). It appears under their bell icon.`);
-      setMessage('');
+      const r = await api.post('/api/notifications/announce', {
+        audience, message: message.trim(),
+        startsAt: startsAt || null, expiresAt: expiresAt || null,
+      });
+      setMsg(`Announcement sent to ${r.sent} recipient(s). It appears under their bell icon${startsAt ? ` from ${startsAt}` : ''} and auto-expires ${String(r.expiresAt || '').slice(0, 10)}.`);
+      setMessage(''); setStartsAt(''); setExpiresAt('');
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
   }
@@ -904,6 +909,14 @@ function AnnouncementCard() {
         <div>
           <label>Announcement</label>
           <input value={message} onChange={(e) => setMessage(e.target.value)} placeholder="e.g. College will remain closed tomorrow" />
+        </div>
+        <div style={{ maxWidth: 170 }}>
+          <label>Show from (optional)</label>
+          <input type="date" value={startsAt} onChange={(e) => setStartsAt(e.target.value)} />
+        </div>
+        <div style={{ maxWidth: 170 }}>
+          <label>Expires (default 30 days)</label>
+          <input type="date" value={expiresAt} onChange={(e) => setExpiresAt(e.target.value)} />
         </div>
         <div style={{ flex: '0 0 auto' }}>
           <button className="btn amber" onClick={post} disabled={busy}>{busy ? 'Sending…' : 'Post Announcement'}</button>
@@ -934,7 +947,7 @@ const ACADEMIC_KIND_META = [
 const TEMPLATE_DAY_LABELS = { standard: 'Mon to Thu (standard)', friday: 'Friday', examination: 'Examination', special: 'Special' };
 function AcademicStructure({ data, refresh }) {
   const [kind, setKind] = useState('departments');
-  const blankForm = { name: '', department: '', code: '', programme: '', programmes: [], semester: '', typicalSemester: '', session: '', teacherId: '', creditHours: '', theoryHours: '', practicalHours: '', subjectType: 'Theory', shift: '', rollFrom: '', rollTo: '', type: 'Classroom', dayType: 'standard', periods: [{ number: 1, start: '08:00', end: '08:50' }] };
+  const blankForm = { name: '', department: '', code: '', programme: '', programmes: [], shared: false, semester: '', typicalSemester: '', session: '', teacherId: '', creditHours: '', theoryHours: '', practicalHours: '', subjectType: 'Theory', shift: '', rollFrom: '', rollTo: '', type: 'Classroom', dayType: 'standard', periods: [{ number: 1, start: '08:00', end: '08:50' }] };
   const [form, setForm] = useState(blankForm);
   const [editingId, setEditingId] = useState('');
   const [msg, setMsg] = useState('');
@@ -958,7 +971,7 @@ function AcademicStructure({ data, refresh }) {
       name: r.name || '', department: r.department || '', code: r.code || '',
       programme: r.programme || '', programmes: Array.isArray(r.programmes) ? r.programmes : (r.programme ? [r.programme] : []),
       semester: r.semester || '', typicalSemester: r.typicalSemester || r.semester || '',
-      session: r.session || '', teacherId: r.teacherId || '',
+      session: r.session || '', teacherId: r.teacherId || '', shared: r.shared === true,
       creditHours: r.creditHours ?? '', theoryHours: r.theoryHours ?? '', practicalHours: r.practicalHours ?? '',
       subjectType: r.subjectType || 'Theory', shift: r.shift || '',
       rollFrom: r.rollFrom ?? '', rollTo: r.rollTo ?? '',
@@ -1026,7 +1039,7 @@ function AcademicStructure({ data, refresh }) {
           {kind === 'subjects' && (
             <>
               <div><label>Department</label>
-                <select value={form.department} onChange={(e) => setForm((f) => ({ ...f, department: e.target.value, programmes: [] }))} required>
+                <select value={form.department} onChange={(e) => setForm((f) => ({ ...f, department: e.target.value, programmes: f.shared ? f.programmes : [] }))} required>
                   <option value="">Select…</option>
                   {lists.departments.map((d) => <option key={d} value={d}>{d}</option>)}
                 </select></div>
@@ -1049,16 +1062,24 @@ function AcademicStructure({ data, refresh }) {
                   <option value="">No teacher assigned</option>
                   {(data.teachers || []).map((t) => <option key={t.teacherId} value={t.teacherId}>{t.name} ({t.teacherId}){t.active === false ? ' — deactivated' : ''}</option>)}
                 </select></div>
-              <div style={{ flexBasis: '100%' }}><label>Programmes this subject applies to</label>
+              <div style={{ flexBasis: '100%' }}>
+                <label style={{ display: 'inline-flex', gap: 8, alignItems: 'center', fontWeight: 600 }}>
+                  <input type="checkbox" checked={form.shared === true}
+                    onChange={(e) => setForm((f) => ({ ...f, shared: e.target.checked, programmes: e.target.checked ? f.programmes : f.programmes.filter((x) => programmesForDepartment(data, f.department).includes(x)) }))} />
+                  Shared / common subject — one record offered across departments (e.g. THQ)
+                </label>
+                <div className="muted" style={{ fontSize: 12 }}>Shared subjects can be offered to classes of any department; tick the programmes it applies to below (none ticked = all programmes).</div>
+              </div>
+              <div style={{ flexBasis: '100%' }}><label>Programmes this subject applies to{form.shared ? ' (all departments)' : ''}</label>
                 <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                  {programmesForDepartment(data, form.department).map((prog) => (
+                  {(form.shared ? lists.programmes : programmesForDepartment(data, form.department)).map((prog) => (
                     <label key={prog} style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400 }}>
                       <input type="checkbox" checked={form.programmes.includes(prog)}
                         onChange={(e) => set('programmes', e.target.checked ? [...form.programmes, prog] : form.programmes.filter((x) => x !== prog))} /> {prog}
                     </label>
                   ))}
-                  {!form.department && <span className="muted">Choose a department first.</span>}
-                  {form.department && programmesForDepartment(data, form.department).length === 0 && <span className="muted">No programmes assigned to this department yet.</span>}
+                  {!form.shared && !form.department && <span className="muted">Choose a department first.</span>}
+                  {!form.shared && form.department && programmesForDepartment(data, form.department).length === 0 && <span className="muted">No programmes assigned to this department yet.</span>}
                 </div></div>
             </>
           )}
@@ -1158,7 +1179,7 @@ function AcademicStructure({ data, refresh }) {
       <table><thead><tr><th>Name</th>{kind === 'subjects' && <><th>Department</th><th>Code</th><th>Type</th><th>Hours (Cr/Th/Pr)</th><th>Programmes</th><th>Typical Sem.</th><th>Assigned Teacher</th></>}{kind === 'programmes' && <th>Department</th>}{kind === 'groups' && <><th>Class</th><th>Roll Range</th></>}{kind === 'rooms' && <th>Type</th>}{kind === 'periodTemplates' && <><th>Day Type</th><th>Shift</th><th>Periods</th></>}<th>Status</th><th>Actions</th></tr></thead>
         <tbody>{rows.map((r) => (
           <tr key={r.id} style={r.active === false ? { opacity: 0.65 } : {}}>
-            <td><b>{r.name}</b></td>
+            <td><b>{r.name}</b>{kind === 'subjects' && r.shared === true && <> <span className="chip present">Shared</span></>}</td>
             {kind === 'subjects' && <><td>{r.department}</td><td>{r.code || '—'}</td><td>{r.subjectType || 'Theory'}</td><td>{[r.creditHours, r.theoryHours, r.practicalHours].map((v) => (v === null || v === undefined ? '—' : v)).join(' / ')}</td><td>{(Array.isArray(r.programmes) && r.programmes.length ? r.programmes.join(', ') : r.programme) || '—'}</td><td>{r.typicalSemester || r.semester || '—'}</td>
               <td>{!r.teacherId
                 ? <span className="chip absent">No teacher assigned</span>

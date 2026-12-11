@@ -1,5 +1,39 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { formatPkPhone } from '../phone.js';
+import { api } from '../api.js';
+
+/* Phase 5 (leave documents): view/download the attached supporting
+   document (PDF/JPG/PNG ≤ 5 MB). The server authorizes every
+   access (Admin/HOD, assigned teacher, owning student) and
+   audit-logs it; this button only fetches with the session token. */
+export function LeaveDocumentButton({ leave }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  if (!leave || !leave.document) return null;
+  async function open() {
+    setBusy(true); setErr('');
+    try {
+      const { blob, filename } = await api.download(`/api/leaves/${leave.id}/document`);
+      const url = URL.createObjectURL(blob);
+      const win = window.open(url, '_blank');
+      if (!win) {
+        const a = document.createElement('a');
+        a.href = url; a.download = filename; a.click();
+      }
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+  const kb = Math.max(1, Math.round((leave.document.size || 0) / 1024));
+  return (
+    <span className="no-print" style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+      <button type="button" className="btn small ghost" onClick={open} disabled={busy}>
+        {busy ? 'Opening…' : `📎 ${leave.document.fileName} (${kb} KB)`}
+      </button>
+      {err && <span className="error" style={{ padding: '2px 8px' }}>{err}</span>}
+    </span>
+  );
+}
 
 // The formal leave application letter (international standard format).
 // Used in the Teacher / Super Admin leave view and when a student prints
@@ -25,6 +59,7 @@ export default function LeaveLetter({ leave: l, footerExtra = null }) {
         </tbody>
       </table>
       <div className="la-reason"><b>Reason:</b> {l.reason}{l.reasonDetail ? ` — ${l.reasonDetail}` : ''}</div>
+      {l.document && <div className="la-reason"><b>Attached document:</b> {l.document.fileName}</div>}
       <div className="la-sign">
         <div className="sig-name">{l.signedBy || l.studentName}</div>
         <div className="sig-line">Signature of the Applicant</div>

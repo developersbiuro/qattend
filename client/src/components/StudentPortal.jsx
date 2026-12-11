@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { HelpButton } from './Help.jsx';
 import { api, LEAVE_REASONS } from '../api.js';
 import QrCard from './QrCard.jsx';
-import LeaveLetter from './LeaveLetter.jsx';
+import LeaveLetter, { LeaveDocumentButton } from './LeaveLetter.jsx';
 import { ChangePassword } from './TeacherPortal.jsx';
 import { I, HeroRow, StatCard, AttendanceChart, QuickActions, RecentActivity } from './Dashboard.jsx';
 import { NewsSection, LatestNews } from './News.jsx';
@@ -123,6 +123,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
     contact: formatPkPhone(student.phone),
   });
   const [leave, setLeave] = useState(blankLeave);
+  const [leaveFile, setLeaveFile] = useState(null);
   const [printLeaveId, setPrintLeaveId] = useState(null);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -269,9 +270,23 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
     e.preventDefault();
     setMsg(''); setErr('');
     try {
-      await api.post('/api/leaves', { studentId: student.id, ...leave });
+      /* Phase 5: optional supporting document (PDF/JPG/PNG ≤ 5 MB),
+         sent as base64; the server verifies the real file type. */
+      let document = null;
+      if (leaveFile) {
+        if (leaveFile.size > 5 * 1024 * 1024) { setErr('Document is larger than 5 MB — please compress the scan/photo and try again.'); return; }
+        const dataBase64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+          reader.onerror = reject;
+          reader.readAsDataURL(leaveFile);
+        });
+        document = { fileName: leaveFile.name, dataBase64 };
+      }
+      await api.post('/api/leaves', { studentId: student.id, ...leave, document });
       setMsg('Leave application submitted — your teacher will review it.');
       setLeave(blankLeave());
+      setLeaveFile(null);
       load();
     } catch (ex) { setErr(ex.message); }
   }
@@ -512,6 +527,10 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
             </select>
             <label>Details (optional)</label>
             <input value={leave.reasonDetail} onChange={(e) => setLeave({ ...leave, reasonDetail: e.target.value })} placeholder="Any extra detail about the reason…" />
+            <label>Supporting Document (optional — medical certificate etc., PDF/JPG/PNG, max 5 MB)</label>
+            <input type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+              onChange={(e) => setLeaveFile(e.target.files && e.target.files[0] ? e.target.files[0] : null)} />
+            {leaveFile && <p className="muted" style={{ marginTop: 4 }}>Attached: {leaveFile.name} ({Math.max(1, Math.round(leaveFile.size / 1024))} KB) — only your teachers and the Admin/HOD can view it.</p>}
             <label>Contact Number (during leave)</label>
             <PhoneInput value={leave.contact} onChange={(v) => setLeave({ ...leave, contact: v })} required />
             <p className="muted" style={{ marginTop: 6 }}>Date of Application: {new Date().toISOString().slice(0, 10)} — set automatically when you submit online, and your name ({student.name}) is applied as your electronic signature automatically. On the printed copy, the Date and Signature lines are left blank so you can write and sign by hand.</p>
@@ -534,6 +553,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
                 {l.status === 'Pending' && (
                   <button type="button" className="btn small red no-print" onClick={() => withdrawLeave(l)}>Withdraw</button>
                 )}
+                <LeaveDocumentButton leave={l} />
                 <button type="button" className="btn small no-print" onClick={() => printLeave(l.id)}>🖨 Print</button>
               </span>
             </div>

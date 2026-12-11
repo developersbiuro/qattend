@@ -36,6 +36,7 @@ function NewsBadges({ item, isAdmin }) {
       {isAdmin && <span className="chip none">For: {item.audience}</span>}
       {item.archived && <span className="chip cancelled">Archived</span>}
       {item.expired && <span className="chip warn">Expired</span>}
+      {item.scheduled && <span className="chip leave">Scheduled</span>}
     </span>
   );
 }
@@ -51,6 +52,7 @@ function NewsCard({ item, isAdmin, actions }) {
       <div className="news-meta muted">
         <span>{fmtNewsDate(item.publishedAt || item.createdAt)}</span>
         <span>• by {item.authorName || 'Admin'}</span>
+        {item.startsAt && <span>• starts {fmtNewsDate(item.startsAt)}</span>}
         {item.expiresAt && <span>• expires {fmtNewsDate(item.expiresAt)}</span>}
       </div>
       {actions && <div className="news-actions">{actions}</div>}
@@ -99,7 +101,7 @@ export function LatestNews({ goTo, items: itemsProp = null }) {
 }
 
 const blankForm = () => ({
-  title: '', body: '', category: 'Notice', audience: 'All', pinned: false, expiresAt: '',
+  title: '', body: '', category: 'Notice', audience: 'All', pinned: false, startsAt: '', expiresAt: '',
 });
 
 export function NewsSection({ isAdmin = false }) {
@@ -118,7 +120,8 @@ export function NewsSection({ isAdmin = false }) {
     .catch((ex) => { setErr(ex.message); setItems([]); });
   useEffect(() => { load(); }, []);
 
-  const live = (items || []).filter((n) => !n.archived && !n.expired);
+  const live = (items || []).filter((n) => !n.archived && !n.expired && !n.scheduled);
+  const scheduled = (items || []).filter((n) => n.scheduled && !n.archived && !n.expired);
   const archived = (items || []).filter((n) => n.archived || n.expired);
   const q = search.trim().toLowerCase();
   const shown = live.filter((n) =>
@@ -136,6 +139,7 @@ export function NewsSection({ isAdmin = false }) {
     setForm({
       title: item.title, body: item.body, category: item.category,
       audience: item.audience, pinned: !!item.pinned,
+      startsAt: item.startsAt ? String(item.startsAt).slice(0, 10) : '',
       expiresAt: item.expiresAt ? String(item.expiresAt).slice(0, 10) : '',
     });
     setShowForm(true);
@@ -146,14 +150,16 @@ export function NewsSection({ isAdmin = false }) {
   async function submit(e) {
     e.preventDefault();
     setBusy(true); setMsg(''); setErr('');
-    const payload = { ...form, expiresAt: form.expiresAt || null };
+    const payload = { ...form, startsAt: form.startsAt || null, expiresAt: form.expiresAt || null };
     try {
       if (editingId) {
         await api.put(`/api/news/${editingId}`, payload);
         setMsg('News updated.');
       } else {
         const r = await api.post('/api/news', payload);
-        setMsg(`News published — alert sent to ${r.notified != null ? r.notified : 0} recipient(s).`);
+        setMsg(r.scheduled
+          ? `News scheduled — it will publish and alert the audience on ${form.startsAt}.`
+          : `News published — alert sent to ${r.notified != null ? r.notified : 0} recipient(s).`);
       }
       setShowForm(false);
       setEditingId(null);
@@ -226,6 +232,11 @@ export function NewsSection({ isAdmin = false }) {
               </select>
             </div>
             <div>
+              <label>Start date (optional)</label>
+              <input type="date" value={form.startsAt}
+                onChange={(e) => setForm({ ...form, startsAt: e.target.value })} />
+            </div>
+            <div>
               <label>Expiry date (optional)</label>
               <input type="date" value={form.expiresAt}
                 onChange={(e) => setForm({ ...form, expiresAt: e.target.value })} />
@@ -240,7 +251,7 @@ export function NewsSection({ isAdmin = false }) {
           </div>
           {!editingId && (
             <p className="muted" style={{ marginTop: 8 }}>
-              Publishing sends an in-app alert to the whole audience — for “All” and “Students”, every student gets the alert.
+              Publishing sends an in-app alert to the whole audience — for “All” and “Students”, every student gets the alert. A future start date schedules it: hidden until that date, then published + alerted automatically. Expired news auto-archives.
             </p>
           )}
           <div className="news-actions">
@@ -280,6 +291,16 @@ export function NewsSection({ isAdmin = false }) {
         <NewsCard key={item.id} item={item} isAdmin={isAdmin}
           actions={isAdmin ? adminActions(item) : null} />
       ))}
+
+      {isAdmin && scheduled.length > 0 && (
+        <div className="news-archived">
+          <h3>Scheduled</h3>
+          <p className="muted">Hidden from readers until the start date — then published and alerted automatically.</p>
+          {scheduled.map((item) => (
+            <NewsCard key={item.id} item={item} isAdmin actions={adminActions(item)} />
+          ))}
+        </div>
+      )}
 
       {isAdmin && archived.length > 0 && (
         <div className="news-archived">

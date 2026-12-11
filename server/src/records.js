@@ -107,6 +107,7 @@ const docBackend = {
     if (!Array.isArray(db.offerings)) db.offerings = [];
     if (!Array.isArray(db.teachingAssignments)) db.teachingAssignments = [];
     if (!Array.isArray(db.teacherAttendance)) db.teacherAttendance = [];
+    if (!Array.isArray(db.leaveDocuments)) db.leaveDocuments = [];
     return db;
   },
   async list(kind) { return [...this.arrays()[kind]]; },
@@ -226,6 +227,29 @@ const docBackend = {
     Object.assign(rec, patch); docSource.persist();
     return rec;
   },
+  /* Phase 5 (leave documents): one attachment per leave application.
+     The bytes live HERE (own collection in production), never on the
+     leave record or in the main document's hot path — a 5 MB scan
+     must not ride along with every document load/save. In doc/demo
+     mode the array sits in the main document (demo only). */
+  async getLeaveDocumentByLeaveId(leaveId) { return this.arrays().leaveDocuments.find((d) => d.leaveId === leaveId) || null; },
+  async insertLeaveDocument(doc) {
+    const db = this.arrays();
+    if (db.leaveDocuments.some((d) => d.id === doc.id)) throw dupError('leave document id');
+    if (db.leaveDocuments.some((d) => d.leaveId === doc.leaveId)) throw dupError('leave document leave');
+    db.leaveDocuments.push(doc); docSource.persist();
+    return doc;
+  },
+  async updateLeaveDocumentById(id, patch) {
+    const db = this.arrays();
+    const rec = db.leaveDocuments.find((d) => d.id === id);
+    if (!rec) return null;
+    Object.assign(rec, patch); docSource.persist();
+    return rec;
+  },
+  async countLeaveDocumentsForStudent(studentId) {
+    return this.arrays().leaveDocuments.filter((d) => d.studentId === studentId).length;
+  },
   async removeByIds(kind, ids) {
     const db = this.arrays();
     const set = new Set(ids || []);
@@ -246,6 +270,7 @@ let AuditModel = null;
 let OfferingModel = null;
 let TeachingAssignmentModel = null;
 let TeacherAttendanceModel = null;
+let LeaveDocumentModel = null;
 
 function bindMongo(mongoose) {
   if (LectureModel) return;
@@ -299,6 +324,14 @@ function bindMongo(mongoose) {
   teacherAttendanceSchema.index({ teacherId: 1, date: 1 }, { unique: true });
   teacherAttendanceSchema.index({ date: 1 });
   TeacherAttendanceModel = mongoose.models.RollSyncTeacherAttendance || mongoose.model('RollSyncTeacherAttendance', teacherAttendanceSchema);
+  const leaveDocumentSchema = new mongoose.Schema({
+    id: { type: String, unique: true },
+    seq: Number,
+  }, { ...loose, collection: 'leavedocuments' });
+  /* One attachment per leave application, enforced by MongoDB. */
+  leaveDocumentSchema.index({ leaveId: 1 }, { unique: true });
+  leaveDocumentSchema.index({ studentId: 1 });
+  LeaveDocumentModel = mongoose.models.RollSyncLeaveDocument || mongoose.model('RollSyncLeaveDocument', leaveDocumentSchema);
   OfferingModel = mongoose.models.RollSyncOffering || mongoose.model('RollSyncOffering', offeringSchema);
   TeachingAssignmentModel = mongoose.models.RollSyncTeachingAssignment || mongoose.model('RollSyncTeachingAssignment', teachingAssignmentSchema);
 }
@@ -311,7 +344,7 @@ const strip = (d) => {
 
 const mongoBackend = {
   name: 'mongo',
-  models: () => ({ lectures: LectureModel, attendance: AttendanceModel, audit: AuditModel, offerings: OfferingModel, teachingAssignments: TeachingAssignmentModel, teacherAttendance: TeacherAttendanceModel }),
+  models: () => ({ lectures: LectureModel, attendance: AttendanceModel, audit: AuditModel, offerings: OfferingModel, teachingAssignments: TeachingAssignmentModel, teacherAttendance: TeacherAttendanceModel, leaveDocuments: LeaveDocumentModel }),
   async list(kind) {
     const docs = await this.models()[kind].find({}).lean();
     return docs.map(strip).sort(bySeq);
@@ -381,6 +414,17 @@ const mongoBackend = {
   async updateTeacherAttendanceById(id, patch) {
     const d = await TeacherAttendanceModel.findOneAndUpdate({ id }, { $set: patch }, { new: true }).lean();
     return strip(d);
+  },
+  async getLeaveDocumentByLeaveId(leaveId) {
+    return strip(await LeaveDocumentModel.findOne({ leaveId }).lean());
+  },
+  async insertLeaveDocument(doc) { await LeaveDocumentModel.create({ ...doc, seq: seqOf(doc) }); return doc; },
+  async updateLeaveDocumentById(id, patch) {
+    const d = await LeaveDocumentModel.findOneAndUpdate({ id }, { $set: patch }, { new: true }).lean();
+    return strip(d);
+  },
+  async countLeaveDocumentsForStudent(studentId) {
+    return LeaveDocumentModel.countDocuments({ studentId });
   },
   async removeByIds(kind, ids) {
     if (!ids || !ids.length) return 0;
@@ -483,6 +527,28 @@ async function createTeacherAttendance(doc) {
 }
 async function updateTeacherAttendance(id, patch) { return backend().updateTeacherAttendanceById(id, patch); }
 async function removeRecordsByIds(kind, ids) { return backend().removeByIds(kind, ids); }
+async function getLeaveDocumentByLeaveId(leaveId) { return backend().getLeaveDocumentByLeaveId(leaveId); }
+async function countLeaveDocumentsForStudent(studentId) { return backend().countLeaveDocumentsForStudent(studentId); }
+/* Insert-or-replace the one attachment of a leave (student may swap
+   the file while the application is still Pending). */
+async function saveLeaveDocument(doc) {
+  const b = backend();
+  const existing = await b.getLeaveDocumentByLeaveId(doc.leaveId);
+  if (existing) return b.updateLeaveDocumentById(existing.id, { ...doc, id: existing.id });
+  try {
+    await b.insertLeaveDocument(doc);
+    return doc;
+  } catch (err) {
+    if (err && err.code === 11000) {
+      const winner = await b.getLeaveDocumentByLeaveId(doc.leaveId);
+      if (winner) return b.updateLeaveDocumentById(winner.id, { ...doc, id: winner.id });
+      const retry = { ...doc, id: fallbackId(doc.id) };
+      await b.insertLeaveDocument(retry);
+      return retry;
+    }
+    throw err;
+  }
+}
 
 /* Phase 10C index migration: the pre-10C lecture unique index has no
    groupId, so MongoDB itself would reject parallel group lectures.
@@ -812,6 +878,7 @@ module.exports = {
   listLectures, listAttendance, listAudit, listRecentAudit, listOfferings, getOfferingById, createOffering, updateOffering,
   listTeachingAssignments, getTeachingAssignmentById, createTeachingAssignment, updateTeachingAssignment, removeRecordsByIds,
   listTeacherAttendance, getTeacherAttendance, createTeacherAttendance, updateTeacherAttendance, teacherAttendanceKeyOf,
+  getLeaveDocumentByLeaveId, saveLeaveDocument, countLeaveDocumentsForStudent,
   findLectureByKey, getLectureById, createLecture,
   findAttendance, attendanceForLecture, attendanceForStudent, insertAttendance, updateAttendance, removeAttendance,
   updateLecture, removeLecture, lectureLifecycleDefaults, backfillLectureLifecycle,

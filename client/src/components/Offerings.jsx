@@ -58,13 +58,16 @@ export function OfferingsSection({ data, refresh, goTo }) {
     ...extraSubjects.filter((x) => !(data.subjects || []).some((s) => s.id === x.id)),
   ], [data.subjects, extraSubjects]);
 
-  /* Subject picker: this department's subjects plus any subject whose
-     programme applicability names the chosen programme (service
-     subjects). Code + name, like the paper timetable. */
+  /* Subject picker: this department's subjects plus SHARED/common
+     subjects (Phase 4, e.g. THQ) whose programme applicability
+     allows the chosen programme (none listed = all programmes).
+     A normal subject of another department never appears. */
   const subjectOptions = useMemo(() => allSubjects.filter((s) => {
     if (!s || typeof s !== 'object' || s.active === false) return false;
+    if (s.department === form.department) return true;
+    if (s.shared !== true) return false;
     const progs = Array.isArray(s.programmes) ? s.programmes : [];
-    return s.department === form.department
+    return progs.length === 0
       || progs.some((p) => String(p).toLowerCase() === String(form.programme).toLowerCase());
   }), [allSubjects, form.department, form.programme]);
 
@@ -252,7 +255,7 @@ export function OfferingsSection({ data, refresh, goTo }) {
               <select value={form.subjectId} onChange={(e) => set({ subjectId: e.target.value })} required>
                 <option value="">Select subject…</option>
                 {subjectOptions.map((s) => (
-                  <option key={s.id} value={s.id}>{s.code && s.code !== s.name ? `${s.code} — ` : ''}{s.name}</option>
+                  <option key={s.id} value={s.id}>{s.code && s.code !== s.name ? `${s.code} — ` : ''}{s.name}{s.shared === true ? ` (Shared${s.department !== form.department ? ` · ${s.department}` : ''})` : ''}</option>
                 ))}
                 {editingId && form.subjectId && !subjectOptions.some((s) => s.id === form.subjectId) && (
                   <option value={form.subjectId}>{(rows || []).find((o) => o.id === editingId)?.subjectName || 'Current subject'}</option>
@@ -350,7 +353,7 @@ export function OfferingsSection({ data, refresh, goTo }) {
                 <tbody>
                   {items.map((o) => (
                     <tr key={o.id} style={o.active === false ? { opacity: 0.55 } : undefined}>
-                      <td><b>{o.subjectLabel || o.subjectName}</b>
+                      <td><b>{o.subjectLabel || o.subjectName}</b>{o.subjectShared && <> <span className="chip present">Shared</span></>}
                         <div className="muted" style={{ fontSize: 12 }}>{o.classLabel}</div></td>
                       <td>{o.academicYear || '—'}</td>
                       <td>{o.effectiveFrom || o.effectiveTo ? `${o.effectiveFrom || '…'} → ${o.effectiveTo || '…'}` : '—'}</td>

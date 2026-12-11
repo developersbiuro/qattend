@@ -5,7 +5,7 @@ let jsQRPromise = null;
 const loadJsQR = () => (jsQRPromise ||= import('jsqr').then((m) => m.default));
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES, academicLists, groupsForScope, programmesForDepartment, semestersForProgramme, semesterMaxForProgramme, fixSemesterFor } from '../api.js';
 const QrCard = lazy(() => import('./QrCard.jsx'));
-import LeaveLetter from './LeaveLetter.jsx';
+import LeaveLetter, { LeaveDocumentButton } from './LeaveLetter.jsx';
 import WhatsAppButton from './WhatsAppButton.jsx';
 import PhoneInput from './PhoneInput.jsx';
 import { formatPkPhone, canonicalPkPhone, isValidPkMobile } from '../phone.js';
@@ -1767,7 +1767,7 @@ export function Scanner({ data, teacher }) {
                     <button className="btn small green" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Present')}>Present</button>
                     <button className="btn small amber" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Late')}>Late</button>
                     <button className="btn small red" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Absent')}>Absent</button>
-                    <WhatsAppButton phone={s.phone} label="WhatsApp" message={contactMessage({ studentName: s.name, sender: senderName() })} />
+                  <WhatsAppButton phone={s.phone} label="WhatsApp" message={contactMessage({ studentName: s.name, sender: senderName() })} />
                   </>)}
               </div>
             </div>
@@ -1920,6 +1920,7 @@ export function Leaves({ approverName = '', isAdmin = false, data = null }) {
                       pending → plain contact text; opens the logged-in
                       staff member's own WhatsApp. Phone from the
                       student record, else the leave contact number. */}
+                  <LeaveDocumentButton leave={l} />
                   <WhatsAppButton
                     phone={((data && data.students) || []).find((s) => s.id === l.studentId || String(s.collegeRoll) === String(l.collegeRoll))?.phone || l.contact}
                     message={leaveMessage({ studentName: l.studentName, status: l.status, fromDate: l.fromDate, toDate: l.toDate, sender: senderName() })} />

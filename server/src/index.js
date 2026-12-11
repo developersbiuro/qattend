@@ -68,6 +68,10 @@ app.use((req, res, next) => {
   next();
 });
 
+/* Phase 5 (leave documents): a 5 MB attachment travels as base64
+   JSON (~6.7 MB), so the leave routes get a larger parser limit.
+   Every other route keeps the tight 2 MB limit below. */
+app.use('/api/leaves', express.json({ limit: '8mb' }));
 app.use(express.json({ limit: '2mb' }));
 
 /* BUG-02 (2026-12-11): a malformed JSON body is the client's error,
@@ -387,13 +391,23 @@ function catalogueFields(b, base, department) {
   } else {
     programmes = subjectProgrammesOf(cur);
   }
+  /* Phase 4 (shared subjects): `shared` marks a common subject
+     (e.g. THQ — Translation of Holy Quran) that ONE catalogue
+     record offers across departments. Only a shared subject may
+     list programmes of other departments in its applicability;
+     a normal subject keeps the strict own-department rule. */
+  let shared = cur.shared === true;
+  if (b.shared !== undefined) {
+    if (typeof b.shared !== 'boolean') return { error: 'Shared must be true or false.' };
+    shared = b.shared;
+  }
   for (const prog of programmes) {
     if (!academicRecord('programmes', prog)) {
       return { error: `Programme "${prog}" does not exist — add it in Academic Structure first.` };
     }
     const pd = programmeDepartmentOf(prog);
-    if (pd && department && pd.toLowerCase() !== String(department).trim().toLowerCase()) {
-      return { error: `Programme ${prog} belongs to the ${pd} department — a ${department} subject cannot list it.` };
+    if (pd && department && pd.toLowerCase() !== String(department).trim().toLowerCase() && !shared) {
+      return { error: `Programme ${prog} belongs to the ${pd} department — a ${department} subject cannot list it unless the subject is marked Shared (common subject offered across departments).` };
     }
   }
   let typicalSemester = cur.typicalSemester !== undefined ? cur.typicalSemester : (cur.semester || '');
@@ -405,7 +419,7 @@ function catalogueFields(b, base, department) {
   return {
     fields: {
       creditHours: credit.value, theoryHours: theory.value, practicalHours: practical.value,
-      subjectType, programmes,
+      subjectType, programmes, shared,
       /* Legacy mirrors kept in sync for older screens/clients. */
       programme: programmes[0] || '', typicalSemester, semester: typicalSemester,
     },
@@ -605,12 +619,17 @@ function clientIp(req) {
    see throttleGateSafe. */
 async function throttleGate(req, res, accountKey, accountPolicy) {
   const ipKey = `ip:${clientIp(req)}`;
-  const ip = await throttle.check(ipKey, THROTTLE_IP);
+  /* Perf (login): the IP and account checks are independent Mongo
+     reads — run them together instead of paying two sequential
+     round trips on every login. Same limits, same 429s. */
+  const [ip, acct] = await Promise.all([
+    throttle.check(ipKey, THROTTLE_IP),
+    throttle.check(accountKey, accountPolicy),
+  ]);
   if (ip.blocked) {
     res.status(429).json({ ok: false, error: `Too many failed attempts from this network — please wait ${Math.ceil(ip.retryAfterSec / 60)} minute(s) and try again.` });
     return false;
   }
-  const acct = await throttle.check(accountKey, accountPolicy);
   if (acct.blocked) {
     res.status(429).json({ ok: false, error: `Too many failed attempts for this account — please wait ${Math.ceil(acct.retryAfterSec / 60)} minute(s) and try again.` });
     return false;
@@ -618,8 +637,10 @@ async function throttleGate(req, res, accountKey, accountPolicy) {
   return true;
 }
 async function throttleFailure(req, accountKey, accountPolicy) {
-  await throttle.failure(`ip:${clientIp(req)}`, THROTTLE_IP);
-  await throttle.failure(accountKey, accountPolicy);
+  await Promise.all([
+    throttle.failure(`ip:${clientIp(req)}`, THROTTLE_IP),
+    throttle.failure(accountKey, accountPolicy),
+  ]);
 }
 
 /* ----------------- Phase 2: student record privacy ------------------ */
@@ -934,7 +955,7 @@ const SESSION_CREATE_FAILED = { ok: false, error: 'Could not create a session �
    the gate prefix-proof. Both login spellings are public: the
    canonical hyphen form (/api/auth/admin-login) and the slash form
    (/api/auth/admin/login), which are registered as aliases below. */
-const PUBLIC_PATH_RE = /\/(?:health|auth\/(?:admin(?:-login|\/login|-reset-request|\/reset-request|-reset-redeem|\/reset-redeem)|teacher(?:-login|\/login)|student(?:-login|\/login|-activate|\/activate|-reset-password|\/reset-password)))\/?$/;
+const PUBLIC_PATH_RE = /\/(?:health|cron\/daily|auth\/(?:admin(?:-login|\/login|-reset-request|\/reset-request|-reset-redeem|\/reset-redeem)|teacher(?:-login|\/login)|student(?:-login|\/login|-activate|\/activate|-reset-password|\/reset-password)))\/?$/;
 
 function isPublicPath(url) {
   const p = String(url || '').split('?')[0];
@@ -1087,13 +1108,17 @@ function notificationsList() {
   if (!Array.isArray(db().notifications)) db().notifications = [];
   return db().notifications;
 }
-function notify({ userId, userRole, type, title, message, relatedId = null }) {
+function notify({ userId, userRole, type, title, message, relatedId = null, visibleFrom = null, expiresAt = null }) {
   if (!db().counters) db().counters = {};
   db().counters.notification = (db().counters.notification || 0) + 1;
   const n = {
     id: `NTF-${db().counters.notification}`,
     userId, userRole, type, title, message,
     relatedId, read: false, createdAt: new Date().toISOString(),
+    /* Phase 5 (announcement expiry): bell announcements carry a
+       visibility window; every other notification type leaves
+       these null and never expires. */
+    visibleFrom, expiresAt,
   };
   notificationsList().push(n);
   store.persist();
@@ -1266,20 +1291,26 @@ app.post(['/api/auth/teacher-login', '/api/auth/teacher/login'], async (req, res
   if (!(await throttleGate(req, res, acctKey, THROTTLE_ACCOUNT))) return;
   const t = db().teachers.find((x) => x.teacherId === id);
   if (!t || !verifyPassword(password, t.password)) {
-    await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
-    await auditAuth('login-failed', 'teacher', id, t ? t.name : '', 'Failed teacher login — invalid Teacher ID or password');
+    await Promise.all([throttleFailure(req, acctKey, THROTTLE_ACCOUNT),
+      auditAuth('login-failed', 'teacher', id, t ? t.name : '', 'Failed teacher login — invalid Teacher ID or password')]);
     return res.status(401).json({ ok: false, error: 'Invalid Teacher ID or password' });
   }
   if (t.active === false) {
     await auditAuth('login-failed', 'teacher', id, t.name, 'Teacher login refused — account deactivated');
     return res.status(403).json({ ok: false, error: 'This teacher account has been deactivated — contact the Super Admin.' });
   }
-  await throttle.success(acctKey);
-  await auditAuth('login-success', 'teacher', t.teacherId, t.name, 'Teacher signed in');
   t.lastLogin = new Date().toISOString();
   store.persist();
   const { password: _pw, ...safe } = t;
-  const token = await issueSession('teacher', t.teacherId, t.name);
+  /* Perf (login): throttle-clear, audit append and session create
+     are independent writes — one parallel batch instead of three
+     sequential Atlas round trips. The session is still durable
+     before the response (awaited), audit stays best-effort. */
+  const [token] = await Promise.all([
+    issueSession('teacher', t.teacherId, t.name),
+    throttle.success(acctKey),
+    auditAuth('login-success', 'teacher', t.teacherId, t.name, 'Teacher signed in'),
+  ]);
   if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
   res.json({ ok: true, teacher: safe, token });
 });
@@ -1300,8 +1331,8 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
   const a = adminByLoginId(id);
   const roleName = a && a.role === 'hod' ? 'HOD' : 'Super Admin';
   if (!a || !verifyPassword(password, a.password)) {
-    await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
-    await auditAuth('login-failed', 'admin', id, a ? a.name : '', 'Failed admin login — invalid ID or password');
+    await Promise.all([throttleFailure(req, acctKey, THROTTLE_ACCOUNT),
+      auditAuth('login-failed', 'admin', id, a ? a.name : '', 'Failed admin login — invalid ID or password')]);
     return res.status(401).json({ ok: false, error: 'Invalid Super Admin ID or password' });
   }
   if (a.active === false) {
@@ -1327,8 +1358,8 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
     }
     const verdict = verifyMfaCode(a, mfaCode);
     if (!verdict.ok) {
-      await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
-      await auditAuth('mfa-failed', 'admin', a.id, a.name, `${roleName} login refused — invalid MFA code`);
+      await Promise.all([throttleFailure(req, acctKey, THROTTLE_ACCOUNT),
+        auditAuth('mfa-failed', 'admin', a.id, a.name, `${roleName} login refused — invalid MFA code`)]);
       return res.status(401).json({
         ok: false, mfaRequired: true,
         error: 'That code is not correct or has expired — check your authenticator app and try again. / Code ghalat hai ya expire ho gaya hai — dobara try karein.',
@@ -1339,11 +1370,13 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
     }
     store.persist();
   }
-  await throttle.success(acctKey);
-  await auditAuth('login-success', 'admin', a.id, a.name, `${roleName} signed in`);
   a.lastLogin = new Date().toISOString();
   store.persist();
-  const token = await issueSession('admin', a.id, a.name);
+  const [token] = await Promise.all([
+    issueSession('admin', a.id, a.name),
+    throttle.success(acctKey),
+    auditAuth('login-success', 'admin', a.id, a.name, `${roleName} signed in`),
+  ]);
   if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
   res.json({ ok: true, admin: safeAdmin(a), token });
 });
@@ -1359,8 +1392,8 @@ app.post(['/api/auth/student-login', '/api/auth/student/login'], async (req, res
   if (!(await throttleGate(req, res, acctKey, THROTTLE_STUDENT))) return;
   const s = studentByRoll(roll);
   if (!s) {
-    await throttleFailure(req, acctKey, THROTTLE_STUDENT);
-    await auditAuth('login-failed', 'student', roll, '', 'Failed student login — College Roll No. not found');
+    await Promise.all([throttleFailure(req, acctKey, THROTTLE_STUDENT),
+      auditAuth('login-failed', 'student', roll, '', 'Failed student login — College Roll No. not found')]);
     return res.status(401).json({ ok: false, error: 'Invalid College Roll No. or password' });
   }
   if (!isActive(s)) {
@@ -1372,13 +1405,15 @@ app.post(['/api/auth/student-login', '/api/auth/student/login'], async (req, res
     return res.status(401).json({ ok: false, error: 'This account is not activated yet — use "First time? Activate your account" with your GC Roll No. to set a password.' });
   }
   if (!verifyPassword(password, s.passwordHash)) {
-    await throttleFailure(req, acctKey, THROTTLE_STUDENT);
-    await auditAuth('login-failed', 'student', roll, s.name, 'Failed student login — invalid password');
+    await Promise.all([throttleFailure(req, acctKey, THROTTLE_STUDENT),
+      auditAuth('login-failed', 'student', roll, s.name, 'Failed student login — invalid password')]);
     return res.status(401).json({ ok: false, error: 'Invalid College Roll No. or password' });
   }
-  await throttle.success(acctKey);
-  await auditAuth('login-success', 'student', roll, s.name, 'Student signed in');
-  const token = await issueSession('student', s.id, s.name);
+  const [token] = await Promise.all([
+    issueSession('student', s.id, s.name),
+    throttle.success(acctKey),
+    auditAuth('login-success', 'student', roll, s.name, 'Student signed in'),
+  ]);
   if (!token) return res.status(500).json(SESSION_CREATE_FAILED);
   res.json({ ok: true, student: safeStudent(s), token });
 });
@@ -2839,9 +2874,10 @@ app.post('/api/subjects', ah(async (req, res) => {
   /* Phase 3 (GAP-016): subjects are database-managed records — a
      duplicate name within a department, or a duplicate code within
      its department+programme+semester context, is rejected. */
-  if (db().subjects.some((x) => x.department === department && x.name.toLowerCase() === name.toLowerCase()))
-    return res.status(409).json({ ok: false, error: `A subject named "${name}" already exists in ${department}.` });
-  if (code && subjectCodeClash({ department, code, programme, programmes: Array.isArray(b.programmes) ? b.programmes : undefined }, null))
+  const nameClash = subjectNameClash(name, department, b.shared === true, null);
+  if (nameClash)
+    return res.status(409).json({ ok: false, error: subjectNameClashError(nameClash, name, department) });
+  if (code && subjectCodeClash({ department, code, programme, programmes: Array.isArray(b.programmes) ? b.programmes : undefined, shared: b.shared === true }, null))
     return res.status(409).json({ ok: false, error: `Subject code "${code}" is already used in this department for an overlapping programme.` });
   const teacherErr = subjectTeacherError(b.teacherId);
   if (teacherErr) return res.status(400).json({ ok: false, error: teacherErr });
@@ -2858,7 +2894,7 @@ app.post('/api/subjects', ah(async (req, res) => {
   /* Phase 7 (G-17): subject creation via this Register path is
      audited as 'subject-create', consistent with the Academic
      Structure path's 'academic-create'. */
-  await addAudit({ type: 'subject-create', ...auditActor(req), reason: `Subject created: ${name} (${department})` });
+  await addAudit({ type: 'subject-create', ...auditActor(req), reason: `Subject created: ${name} (${department})${sub && sub.shared ? ' — shared/common subject' : ''}` });
   store.persist();
   res.json({ ok: true, subject: sub });
 }));
@@ -3368,25 +3404,43 @@ async function runGeneration(req, entry, shared = null, opts = {}) {
    are skipped with one date comparison, and generation itself is a
    no-op when nothing is missing. A failure here must never fail the
    read, so it is best-effort. */
+/* Batch generation with ONE shared lecture/attendance preload —
+   with the full college timetable loaded this is hundreds of
+   entries, and per-entry full scans would make it unusable.
+   Idempotent by construction (generateLecturesForEntry): re-running
+   over already-generated entries creates nothing twice. A failed
+   entry is retried ONCE, then reported in `failures` (the cron
+   caller alerts Admin/HOD); one bad entry never stops the batch. */
+async function generateForEntries(req, entries) {
+  const [all, attendance] = await Promise.all([records.listLectures(), records.listAttendance()]);
+  const attCount = new Map();
+  attendance.forEach((a) => attCount.set(a.lectureId, (attCount.get(a.lectureId) || 0) + 1));
+  const shared = { all, attendance, attCount, byKey: new Map(all.map((l) => [records.lectureKeyOf(l), l])) };
+  const totals = { created: 0, updated: 0, removed: 0, skipped: 0, existing: 0 };
+  const failures = [];
+  for (const entry of entries) {
+    let g = null;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 2 && !g; attempt++) {
+      try { g = await runGeneration(req, entry, shared, { audit: false, notify: false }); }
+      catch (err) { lastErr = err; }
+    }
+    if (!g) {
+      failures.push({ entryId: entry.id, subject: entry.subject, error: lastErr ? lastErr.message : 'unknown error' });
+      continue;
+    }
+    for (const k of Object.keys(totals)) totals[k] += g[k] || 0;
+  }
+  return { totals, failures };
+}
+
 async function extendGenerationHorizon(req) {
   try {
     const horizon = addDays(todayStr(), GENERATION_HORIZON_DAYS);
     const stale = timetableList().filter((entry) => entry.active !== false && entryPublished(entry)
       && !(entry.generatedUntil && entry.generatedUntil >= horizon));
     if (!stale.length) return;
-    /* Batch top-up with ONE shared lecture/attendance preload and one
-       summary audit — with the full college timetable loaded this is
-       hundreds of entries, and per-entry full scans/audits would make
-       the read path unusable. */
-    const [all, attendance] = await Promise.all([records.listLectures(), records.listAttendance()]);
-    const attCount = new Map();
-    attendance.forEach((a) => attCount.set(a.lectureId, (attCount.get(a.lectureId) || 0) + 1));
-    const shared = { all, attendance, attCount, byKey: new Map(all.map((l) => [records.lectureKeyOf(l), l])) };
-    const totals = { created: 0, updated: 0, removed: 0 };
-    for (const entry of stale) {
-      const g = await runGeneration(req, entry, shared, { audit: false, notify: false });
-      totals.created += g.created; totals.updated += g.updated; totals.removed += g.removed;
-    }
+    const { totals } = await generateForEntries(req, stale);
     if (totals.created || totals.updated || totals.removed) {
       await addAudit({
         type: 'lecture-generate', ...auditActor(req),
@@ -3572,6 +3626,72 @@ app.post('/api/timetable/:id/generate', ah(async (req, res) => {
   res.json({ ok: true, entry, generation });
 }));
 
+
+/* ================= Phase 5: background cron ===================== */
+/* Daily maintenance, invoked by Vercel Cron (vercel.json `crons`,
+   19:30 UTC = 00:30 PKT) — or manually with the same secret.
+   Protected by the CRON_SECRET environment variable (Vercel sends
+   it as `Authorization: Bearer <CRON_SECRET>`; `x-cron-secret`
+   also works). The secret is NEVER committed; when the env var is
+   unset the endpoint answers 503 and does nothing — it is never
+   open. Honest free-tier limits: Vercel Hobby cron runs at most
+   once per day per job and the exact minute is not guaranteed
+   (it can drift within the hour), so generation-on-read remains
+   the fallback that keeps lectures topped up between runs.
+   The job: (1) idempotent lecture generation from every published
+   timetable entry (retry once per entry, Admin/HOD in-app alert
+   on failure — no external messages, WhatsApp untouched),
+   (2) news sweep (scheduled publish + expiry auto-archive),
+   (3) announcement expiry is visibility-based; the count of
+   expired bell announcements is reported, records/audit retained. */
+async function runDailyMaintenance() {
+  const systemReq = { actor: { role: 'system', id: '', name: 'RollSync (automatic)' } };
+  const entries = timetableList().filter((e) => e.active !== false && entryPublished(e));
+  const { totals, failures } = await generateForEntries(systemReq, entries);
+  const news = await sweepNews();
+  const expiredAnnouncements = notificationsList()
+    .filter((n) => n.type === 'admin-announcement' && !notificationVisible(n)
+      && n.expiresAt && String(n.expiresAt) <= new Date().toISOString()).length;
+  const report = {
+    entries: entries.length, generation: totals, failures,
+    news, expiredAnnouncements, at: new Date().toISOString(),
+  };
+  await addAudit({
+    type: 'cron-daily', actorRole: 'system', actorId: '', actorName: 'RollSync (automatic)',
+    reason: `Daily maintenance: ${entries.length} published timetable entr${entries.length === 1 ? 'y' : 'ies'}, lectures ${totals.created} created / ${totals.updated} updated / ${totals.removed} removed, ${failures.length} failure(s), news ${news.publishedDue} published / ${news.autoArchived} auto-archived`,
+  });
+  if (failures.length) {
+    notifyAdmins({
+      type: 'cron-failure',
+      title: 'Lecture generation needs attention',
+      message: `Daily lecture generation failed for ${failures.length} timetable entr${failures.length === 1 ? 'y' : 'ies'} after a retry: ${failures.slice(0, 5).map((f) => `${f.subject} (${f.entryId})`).join(', ')}. Generation-on-read still covers the timetable screens; please check the entries.`,
+      relatedId: null,
+    });
+    await addAudit({
+      type: 'cron-failure', actorRole: 'system', actorId: '', actorName: 'RollSync (automatic)',
+      reason: `Daily lecture generation failures (Admin/HOD alerted in-app): ${failures.map((f) => `${f.entryId} ${f.subject}: ${f.error}`).join('; ')}`,
+    });
+  }
+  store.persist();
+  return report;
+}
+async function cronDailyHandler(req, res) {
+  const secret = String(process.env.CRON_SECRET || '');
+  if (!secret) {
+    return res.status(503).json({ ok: false, error: 'Cron is not configured — set the CRON_SECRET environment variable to enable daily maintenance.' });
+  }
+  const auth = String(req.headers.authorization || '');
+  const provided = auth.startsWith('Bearer ') ? auth.slice(7) : String(req.headers['x-cron-secret'] || '');
+  const a = Buffer.from(provided);
+  const b = Buffer.from(secret);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ ok: false, error: 'Invalid cron secret.' });
+  }
+  const report = await runDailyMaintenance();
+  res.json({ ok: true, ...report });
+}
+app.get('/api/cron/daily', ah(cronDailyHandler));
+app.post('/api/cron/daily', ah(cronDailyHandler));
 
 /* ============ Phase 10D+: Teacher Attendance (HOD marks teachers) ============
    Owner: "HOD teacher ki attendance lgay". One record per teacher per
@@ -4503,9 +4623,9 @@ app.post('/api/admin/backup-status', ah(async (req, res) => {
    assigned classes and, within them, his assigned subjects (empty
    subject list = all subjects of that class). Students get nothing.
    All numbers from stats.classWiseAttendance — the one policy. */
-async function classAttendancePayload(req, data) {
+async function classAttendancePayload(req, data, preloadedTas = null) {
   const teacher = req.actor.role === 'teacher' ? req.actor.record : null;
-  const dashboardTeachingAssignments = teacher ? await loadTeachingAssignments() : [];
+  const dashboardTeachingAssignments = teacher ? (preloadedTas || await loadTeachingAssignments()) : [];
   const result = stats.classWiseAttendance(data, {
     threshold: defaulterThreshold(),
     studentVisible: teacher ? (s) => studentScopeAssigned(teacher, s, dashboardTeachingAssignments) : null,
@@ -4619,6 +4739,12 @@ app.get('/api/overview', ah(async (req, res) => {
    absent-today honours the canViewReports toggle. */
 app.get('/api/dashboard/home', ah(async (req, res) => {
   if (!requireStaff(req, res)) return;
+  /* Perf (login): the audit feed and (for teachers) teaching
+     assignments are independent of the lectures/attendance load —
+     start all three together instead of paying sequential Atlas
+     round trips after login. */
+  const recentAuditPromise = req.actor.role === 'admin' ? records.listRecentAudit(3) : Promise.resolve([]);
+  const tasPromise = req.actor.role === 'teacher' ? loadTeachingAssignments() : Promise.resolve([]);
   const data = await dataView();
   const isTeacher = req.actor.role === 'teacher';
   const teacherId = isTeacher ? req.actor.id : '';
@@ -4680,21 +4806,21 @@ app.get('/api/dashboard/home', ah(async (req, res) => {
   }
   const role = req.actor.role;
   const newsItems = (role === 'admin' ? newsList() : newsList().filter((n) => newsVisibleTo(role, n)));
-  const news = newsSorted(newsItems).map(newsView).filter((n) => !n.archived && !n.expired).slice(0, 3);
+  const news = newsSorted(newsItems).map(newsView).filter((n) => !n.archived && !n.expired && !n.scheduled).slice(0, 3);
   let leaves = db().leaves || [];
   if (isTeacher) {
-    const tas = await loadTeachingAssignments();
+    const tas = await tasPromise;
     leaves = leaves.filter((l) => studentScopeAssigned(req.actor.record, studentById(l.studentId), tas))
       .map((l) => (({ gcRoll, ...rest }) => rest)(l));
   }
   const recentLeaves = leaves.slice()
     .sort((a, b) => String(b.signedAt || b.appliedOn || '').localeCompare(String(a.signedAt || a.appliedOn || '')))
     .slice(0, 4);
-  const recentAudit = role === 'admin' ? await records.listRecentAudit(3) : [];
+  const recentAudit = await recentAuditPromise;
   res.json({
     ok: true,
     overview: overviewPayload(data, { f: { department: '', session: '', shift: '' }, teacherId }),
-    classAttendance: await classAttendancePayload(req, data),
+    classAttendance: await classAttendancePayload(req, data, isTeacher ? await tasPromise : null),
     absentToday,
     todayLectures,
     series: { week: seriesFor(weekDates), month: seriesFor(monthDates) },
@@ -4991,6 +5117,67 @@ app.get('/api/student/:id/summary', ah(async (req, res) => {
 
 /* ------------------------------- Leaves ----------------------------- */
 
+/* Phase 5 (leave document upload, G-16 second half): a student may
+   attach ONE supporting document (medical certificate etc.) to a
+   leave application — PDF/JPG/PNG, at most 5 MB. Type is verified
+   server-side by MAGIC BYTES, never by extension or claimed MIME
+   alone, and the extension must agree with the real type. Bytes
+   live in the records layer's leavedocuments collection (own
+   Mongo collection; no new paid service). Honest caps: 5 MB per
+   file, one file per application, 20 documents per student — the
+   free Atlas tier is 512 MB total, shared with all college data,
+   so documents are deliberately small and few. Download is
+   authorized staff (Admin/HOD, assigned teacher) + the owning
+   student only; upload and every access are audit-logged. */
+const LEAVE_DOC_MAX_BYTES = 5 * 1024 * 1024;
+const LEAVE_DOC_MAX_PER_STUDENT = 20;
+function validateLeaveDocument(input) {
+  if (!input || typeof input !== 'object') return { error: 'Attach the document as { fileName, dataBase64 }.' };
+  const fileName = String(input.fileName || '').trim().split(/[\\/]/).pop().slice(0, 120);
+  if (!fileName) return { error: 'Document file name is required.' };
+  const raw = String(input.dataBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+  if (!raw || !/^[A-Za-z0-9+/=\s]+$/.test(raw)) return { error: 'Document data is not valid base64.' };
+  let buffer;
+  try { buffer = Buffer.from(raw, 'base64'); } catch { return { error: 'Document data could not be decoded.' }; }
+  if (!buffer.length) return { error: 'The attached document is empty.' };
+  if (buffer.length > LEAVE_DOC_MAX_BYTES) {
+    return { error: `Document is ${(buffer.length / 1048576).toFixed(1)} MB — the limit is 5 MB. Please compress the scan/photo and try again.` };
+  }
+  const head = buffer.subarray(0, 8);
+  let mime = null; let exts = [];
+  if (head.subarray(0, 5).equals(Buffer.from('%PDF-'))) { mime = 'application/pdf'; exts = ['.pdf']; }
+  else if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) { mime = 'image/jpeg'; exts = ['.jpg', '.jpeg']; }
+  else if (head.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) { mime = 'image/png'; exts = ['.png']; }
+  if (!mime) return { error: 'Only PDF, JPG or PNG documents are allowed — this file is none of those (checked by content, not just name).' };
+  const ext = (fileName.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
+  if (!exts.includes(ext)) {
+    return { error: `The file content is ${mime} but the name ends in "${ext || '(no extension)'}" — rename it to ${exts.join(' or ')} so staff can open it safely.` };
+  }
+  return { fileName, mime, size: buffer.length, buffer, dataBase64: buffer.toString('base64') };
+}
+const leaveDocumentMeta = (doc) => (doc ? {
+  id: doc.id, fileName: doc.fileName, mime: doc.mime, size: doc.size, uploadedAt: doc.uploadedAt,
+} : null);
+async function attachLeaveDocument(req, leave, validated) {
+  if (!db().counters) db().counters = {};
+  db().counters.leaveDocument = (db().counters.leaveDocument || 0) + 1;
+  const doc = await records.saveLeaveDocument({
+    id: `LDOC-${db().counters.leaveDocument}`,
+    leaveId: leave.id, studentId: leave.studentId,
+    fileName: validated.fileName, mime: validated.mime, size: validated.size,
+    dataBase64: validated.dataBase64,
+    uploadedAt: new Date().toISOString(), uploadedBy: req.actor.id,
+  });
+  leave.document = leaveDocumentMeta(doc);
+  await addAudit({
+    type: 'leave-document-upload', ...auditActor(req),
+    leaveId: leave.id, studentId: leave.studentId, studentName: leave.studentName, collegeRoll: leave.collegeRoll,
+    reason: `Leave document attached: ${validated.fileName} (${validated.mime}, ${validated.size} bytes) on leave ${leave.id}`,
+  });
+  store.persist();
+  return doc;
+}
+
 app.get('/api/leaves', ah(async (req, res) => {
   /* Phase 7 filters (status / from / to / studentId) apply AFTER
      the role scoping below — a caller can only ever narrow his own
@@ -5079,6 +5266,17 @@ app.post('/api/leaves', ah(async (req, res) => {
       conflict: { id: conflict.id, status: conflict.status, fromDate: conflict.fromDate, toDate: conflict.toDate },
     });
   }
+  /* Phase 5: optional supporting document — validated BEFORE the
+     application is created, so a bad file never leaves a
+     half-submitted leave behind. */
+  let leaveDoc = null;
+  if (b.document !== undefined && b.document !== null) {
+    leaveDoc = validateLeaveDocument(b.document);
+    if (leaveDoc.error) return res.status(400).json({ ok: false, error: leaveDoc.error });
+    if ((await records.countLeaveDocumentsForStudent(s.id)) >= LEAVE_DOC_MAX_PER_STUDENT) {
+      return res.status(400).json({ ok: false, error: `You already have ${LEAVE_DOC_MAX_PER_STUDENT} leave documents on record — please contact the college office before attaching more.` });
+    }
+  }
   const rawContact = b.contact ? String(b.contact).trim() : '';
   const contact = rawContact ? canonicalPkPhone(rawContact) : (canonicalPkPhone(s.phone) || s.phone || '');
   if (rawContact && !contact) return res.status(400).json({ ok: false, error: `Contact number: ${PHONE_ERROR}` });
@@ -5108,8 +5306,18 @@ app.post('/api/leaves', ah(async (req, res) => {
     // submission time (never typed by the student), and the student's full
     // name is applied as his electronic signature with this timestamp.
     signedBy: s.name, signedAt: new Date().toISOString(),
+    document: null,
   };
   db().leaves.push(leave);
+  if (leaveDoc) {
+    try {
+      await attachLeaveDocument(req, leave, leaveDoc);
+    } catch (err) {
+      db().leaves = db().leaves.filter((l) => l.id !== leave.id);
+      console.error(`[RollSync] leave document save failed (${err.message}).`);
+      return res.status(500).json({ ok: false, error: 'The document could not be saved — please try submitting again.' });
+    }
+  }
   store.persist();
   /* Phase 5: the Super Admin and the student's assigned teachers are
      notified of the new application. */
@@ -5122,6 +5330,53 @@ app.post('/api/leaves', ah(async (req, res) => {
   notifyAdmins(submittedMsg);
   await notifyAssignedTeachers(s, submittedMsg);
   res.json({ ok: true, leave });
+}));
+
+/* Phase 5: attach (or replace) the document on an own still-Pending
+   application — e.g. the certificate arrives after applying. */
+app.post('/api/leaves/:id/document', ah(async (req, res) => {
+  if (req.actor.role !== 'student') return res.status(403).json({ ok: false, error: 'Only students can attach a document to their own leave application.' });
+  const leave = db().leaves.find((l) => l.id === req.params.id && l.studentId === req.actor.id);
+  if (!leave) return res.status(404).json({ ok: false, error: 'Leave not found' });
+  if (leave.status !== 'Pending') {
+    return res.status(409).json({ ok: false, error: `This leave has already been ${leave.status.toLowerCase()} — its document can no longer be changed.` });
+  }
+  const validated = validateLeaveDocument((req.body || {}).document || req.body);
+  if (validated.error) return res.status(400).json({ ok: false, error: validated.error });
+  if (!leave.document && (await records.countLeaveDocumentsForStudent(req.actor.id)) >= LEAVE_DOC_MAX_PER_STUDENT) {
+    return res.status(400).json({ ok: false, error: `You already have ${LEAVE_DOC_MAX_PER_STUDENT} leave documents on record — please contact the college office before attaching more.` });
+  }
+  await attachLeaveDocument(req, leave, validated);
+  res.json({ ok: true, leave });
+}));
+
+/* Phase 5: download/view the attachment. Admin/HOD, the owning
+   student, or a teacher assigned to the student's class — nobody
+   else (403, and the file's existence is not confirmed to others
+   beyond that). Every access is audit-logged. */
+app.get('/api/leaves/:id/document', ah(async (req, res) => {
+  const leave = db().leaves.find((l) => l.id === req.params.id);
+  if (!leave) return res.status(404).json({ ok: false, error: 'Leave not found' });
+  const role = req.actor.role;
+  let allowed = role === 'admin' || (role === 'student' && leave.studentId === req.actor.id);
+  if (!allowed && role === 'teacher') {
+    allowed = studentScopeAssigned(req.actor.record, studentById(leave.studentId), await loadTeachingAssignments());
+  }
+  if (!allowed) return res.status(403).json({ ok: false, error: 'You are not authorized to view this leave document.' });
+  const doc = await records.getLeaveDocumentByLeaveId(leave.id);
+  if (!doc) return res.status(404).json({ ok: false, error: 'No document is attached to this leave application.' });
+  await addAudit({
+    type: 'leave-document-access', ...auditActor(req),
+    leaveId: leave.id, studentId: leave.studentId, studentName: leave.studentName, collegeRoll: leave.collegeRoll,
+    reason: `Leave document viewed/downloaded: ${doc.fileName} on leave ${leave.id}`,
+  });
+  store.persist();
+  const buffer = Buffer.from(doc.dataBase64, 'base64');
+  res.setHeader('Content-Type', doc.mime);
+  res.setHeader('Content-Length', buffer.length);
+  res.setHeader('Content-Disposition', `attachment; filename="${String(doc.fileName).replace(/"/g, '')}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.send(buffer);
 }));
 
 /* Lectures a leave decision can touch: the student's own class scope,
@@ -5312,9 +5567,28 @@ app.post('/api/leaves/:id/override', ah(async (req, res) => {
    session token — there is no parameter that could name another
    user. Marking a notification that is not yours answers 404, so
    the existence of other users' notifications is never revealed. */
+/* Phase 5: a bell announcement is visible only inside its window
+   (visibleFrom … expiresAt; date-only values span whole college
+   days, like news expiry). Expired announcements disappear from
+   the bell and the unread count; the record and its audit entry
+   are retained. */
+function notificationVisible(n) {
+  const today = todayStr();
+  const from = n.visibleFrom ? String(n.visibleFrom) : '';
+  if (from) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(from)) { if (today < from) return false; }
+    else if (Date.now() < Date.parse(from)) return false;
+  }
+  const until = n.expiresAt ? String(n.expiresAt) : '';
+  if (until) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(until)) { if (today > until) return false; }
+    else if (Date.now() > Date.parse(until)) return false;
+  }
+  return true;
+}
 function ownNotifications(req) {
   return notificationsList()
-    .filter((n) => n.userId === req.actor.id && n.userRole === req.actor.role)
+    .filter((n) => n.userId === req.actor.id && n.userRole === req.actor.role && notificationVisible(n))
     .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1
       : (parseInt(String(b.id).split('-')[1], 10) || 0) - (parseInt(String(a.id).split('-')[1], 10) || 0)));
 }
@@ -5332,12 +5606,12 @@ app.get('/api/notifications', (req, res) => {
 });
 
 app.get('/api/notifications/unread-count', (req, res) => {
-  const unread = notificationsList().filter((n) => n.userId === req.actor.id && n.userRole === req.actor.role && !n.read).length;
+  const unread = notificationsList().filter((n) => n.userId === req.actor.id && n.userRole === req.actor.role && !n.read && notificationVisible(n)).length;
   res.json({ ok: true, unread });
 });
 
 app.post('/api/notifications/:id/read', (req, res) => {
-  const n = notificationsList().find((x) => x.id === req.params.id && x.userId === req.actor.id && x.userRole === req.actor.role);
+  const n = notificationsList().find((x) => x.id === req.params.id && x.userId === req.actor.id && x.userRole === req.actor.role && notificationVisible(x));
   if (!n) return res.status(404).json({ ok: false, error: 'Notification not found' });
   n.read = true;
   store.persist();
@@ -5347,7 +5621,7 @@ app.post('/api/notifications/:id/read', (req, res) => {
 app.post('/api/notifications/read-all', (req, res) => {
   let updated = 0;
   notificationsList().forEach((n) => {
-    if (n.userId === req.actor.id && n.userRole === req.actor.role && !n.read) { n.read = true; updated++; }
+    if (n.userId === req.actor.id && n.userRole === req.actor.role && !n.read && notificationVisible(n)) { n.read = true; updated++; }
   });
   if (updated) store.persist();
   res.json({ ok: true, updated });
@@ -5365,24 +5639,47 @@ app.post('/api/notifications/announce', ah(async (req, res) => {
   const message = String(b.message || '').trim();
   if (!message) return res.status(400).json({ ok: false, error: 'Announcement message is required.' });
   const title = String(b.title || '').trim() || 'Announcement';
+  /* Phase 5: optional start/expiry for the bell announcement.
+     Default expiry is 30 days — announcements auto-expire from
+     the bell (audit retained) instead of living forever. */
+  const sched = (value, label) => {
+    const raw = value == null ? '' : String(value).trim();
+    if (!raw) return { value: null };
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      if (Number.isNaN(Date.parse(`${raw}T12:00:00Z`))) return { error: `${label} is not a valid date.` };
+      return { value: raw };
+    }
+    const t = Date.parse(raw);
+    if (!Number.isFinite(t)) return { error: `${label} is not a valid date.` };
+    return { value: new Date(t).toISOString() };
+  };
+  const start = sched(b.startsAt, 'Announcement start date');
+  if (start.error) return res.status(400).json({ ok: false, error: start.error });
+  const expiry = sched(b.expiresAt, 'Announcement expiry date');
+  if (expiry.error) return res.status(400).json({ ok: false, error: expiry.error });
+  const visibleFrom = start.value;
+  const expiresAt = expiry.value || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  if (visibleFrom && String(expiresAt) <= String(visibleFrom)) {
+    return res.status(400).json({ ok: false, error: 'Announcement expiry must be after its start date.' });
+  }
   let sent = 0;
   if (audience === 'all' || audience === 'teachers') {
     (db().teachers || []).filter((t) => t.active !== false)
-      .forEach((t) => { notify({ userId: t.teacherId, userRole: 'teacher', type: 'admin-announcement', title, message, relatedId: null }); sent++; });
+      .forEach((t) => { notify({ userId: t.teacherId, userRole: 'teacher', type: 'admin-announcement', title, message, relatedId: null, visibleFrom, expiresAt }); sent++; });
   }
   if (audience === 'all' || audience === 'students') {
     (db().students || []).filter((s) => isActive(s))
-      .forEach((s) => { notify({ userId: s.id, userRole: 'student', type: 'admin-announcement', title, message, relatedId: null }); sent++; });
+      .forEach((s) => { notify({ userId: s.id, userRole: 'student', type: 'admin-announcement', title, message, relatedId: null, visibleFrom, expiresAt }); sent++; });
   }
   /* Phase 7 (G-17): announcements are audited like every other
      sensitive write — audience + recipient count (the message text
      itself is not copied into the log). */
   await addAudit({
     type: 'announcement', ...auditActor(req), count: sent,
-    reason: `Announcement posted to ${audience} — ${sent} recipient(s)`,
+    reason: `Announcement posted to ${audience} — ${sent} recipient(s)${visibleFrom ? `, visible from ${visibleFrom}` : ''}, expires ${expiresAt}`,
   });
   store.persist();
-  res.json({ ok: true, sent });
+  res.json({ ok: true, sent, visibleFrom, expiresAt });
 }));
 
 /* ------------------------- News section ---------------------------- */
@@ -5416,15 +5713,25 @@ function newsExpired(item) {
   const t = Date.parse(v);
   return Number.isFinite(t) && Date.now() > t;
 }
+/* Phase 5: optional start date — a scheduled item stays hidden
+   from readers (and un-alerted) until its start arrives; the
+   sweep below then publishes + alerts it exactly once. */
+function newsStarted(item) {
+  if (!item.startsAt) return true;
+  const v = String(item.startsAt);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return todayStr() >= v;
+  const t = Date.parse(v);
+  return !Number.isFinite(t) || Date.now() >= t;
+}
 function newsVisibleTo(role, item) {
-  if (item.archived || newsExpired(item)) return false;
+  if (item.archived || newsExpired(item) || !newsStarted(item)) return false;
   if (item.audience === 'All') return true;
   if (item.audience === 'Students') return role === 'student';
   if (item.audience === 'Teachers') return role === 'teacher';
   if (item.audience === 'Staff') return role === 'teacher' || role === 'admin';
   return false;
 }
-const newsView = (item) => ({ ...item, expired: newsExpired(item) });
+const newsView = (item) => ({ ...item, expired: newsExpired(item), scheduled: !newsStarted(item) });
 const newsSorted = (items) => items.slice().sort((a, b) =>
   (Number(!!b.pinned) - Number(!!a.pinned))
   || String(b.publishedAt || b.createdAt || '').localeCompare(String(a.publishedAt || a.createdAt || '')));
@@ -5476,10 +5783,81 @@ function newsFields(b, partial) {
       fields.expiresAt = new Date(t).toISOString();
     }
   }
+  if (!partial || has('startsAt')) {
+    const raw = b.startsAt == null ? '' : String(b.startsAt).trim();
+    if (!raw) fields.startsAt = null;
+    else if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      if (Number.isNaN(Date.parse(`${raw}T12:00:00Z`))) return { error: 'Start date is not a valid date.' };
+      fields.startsAt = raw;
+    } else {
+      const t = Date.parse(raw);
+      if (!Number.isFinite(t)) return { error: 'Start date is not a valid date.' };
+      fields.startsAt = new Date(t).toISOString();
+    }
+  }
+  if (fields.startsAt && fields.expiresAt && String(fields.expiresAt) < String(fields.startsAt)) {
+    return { error: 'Expiry date cannot be before the start date.' };
+  }
   return { fields };
 }
 
-app.get('/api/news', (req, res) => {
+/* Publish alert fan-out, shared by immediate publish and the
+   scheduled-publish sweep. Returns the recipient count. */
+function notifyNewsAudience(item) {
+  const excerpt = item.body.length > 140 ? `${item.body.slice(0, 140)}…` : item.body;
+  const payload = { type: 'news', title: item.title, message: `${item.category} — ${excerpt}`, relatedId: item.id };
+  let sent = 0;
+  if (item.audience === 'All' || item.audience === 'Students') {
+    (db().students || []).filter((s) => isActive(s))
+      .forEach((s) => { notify({ ...payload, userId: s.id, userRole: 'student' }); sent++; });
+  }
+  if (item.audience === 'All' || item.audience === 'Teachers' || item.audience === 'Staff') {
+    (db().teachers || []).filter((t) => t.active !== false)
+      .forEach((t) => { notify({ ...payload, userId: t.teacherId, userRole: 'teacher' }); sent++; });
+  }
+  if (item.audience === 'All' || item.audience === 'Staff') {
+    (db().admins || []).filter((a) => a.active !== false && a.id !== item.authorId)
+      .forEach((a) => { notify({ ...payload, userId: a.id, userRole: 'admin' }); sent++; });
+  }
+  return sent;
+}
+
+/* Phase 5 sweep (daily cron + on news read, generation-on-read
+   style): expired items auto-archive; scheduled items whose start
+   arrived publish + alert exactly once (notifiedAt stamp; legacy
+   items without the stamp are never re-alerted). Audit actor is
+   the system. Returns what changed. */
+async function sweepNews() {
+  const result = { autoArchived: 0, publishedDue: 0, notified: 0 };
+  for (const item of newsList()) {
+    if (!item.archived && newsExpired(item)) {
+      item.archived = true;
+      item.autoArchivedAt = new Date().toISOString();
+      item.updatedAt = item.autoArchivedAt;
+      result.autoArchived++;
+      await addAudit({
+        type: 'news-auto-archive', actorRole: 'system', actorId: '', actorName: 'RollSync (automatic)',
+        reason: `News auto-archived after expiry: "${item.title}" (expired ${item.expiresAt})`,
+      });
+    } else if (!item.archived && item.startsAt && item.notifiedAt === null && newsStarted(item) && !newsExpired(item)) {
+      const sent = notifyNewsAudience(item);
+      item.notifiedAt = new Date().toISOString();
+      item.publishedAt = item.notifiedAt;
+      item.updatedAt = item.notifiedAt;
+      result.publishedDue++;
+      result.notified += sent;
+      await addAudit({
+        type: 'news-publish-due', actorRole: 'system', actorId: '', actorName: 'RollSync (automatic)', count: sent,
+        reason: `Scheduled news published: "${item.title}" (${item.category}, audience: ${item.audience}) — ${sent} alert(s) sent`,
+      });
+    }
+  }
+  if (result.autoArchived || result.publishedDue) store.persist();
+  return result;
+}
+
+app.get('/api/news', ah(async (req, res) => {
+  await sweepNews();
   const role = req.actor.role;
   /* Admins manage the section, so they receive EVERY item —
      archived and expired included, each flagged — and the client
@@ -5489,7 +5867,7 @@ app.get('/api/news', (req, res) => {
     ? newsList()
     : newsList().filter((n) => newsVisibleTo(role, n));
   res.json({ ok: true, news: newsSorted(items).map(newsView) });
-});
+}));
 
 app.post('/api/news', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
@@ -5509,32 +5887,25 @@ app.post('/api/news', ah(async (req, res) => {
     createdAt: now,
     updatedAt: now,
   };
+  /* Phase 5: a future start date schedules the item — hidden and
+     un-alerted until the sweep publishes it (notifiedAt stays
+     null as the sweep's exactly-once stamp). */
+  const scheduled = !newsStarted(item);
+  item.notifiedAt = scheduled ? null : now;
   newsList().push(item);
   /* Publish alert: the whole audience, in-app. 'All'/'Students'
      reach EVERY active student (owner's instruction); internal
      'Teachers'/'Staff' items never alert students, who cannot open
      them. The author is not notified of his own post. */
-  const excerpt = item.body.length > 140 ? `${item.body.slice(0, 140)}…` : item.body;
-  const payload = { type: 'news', title: item.title, message: `${item.category} — ${excerpt}`, relatedId: item.id };
-  let sent = 0;
-  if (item.audience === 'All' || item.audience === 'Students') {
-    (db().students || []).filter((s) => isActive(s))
-      .forEach((s) => { notify({ ...payload, userId: s.id, userRole: 'student' }); sent++; });
-  }
-  if (item.audience === 'All' || item.audience === 'Teachers' || item.audience === 'Staff') {
-    (db().teachers || []).filter((t) => t.active !== false)
-      .forEach((t) => { notify({ ...payload, userId: t.teacherId, userRole: 'teacher' }); sent++; });
-  }
-  if (item.audience === 'All' || item.audience === 'Staff') {
-    (db().admins || []).filter((a) => a.active !== false && a.id !== req.actor.id)
-      .forEach((a) => { notify({ ...payload, userId: a.id, userRole: 'admin' }); sent++; });
-  }
+  const sent = scheduled ? 0 : notifyNewsAudience(item);
   await addAudit({
     type: 'news-create', ...auditActor(req), count: sent,
-    reason: `News published: "${item.title}" (${item.category}, audience: ${item.audience}${item.pinned ? ', pinned' : ''}) — ${sent} alert(s) sent`,
+    reason: scheduled
+      ? `News scheduled: "${item.title}" (${item.category}, audience: ${item.audience}) — starts ${item.startsAt}`
+      : `News published: "${item.title}" (${item.category}, audience: ${item.audience}${item.pinned ? ', pinned' : ''}) — ${sent} alert(s) sent`,
   });
   store.persist();
-  res.json({ ok: true, news: newsView(item), notified: sent });
+  res.json({ ok: true, news: newsView(item), notified: sent, scheduled });
 }));
 
 app.put('/api/news/:id', ah(async (req, res) => {
@@ -5869,6 +6240,8 @@ function offeringView(o, teachersByOffering = null) {
     subjectName: sub ? sub.name : (o.subjectName || ''),
     subjectCode: sub ? (sub.code || '') : (o.subjectCode || ''),
     subjectType: sub ? (sub.subjectType || 'Theory') : (o.subjectType || 'Theory'),
+    subjectShared: sub ? sub.shared === true : o.subjectShared === true,
+    subjectDepartment: sub ? sub.department : (o.subjectDepartment || o.department),
     groupName: grp ? grp.name : (o.groupName || ''),
     classLabel: offeringClassLabel({ ...o, groupName: grp ? grp.name : o.groupName }),
     subjectLabel: (() => {
@@ -5937,16 +6310,25 @@ function offeringFields(b, base) {
     return { error: `Subject "${subject.name}" is deactivated and cannot be offered — reactivate it in Academic Structure first.` };
   }
   const applicable = subjectProgrammesOf(subject);
-  if (applicable.length && !applicable.some((p) => p.toLowerCase() === fields.programme.toLowerCase())) {
-    return { error: `Subject "${subject.name}" applies to ${applicable.join(', ')} — not to ${fields.programme}. Update its programme applicability in the catalogue, or choose another subject.` };
+  const programmeApplies = applicable.some((p) => p.toLowerCase() === fields.programme.toLowerCase());
+  /* Phase 4 (shared subjects): ONE catalogue record marked Shared
+     (common subject, e.g. THQ) may be offered to classes of ANY
+     department — restricted only by its programme applicability
+     when one is listed (empty = every programme). A normal subject
+     stays inside its own department: cross-department offerings
+     are refused with the way forward named. */
+  if (subject.department !== fields.department && subject.shared !== true) {
+    return { error: `Subject "${subject.name}" belongs to the ${subject.department} department and is not marked Shared — it cannot be offered to a ${fields.department} class. Mark it Shared (common subject) in Academic Structure → Subjects, or create a ${fields.department} subject.` };
   }
-  if (subject.department !== fields.department && !applicable.some((p) => p.toLowerCase() === fields.programme.toLowerCase())) {
-    return { error: `Subject "${subject.name}" belongs to the ${subject.department} department — to offer it to a ${fields.department} class, first add ${fields.programme} to its programme applicability in the catalogue.` };
+  if (applicable.length && !programmeApplies) {
+    return { error: `Subject "${subject.name}" applies to ${applicable.join(', ')} — not to ${fields.programme}. Update its programme applicability in the catalogue, or choose another subject.` };
   }
   fields.subjectId = subject.id;
   fields.subjectName = subject.name;
   fields.subjectCode = subject.code || '';
   fields.subjectType = subject.subjectType || 'Theory';
+  fields.subjectShared = subject.shared === true;
+  fields.subjectDepartment = subject.department;
   /* Optional class group: must belong to this exact class scope on
      every dimension the group defines. */
   const groupIdIn = b.groupId !== undefined ? String(b.groupId ?? '').trim() : (cur.groupId || '');
@@ -7099,13 +7481,34 @@ function subjectCodeClash(candidate, selfId) {
   const candProgs = subjectProgrammesOf(candidate).map((x) => x.toLowerCase());
   return db().subjects.find((x) => {
     if (x.id === selfId || !x.code) return false;
-    if (x.department !== candidate.department) return false;
     if (x.code.toLowerCase() !== String(candidate.code).toLowerCase()) return false;
+    /* Phase 4 (shared subjects): the code scope is department +
+       programme applicability — but a SHARED subject (either side)
+       reaches across departments, so its code must not collide
+       with the same code for an overlapping programme ANYWHERE.
+       Two normal subjects in different departments may still
+       reuse a code, exactly as before. */
+    if (x.department !== candidate.department && x.shared !== true && candidate.shared !== true) return false;
     const otherProgs = subjectProgrammesOf(x).map((v) => v.toLowerCase());
     if (!candProgs.length || !otherProgs.length) return true;
     return candProgs.some((v) => otherProgs.includes(v));
   }) || null;
 }
+
+/* Phase 4: subject NAME uniqueness. Same department = clash, as
+   always. Across departments a name may repeat ONLY when neither
+   record is shared — a shared subject is the ONE catalogue record
+   for that common subject, so a second same-named record (shared
+   or not) in another department would fork it. */
+function subjectNameClash(name, department, shared, selfId) {
+  const needle = String(name || '').trim().toLowerCase();
+  return db().subjects.find((x) => x.id !== selfId
+    && x.name.toLowerCase() === needle
+    && (x.department === department || x.shared === true || shared === true)) || null;
+}
+const subjectNameClashError = (clash, name, department) => (clash && clash.department !== department
+  ? `"${name}" already exists as a ${clash.shared === true ? 'shared (common) ' : ''}subject in ${clash.department} — offer that one record to ${department} classes instead of creating a duplicate. Mark it Shared in Academic Structure if it is not already.`
+  : `A subject named "${name}" already exists in ${department}.`);
 
 /* Phase 7 (G-04): pre-deactivation dependency check — the counts a
    record carries BEFORE anyone deactivates it, so the client can
@@ -7142,8 +7545,9 @@ app.post('/api/academic/:kind', ah(async (req, res) => {
   if (kind === 'subjects') {
     const department = String(b.department || '').trim();
     if (!department) return res.status(400).json({ ok: false, error: 'Subject department is required.' });
-    if (list.some((x) => x.department === department && x.name.toLowerCase() === name.toLowerCase()))
-      return res.status(409).json({ ok: false, error: `A subject named "${name}" already exists in ${department}.` });
+    const acadNameClash = subjectNameClash(name, department, b.shared === true, null);
+    if (acadNameClash)
+      return res.status(409).json({ ok: false, error: subjectNameClashError(acadNameClash, name, department) });
     const candidate = {
       department, code: String(b.code || '').trim(),
       programme: String(b.programme || b.program || '').trim(),
@@ -7157,11 +7561,11 @@ app.post('/api/academic/:kind', ah(async (req, res) => {
     if (acadSubRefErr) return res.status(400).json({ ok: false, error: acadSubRefErr });
     const catalogue = catalogueFields(b, null, department);
     if (catalogue.error) return res.status(400).json({ ok: false, error: catalogue.error });
-    if (subjectCodeClash({ ...candidate, programmes: catalogue.fields.programmes }, null))
+    if (subjectCodeClash({ ...candidate, programmes: catalogue.fields.programmes, shared: catalogue.fields.shared }, null))
       return res.status(409).json({ ok: false, error: `Subject code "${candidate.code}" is already used in this department for an overlapping programme.` });
     const rec = { id: `SUB-${++db().counters.subject}`, name, department, code: candidate.code, session: candidate.session, teacherId: candidate.teacherId, ...catalogue.fields, active: true };
     list.push(rec);
-    await addAudit({ type: 'academic-create', ...auditActor(req), reason: `Subject created: ${name} (${department})` });
+    await addAudit({ type: 'academic-create', ...auditActor(req), reason: `Subject created: ${name} (${department})${rec.shared ? ' — shared/common subject' : ''}` });
     store.persist();
     return res.json({ ok: true, record: rec });
   }
@@ -7311,10 +7715,15 @@ app.put('/api/academic/:kind/:id', ah(async (req, res) => {
     if (updRefErr) return res.status(400).json({ ok: false, error: updRefErr });
   }
   if (changes.length) {
-    if (next.name !== rec.name || (kind === 'subjects' && next.department !== rec.department) || kind === 'groups') {
+    /* Phase 4: renaming / moving / sharing a subject must not fork
+       a shared subject or duplicate a name in its department. */
+    if (kind === 'subjects' && (next.name !== rec.name || next.department !== rec.department || next.shared !== rec.shared)) {
+      const nameClash = subjectNameClash(next.name, next.department, next.shared === true, rec.id);
+      if (nameClash) return res.status(409).json({ ok: false, error: subjectNameClashError(nameClash, next.name, next.department) });
+    }
+    if (next.name !== rec.name || kind === 'groups') {
       const clash = list.some((x) => x.id !== rec.id &&
-        (kind === 'subjects' ? (x.department === next.department && x.name.toLowerCase() === next.name.toLowerCase())
-          : kind === 'groups' ? (x.name.toLowerCase() === next.name.toLowerCase() &&
+        (kind === 'groups' ? (x.name.toLowerCase() === next.name.toLowerCase() &&
               (x.department || '') === (next.department || '') && (x.programme || '') === (next.programme || '') &&
               (x.session || '') === (next.session || '') && (x.semester || '') === (next.semester || '') &&
               (x.shift || '') === (next.shift || ''))

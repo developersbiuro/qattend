@@ -170,3 +170,34 @@ directory, so no project settings need changing.
   even before the roster loads.
 - Attendance percentage = (Present + approved Leave) ÷ total marked lectures × 100.
   Students below **75%** appear in the Defaulters list (Warning / Critical).
+
+## Shared subjects, leave documents, daily maintenance (Phases 4+5)
+
+- **Shared / common subjects:** a catalogue subject marked **Shared** (Academic
+  Setup → Subjects) is ONE record that can be offered to classes of any
+  department — e.g. THQ (Translation of Holy Quran) for BS-IT, BS-CS and
+  BS English — restricted only by its programme applicability when listed.
+  Normal subjects stay inside their own department; a shared subject's name
+  and code cannot be duplicated/forked in another department.
+- **Leave documents:** a student may attach one supporting document
+  (PDF/JPG/PNG, max 5 MB, type verified server-side by content) to a leave
+  application. Bytes live in the `leavedocuments` Mongo collection (no new
+  paid service; free Atlas tier is 512 MB total, hence 5 MB/file, one per
+  application, 20 per student). Only Admin/HOD, the assigned teacher and the
+  owning student can download it; upload and access are audit-logged.
+- **News / announcements:** news items accept a start date (scheduled —
+  hidden and un-alerted until the start, then published + alerted once) and
+  an expiry date (auto-archived on expiry, still visible in the manage
+  list). Bell announcements accept start/expiry and auto-expire after
+  30 days by default (audit retained).
+- **Daily maintenance cron:** `vercel.json` schedules `GET /api/cron/daily`
+  at 19:30 UTC (00:30 PKT): idempotent lecture generation from published
+  timetable entries (one retry per entry, Admin/HOD in-app alert on
+  failure), the news sweep, and announcement-expiry reporting. It requires
+  the **`CRON_SECRET`** environment variable (Vercel sends it as
+  `Authorization: Bearer …`); without it the endpoint answers 503 and does
+  nothing. The secret is never committed. Honest free-tier limits: Vercel
+  Hobby cron runs at most once per day and the exact minute can drift
+  within the hour — generation-on-read remains the fallback between runs.
+  The API function region is pinned to `bom1` (Mumbai, beside the Atlas
+  cluster) to cut login/dashboard round-trip latency.

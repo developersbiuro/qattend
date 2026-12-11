@@ -141,11 +141,11 @@ export default function App() {
      the first dashboard paint is already populated. */
   useEffect(() => {
     if (!session) return undefined;
-    const t = setTimeout(() => {
-      if (session.type !== 'student') api.get('/api/dashboard/home').catch(() => {});
-      api.get('/api/news').catch(() => {});
-    }, 600);
-    return () => clearTimeout(t);
+    /* Perf (login): fire immediately, in parallel with bootstrap —
+       the old 600 ms delay was pure added waiting after login. */
+    if (session.type !== 'student') api.get('/api/dashboard/home').catch(() => {});
+    api.get('/api/news').catch(() => {});
+    return undefined;
   }, [session]);
 
   const loadUnread = useCallback(() => {
