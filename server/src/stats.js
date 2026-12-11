@@ -206,7 +206,11 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
       .filter((r) => !f.semester || rowSemester(r.lecture, s) === f.semester);
     const agg = summarise(rows, policy);
     summary.push({
-      studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll,
+      /* phone: staff-only report surface (requireReportAccess) so the
+         Defaulter report's "WhatsApp par bhejein" button can open the
+         staff member's own WhatsApp. Exports use explicit columns
+         (exports.js summaryRow) — phone never lands in a download. */
+      studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll, phone: s.phone || '',
       department: s.department, session: s.session, semester: s.semester || '7th', shift: s.shift,
       present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
       notMarked: agg.notMarked, eligible: agg.eligible, attended: agg.attended, percentage: agg.percentage,

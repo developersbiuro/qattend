@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { HelpButton } from './Help.jsx';
+import WhatsAppButton from './WhatsAppButton.jsx';
+import { shortageMessage, contactMessage, senderName } from '../whatsapp.js';
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists } from '../api.js';
 
 /* ------------------------------------------------------------------ */
@@ -250,6 +252,18 @@ export default function ReportsCenter({ data }) {
     { key: 'eligible', label: 'Eligible', sortVal: (r) => r.eligible, render: (r) => num(r.eligible) },
     { key: 'pct', label: '%', sortVal: (r) => r.percentage, render: (r) => pctCell(r.percentage) },
   ];
+  /* "WhatsApp par bhejein" (owner 2026-12-11): opens the logged-in
+     staff member's OWN WhatsApp with the message prefilled — below
+     threshold the shortage text, otherwise a plain contact text. */
+  const waCol = {
+    key: 'whatsapp', label: 'WhatsApp',
+    render: (r) => (
+      <WhatsAppButton phone={r.phone}
+        message={r.eligible > 0 && r.percentage < threshold
+          ? shortageMessage({ studentName: r.studentName, percentage: r.percentage, threshold, sender: senderName() })
+          : contactMessage({ studentName: r.studentName, sender: senderName() })} />
+    ),
+  };
 
   return (
     <div className="reports-center">
@@ -367,7 +381,7 @@ export default function ReportsCenter({ data }) {
             {view === 'summary' && (
               <div>
                 <h3>Student-wise Attendance Summary</h3>
-                <DataTable key={`sum-${qs}`} rows={summary} columns={summaryCols} initialSort={{ key: 'student', dir: 'asc' }} />
+                <DataTable key={`sum-${qs}`} rows={summary} columns={[...summaryCols, waCol]} initialSort={{ key: 'student', dir: 'asc' }} />
               </div>
             )}
 
@@ -453,6 +467,7 @@ export default function ReportsCenter({ data }) {
                 <DataTable key={`def-${qs}`} rows={defaulterRows} columns={[
                   ...summaryCols,
                   { key: 'risk', label: 'Status', render: (r) => <span className={`rc-badge ${r.percentage < 50 ? 'absent' : 'leave'}`}>{r.percentage < 50 ? 'Critical' : 'Warning'}</span> },
+                  waCol,
                 ]} initialSort={{ key: 'pct', dir: 'asc' }} />
               </div>
             )}

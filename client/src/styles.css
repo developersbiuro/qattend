@@ -870,6 +870,16 @@ label { font-size: 12.5px; font-weight: 700; color: var(--navy2); letter-spacing
 }
 .btn.green { background: linear-gradient(145deg, #27a35f, #177245); border-color: rgba(23, 114, 69, .45); box-shadow: 0 6px 16px rgba(30, 132, 73, .28), inset 0 1px 0 rgba(255,255,255,.35); }
 .btn.green:hover { background: linear-gradient(145deg, #1E8449, #145c38); }
+/* "WhatsApp par bhejein" (wa.me click-to-chat) — WhatsApp green,
+   same premium gradient/shadow language as the other buttons. */
+.btn.whatsapp {
+  display: inline-flex; align-items: center; gap: 6px; text-decoration: none; white-space: nowrap;
+  background: linear-gradient(145deg, #2be07a, #128c7e); color: #fff;
+  border-color: rgba(18, 140, 126, .5);
+  box-shadow: 0 6px 16px rgba(37, 211, 102, .32), inset 0 1px 0 rgba(255,255,255,.4);
+}
+.btn.whatsapp:hover { background: linear-gradient(145deg, #25d366, #0e7568); color: #fff; }
+.btn.whatsapp:disabled { background: linear-gradient(145deg, #9db8ad, #7d968b); }
 .btn.red { background: linear-gradient(145deg, #d64550, #a93226); border-color: rgba(169, 50, 38, .45); box-shadow: 0 6px 16px rgba(192, 57, 43, .28), inset 0 1px 0 rgba(255,255,255,.35); }
 .btn.red:hover { background: linear-gradient(145deg, #C0392B, #922b21); }
 .btn.gold-btn { border-color: rgba(154, 123, 30, .4); box-shadow: 0 6px 16px rgba(240, 178, 62, .35), inset 0 1px 0 rgba(255,255,255,.55); }

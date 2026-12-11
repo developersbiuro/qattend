@@ -6,6 +6,8 @@ const loadJsQR = () => (jsQRPromise ||= import('jsqr').then((m) => m.default));
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, PROGRAMS, DEFAULT_PROGRAM, SEMESTER_VALUES, academicLists, groupsForScope, programmesForDepartment, semestersForProgramme, semesterMaxForProgramme, fixSemesterFor } from '../api.js';
 const QrCard = lazy(() => import('./QrCard.jsx'));
 import LeaveLetter from './LeaveLetter.jsx';
+import WhatsAppButton from './WhatsAppButton.jsx';
+import { contactMessage, leaveMessage, senderName } from '../whatsapp.js';
 const ReportsCenter = lazy(() => import('./ReportsCenter.jsx'));
 import { NewsSection, LatestNews } from './News.jsx';
 const MyTimetable = lazy(() => import('./TimetableBuilder.jsx').then((m) => ({ default: m.MyTimetable })));
@@ -1295,6 +1297,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
             <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.semester || '7th'}</td><td>{s.session}</td><td>{s.shift}</td><td>{s.groupName || '—'}</td>
             <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <WhatsAppButton phone={s.phone} message={contactMessage({ studentName: s.name, sender: senderName() })} />
               {s.active !== false && <ResetCodeButton student={s} />}
               {isAdmin && <button type="button" className="btn small" onClick={() => setEditing(editing && editing.id === s.id ? null : s)}>Edit</button>}
               {isAdmin && (s.active === false
@@ -1701,6 +1704,7 @@ export function Scanner({ data, teacher }) {
                     <button className="btn small green" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Present')}>Present</button>
                     <button className="btn small amber" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Late')}>Late</button>
                     <button className="btn small red" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Absent')}>Absent</button>
+                    <WhatsAppButton phone={s.phone} label="WhatsApp" message={contactMessage({ studentName: s.name, sender: senderName() })} />
                   </>)}
               </div>
             </div>
@@ -1841,14 +1845,23 @@ export function Leaves({ approverName = '', isAdmin = false, data = null }) {
           <div key={l.id}>
             <LeaveLetter
               leave={l}
-              footerExtra={l.status === 'Pending' ? (
+              footerExtra={(
                 <span className="no-print" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <input value={remarks[l.id] || ''} onChange={(e) => setRemarks((m) => ({ ...m, [l.id]: e.target.value }))}
-                    placeholder="Remarks (required to reject)" style={{ minWidth: 180 }} />
-                  <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>
-                  <button className="btn small red" onClick={() => decide(l.id, 'Rejected')}>Reject</button>
+                  {l.status === 'Pending' && (<>
+                    <input value={remarks[l.id] || ''} onChange={(e) => setRemarks((m) => ({ ...m, [l.id]: e.target.value }))}
+                      placeholder="Remarks (required to reject)" style={{ minWidth: 180 }} />
+                    <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>
+                    <button className="btn small red" onClick={() => decide(l.id, 'Rejected')}>Reject</button>
+                  </>)}
+                  {/* "WhatsApp par bhejein": decided → decision text,
+                      pending → plain contact text; opens the logged-in
+                      staff member's own WhatsApp. Phone from the
+                      student record, else the leave contact number. */}
+                  <WhatsAppButton
+                    phone={((data && data.students) || []).find((s) => s.id === l.studentId || String(s.collegeRoll) === String(l.collegeRoll))?.phone || l.contact}
+                    message={leaveMessage({ studentName: l.studentName, status: l.status, fromDate: l.fromDate, toDate: l.toDate, sender: senderName() })} />
                 </span>
-              ) : null}
+              )}
             />
             <LeaveDecisionTrail leave={l} />
             {isAdmin && l.status !== 'Pending' && l.status !== 'Withdrawn' && <LeaveOverrideForm leave={l} onDone={load} />}
