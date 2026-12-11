@@ -4,6 +4,7 @@ import react from '@vitejs/plugin-react';
 import { PWA_MANIFEST, serviceWorkerSource } from './pwa.js';
 import { PWA_ICONS } from './pwaIcons.js';
 import { ROLLSYNC_APK_BASE64 } from './apkAsset.js';
+import { FAVICONS } from './faviconIcons.js';
 
 /* PWA emit: manifest, service worker and icons are generated at build
    time from text sources (pwa.js + pwaIcons.js base64) so the repo
@@ -25,6 +26,13 @@ function rollsyncPwa() {
       emit('icons/icon-512.png', Buffer.from(PWA_ICONS.icon512, 'base64'));
       emit('icons/icon-maskable-512.png', Buffer.from(PWA_ICONS.iconMaskable512, 'base64'));
       emit('icons/apple-touch-icon.png', Buffer.from(PWA_ICONS.appleTouch180, 'base64'));
+      /* Favicon (owner-supplied glossy teal R emblem, 2026-12-11).
+         Versioned file names bust the old browser favicon cache;
+         favicon.ico covers browsers that request it by default. */
+      emit('favicon-v2-16.png', Buffer.from(FAVICONS.png16, 'base64'));
+      emit('favicon-v2-32.png', Buffer.from(FAVICONS.png32, 'base64'));
+      emit('favicon-v2-48.png', Buffer.from(FAVICONS.png48, 'base64'));
+      emit('favicon.ico', Buffer.from(FAVICONS.ico, 'base64'));
       /* Android APK (signed, com.rollsync.app) — served at /RollSync.apk
          so the /download page button downloads it directly. */
       emit('RollSync.apk', Buffer.from(ROLLSYNC_APK_BASE64, 'base64'));
