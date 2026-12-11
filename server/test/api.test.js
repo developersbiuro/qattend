@@ -1202,7 +1202,8 @@ test('phase3 backup: snapshot → file → restore into scratch store → counts
   assert.ok(snap.counts.lectures > 100 && snap.counts.attendance > 100, 'seed carries real volume');
 
   // Round-trip through the on-disk snapshot format.
-  const file = backupLib.writeSnapshotFile(os.tmpdir(), snap);
+  const { file, encrypted } = backupLib.writeSnapshotFile(os.tmpdir(), snap);
+  assert.equal(encrypted, false, 'no passphrase → plain snapshot, as before');
   const loaded = backupLib.readSnapshotFile(file);
   fs.unlinkSync(file);
   assert.deepEqual(loaded.counts, snap.counts);

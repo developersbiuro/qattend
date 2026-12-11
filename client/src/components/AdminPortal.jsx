@@ -6,6 +6,7 @@ import { todayLocal } from './Dashboard.jsx';
 const ReportsCenter = lazy(() => import('./ReportsCenter.jsx'));
 import { NewsSection } from './News.jsx';
 import PhoneInput from './PhoneInput.jsx';
+import QRCode from 'qrcode';
 import { formatPkPhone } from '../phone.js';
 const OfferingsSection = lazy(() => import('./Offerings.jsx').then((m) => ({ default: m.OfferingsSection })));
 const TeachingAssignmentsSection = lazy(() => import('./TeachingAssignments.jsx').then((m) => ({ default: m.TeachingAssignmentsSection })));
@@ -105,6 +106,13 @@ function AuditLog() {
     'student-password-reset': 'Student password reset (staff code)',
     'student-reset-code-issued': 'Student reset code issued',
     'password-change': 'Password changed',
+    'mfa-enrolled': 'MFA enabled',
+    'mfa-disabled': 'MFA disabled',
+    'mfa-failed': 'MFA code refused',
+    'mfa-recovery-used': 'MFA recovery code used',
+    'mfa-recovery-regenerated': 'MFA recovery codes regenerated',
+    'backup-completed': 'Backup completed',
+    'backup-failed': 'Backup failed',
     'teacher-create': 'Teacher created',
     'teacher-update': 'Teacher updated (assignments / permissions)',
     'teacher-deactivate': 'Teacher deactivated',
@@ -1219,11 +1227,22 @@ function SystemHealthCard() {
               <>
                 {b.lastStatus === 'success' ? '✅ Completed' : '⚠️ FAILED'} • {when} ({ageH}h ago)
                 {b.lastMethod ? ` • ${b.lastMethod}` : ''}
+                {b.lastStatus === 'success' ? (b.lastEncrypted ? ' • 🔒 Encrypted' : ' • Not encrypted') : ''}
                 {b.lastStatus === 'failure' && b.lastError ? <><br /><span className="muted">{b.lastError}</span></> : null}
                 {stale && b.lastStatus === 'success' ? <><br /><span className="muted">⚠️ No successful backup in over 36 hours — check the backup job.</span></> : null}
               </>
             );
           })()}</td></tr>
+          {Array.isArray(info.backupHistory) && info.backupHistory.length > 0 && (
+            <tr><td><b>Backup history</b></td><td>
+              {info.backupHistory.slice(0, 10).map((h, i) => (
+                <div key={i} className="muted">
+                  {h.status === 'success' ? '✅' : '⚠️'} {String(h.at || '').slice(0, 16).replace('T', ' ')}
+                  {h.method ? ` • ${h.method}` : ''}{h.status === 'success' ? (h.encrypted ? ' • 🔒 Encrypted' : ' • Not encrypted') : ` • ${h.error || 'failed'}`}
+                </div>
+              ))}
+            </td></tr>
+          )}
           {countsRows(info.documentCounts || info.document).map(([k, v]) => (
             <tr key={`doc-${k}`}><td><b>Document — {k}</b></td><td>{v}</td></tr>
           ))}
@@ -1237,6 +1256,156 @@ function SystemHealthCard() {
       <div style={{ marginTop: 10 }}>
         <button className="btn small ghost" onClick={load} disabled={busy}>{busy ? 'Refreshing…' : '↻ Refresh'}</button>
       </div>
+    </div>
+  );
+}
+
+/* Phase 2 security (DP-B): opt-in TOTP two-factor authentication for
+   the signed-in Super Admin / HOD account. Setup: prove the password
+   → scan the QR (or type the secret) into an authenticator app →
+   enter its first code. Recovery codes are shown ONCE at enrolment.
+   Disabling (or regenerating recovery codes) needs the password AND
+   a current code. Enabling/disabling signs out other sessions. */
+function MfaSettingsCard() {
+  const [status, setStatus] = useState(null);
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [password, setPassword] = useState('');
+  const [setup, setSetup] = useState(null); // { secret, otpauthUrl, qr }
+  const [code, setCode] = useState('');
+  const [recoveryCodes, setRecoveryCodes] = useState(null);
+  const [disableForm, setDisableForm] = useState(false);
+
+  async function load() {
+    try { setStatus(await api.get('/api/auth/mfa/status')); }
+    catch (ex) { setErr(ex.message); }
+  }
+  useEffect(() => { load(); }, []);
+
+  async function startSetup(e) {
+    e.preventDefault();
+    setErr(''); setMsg(''); setBusy(true);
+    try {
+      const r = await api.post('/api/auth/mfa/setup', { password });
+      const qr = await QRCode.toDataURL(r.otpauthUrl, { width: 220, margin: 1 }).catch(() => null);
+      setSetup({ secret: r.secret, otpauthUrl: r.otpauthUrl, qr });
+      setPassword('');
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+
+  async function enable(e) {
+    e.preventDefault();
+    setErr(''); setBusy(true);
+    try {
+      const r = await api.post('/api/auth/mfa/enable', { code: code.trim() });
+      setSetup(null); setCode('');
+      setRecoveryCodes(r.recoveryCodes || []);
+      setMsg('MFA is now ON for this account. Every future login needs your password + the authenticator code. Other signed-in sessions were signed out.');
+      load();
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+
+  async function disable(e) {
+    e.preventDefault();
+    setErr(''); setMsg(''); setBusy(true);
+    try {
+      await api.post('/api/auth/mfa/disable', { password, code: code.trim() });
+      setDisableForm(false); setPassword(''); setCode(''); setRecoveryCodes(null);
+      setMsg('MFA is now OFF for this account — login needs only the password again. Other signed-in sessions were signed out.');
+      load();
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+
+  async function regenerate(e) {
+    e.preventDefault();
+    setErr(''); setMsg(''); setBusy(true);
+    try {
+      const r = await api.post('/api/auth/mfa/recovery-codes', { password, code: code.trim() });
+      setDisableForm(false); setPassword(''); setCode('');
+      setRecoveryCodes(r.recoveryCodes || []);
+      setMsg('New recovery codes generated — the previous set no longer works.');
+      load();
+    } catch (ex) { setErr(ex.message); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <h3>Two-Factor Authentication (MFA)</h3>
+      <p className="muted">
+        Extra protection for your Super Admin / HOD account: after the password, login also asks for a
+        6-digit code from an authenticator app (Google Authenticator / Microsoft Authenticator / Authy).
+        It is <b>optional</b> and only for your own account — nobody else is affected.
+      </p>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="success">{msg}</div>}
+      {!status && !err && <p className="muted">Loading…</p>}
+      {status && (
+        <p>
+          Status: {status.enabled
+            ? <b>✅ ON{status.enrolledAt ? ` since ${String(status.enrolledAt).slice(0, 10)}` : ''} — {status.recoveryCodesRemaining} recovery code(s) left</b>
+            : <b>OFF — login uses only your password</b>}
+        </p>
+      )}
+      {recoveryCodes && recoveryCodes.length > 0 && (
+        <div className="demo-box" style={{ textAlign: 'left' }}>
+          <b>Recovery codes — save these now, they are shown only once.</b>
+          <br />Each code works once if you lose your phone. Keep them somewhere safe (not on the phone itself).
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 6, marginTop: 8, fontFamily: 'monospace' }}>
+            {recoveryCodes.map((c) => <span key={c}>{c}</span>)}
+          </div>
+          <button type="button" className="btn ghost sm" style={{ marginTop: 10 }} onClick={() => setRecoveryCodes(null)}>I have saved them</button>
+        </div>
+      )}
+      {status && !status.enabled && !setup && (
+        <form onSubmit={startSetup}>
+          <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
+            <div><label>Your current password</label>
+              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Prove it is you" required autoComplete="current-password" /></div>
+          </div>
+          <button className="btn amber" style={{ marginTop: 12 }} disabled={busy}>{busy ? 'Please wait…' : 'Set up MFA'}</button>
+        </form>
+      )}
+      {setup && (
+        <div>
+          <p><b>Step 1:</b> Scan this QR code with your authenticator app — or type the secret key into the app manually:</p>
+          {setup.qr && <img src={setup.qr} alt="MFA setup QR code" width={220} height={220} style={{ background: '#fff', padding: 8, borderRadius: 12 }} />}
+          <p style={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>{setup.secret}</p>
+          <form onSubmit={enable}>
+            <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
+              <div><label><b>Step 2:</b> Enter the 6-digit code the app shows</label>
+                <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="e.g. 482913" inputMode="numeric" autoComplete="one-time-code" required /></div>
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+              <button className="btn amber" disabled={busy}>{busy ? 'Please wait…' : 'Turn MFA ON'}</button>
+              <button type="button" className="btn ghost" onClick={() => { setSetup(null); setCode(''); }}>Cancel setup</button>
+            </div>
+          </form>
+        </div>
+      )}
+      {status && status.enabled && !disableForm && (
+        <button type="button" className="btn ghost" onClick={() => setDisableForm(true)}>Disable MFA / new recovery codes…</button>
+      )}
+      {status && status.enabled && disableForm && (
+        <form onSubmit={disable}>
+          <p className="muted">Enter your password and a current authenticator (or recovery) code, then choose:</p>
+          <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
+            <div><label>Your current password</label>
+              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="current-password" /></div>
+            <div><label>Authenticator / recovery code</label>
+              <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="6-digit code, or a recovery code" autoComplete="one-time-code" required /></div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+            <button className="btn red" disabled={busy}>{busy ? 'Please wait…' : 'Turn MFA OFF'}</button>
+            <button type="button" className="btn ghost" disabled={busy} onClick={regenerate}>Generate new recovery codes</button>
+            <button type="button" className="btn ghost" onClick={() => { setDisableForm(false); setPassword(''); setCode(''); }}>Cancel</button>
+          </div>
+        </form>
+      )}
     </div>
   );
 }
@@ -1267,6 +1436,7 @@ function Settings({ onReset, msg, data, refresh }) {
       <WhatsAppAlertsCard />
       <SystemHealthCard />
       <AnnouncementCard />
+      <MfaSettingsCard />
       <ChangePassword />
       <AuditLog />
     </div>
@@ -1525,8 +1695,8 @@ function HodManagement({ data }) {
                 <option value="">Select a department…</option>
                 {departments.map((d) => <option key={d} value={d}>{d}</option>)}
               </select></div>
-            <div><label>Initial Password (at least 6 characters)</label>
-              <input type="text" value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} placeholder="Temporary password" required minLength={6} /></div>
+            <div><label>Initial Password (at least 8 characters, with a letter and a number)</label>
+              <input type="text" value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} placeholder="e.g. College2026" required minLength={8} /></div>
             <div><label>Phone (optional)</label>
               <PhoneInput value={form.phone} onChange={(v) => setForm((f) => ({ ...f, phone: v }))} /></div>
             <button className="btn amber">Add HOD</button>

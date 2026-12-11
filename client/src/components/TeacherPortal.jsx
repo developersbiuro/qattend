@@ -1158,7 +1158,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
           <>
           <div className="row">
             <div><label>Teacher ID</label><input value={form.teacherId} onChange={(e) => set('teacherId', e.target.value)} placeholder="e.g. T-104" required /></div>
-            <div><label>Password (teacher sets his own)</label><input value={form.password} onChange={(e) => set('password', e.target.value)} required /></div>
+            <div><label>Password — at least 8 characters, letter + number (teacher sets his own at first login)</label><input value={form.password} onChange={(e) => set('password', e.target.value)} required /></div>
             <div><label>Employee ID (optional)</label><input value={form.employeeId} onChange={(e) => set('employeeId', e.target.value)} /></div>
             <div><label>Email (optional)</label><input value={form.email} onChange={(e) => set('email', e.target.value)} /></div>
             <div><label>Phone (optional)</label><PhoneInput value={form.phone} onChange={(v) => set('phone', v)} /></div>
@@ -1958,7 +1958,10 @@ function PasswordField({ label, value, onChange, placeholder }) {
    verifies the current password, stores the new one as a scrypt hash
    and signs out the user's other sessions — this session stays signed
    in. Used by the teacher's My Account tab and the admin Settings. */
-export function ChangePassword({ onChanged = null }) {
+/* Phase 2 security (DP-H): staff accounts (Admin/HOD/Teacher) need
+   8+ characters with a letter and a number; students keep 6. The
+   server enforces the same rule — this is the friendly pre-check. */
+export function ChangePassword({ onChanged = null, staff = true }) {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -1969,7 +1972,11 @@ export function ChangePassword({ onChanged = null }) {
   async function submit(e) {
     e.preventDefault();
     setMsg(''); setErr('');
-    if (next.length < 6) { setErr('New password must be at least 6 characters long.'); return; }
+    if (staff && (next.length < 8 || !/[A-Za-z]/.test(next) || !/\d/.test(next))) {
+      setErr('Staff password must be at least 8 characters long and include at least one letter and one number (e.g. College2026). / Staff password kam az kam 8 characters ka ho, aur us me ek letter aur ek number lazmi ho.');
+      return;
+    }
+    if (!staff && next.length < 6) { setErr('New password must be at least 6 characters long.'); return; }
     if (next === current) { setErr('New password must be different from your current password.'); return; }
     if (next !== confirm) { setErr('New password and Confirm New Password do not match.'); return; }
     setBusy(true);
@@ -1985,13 +1992,15 @@ export function ChangePassword({ onChanged = null }) {
   return (
     <div className="card" style={{ marginTop: 16 }}>
       <h3>Change Password</h3>
-      <p className="muted">Choose a new password for your own account. You will need your current password. The new password must be at least 6 characters.</p>
+      <p className="muted">Choose a new password for your own account. You will need your current password. {staff
+        ? 'Staff password: at least 8 characters, with at least one letter and one number (e.g. College2026).'
+        : 'The new password must be at least 6 characters.'}</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
       <form onSubmit={submit}>
         <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
           <PasswordField label="Current Password" value={current} onChange={setCurrent} placeholder="Your current password" />
-          <PasswordField label="New Password" value={next} onChange={setNext} placeholder="At least 6 characters" />
+          <PasswordField label="New Password" value={next} onChange={setNext} placeholder={staff ? 'At least 8 characters, letter + number' : 'At least 6 characters'} />
           <PasswordField label="Confirm New Password" value={confirm} onChange={setConfirm} placeholder="Type the new password again" />
         </div>
         <button className="btn amber" style={{ marginTop: 14 }} disabled={busy}>

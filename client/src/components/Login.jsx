@@ -30,8 +30,15 @@ export default function Login({ onLogin, notice }) {
   const [busy, setBusy] = useState(false);
   const [reqBusy, setReqBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  /* Phase 2 security (DP-B): when the admin account has MFA enabled,
+     the server answers the password step with mfaRequired and the
+     form switches to the authenticator-code step. */
+  const [mfaNeeded, setMfaNeeded] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
 
   function switchView(v) {
+    setMfaNeeded(false);
+    setMfaCode('');
     setView(v);
     setError('');
     setDone('');
@@ -70,8 +77,24 @@ export default function Login({ onLogin, notice }) {
         switchView('login');
         setDone('Password updated — log in with your new password.');
       } else if (mode === 'admin') {
-        const r = await api.post('/api/auth/admin-login', { adminId: teacherId, password });
-        onLogin({ type: 'admin', admin: r.admin, token: r.token });
+        try {
+          const r = await api.post('/api/auth/admin-login', {
+            adminId: teacherId, password,
+            ...(mfaNeeded ? { mfaCode: mfaCode.trim() } : {}),
+          });
+          onLogin({ type: 'admin', admin: r.admin, token: r.token });
+        } catch (err) {
+          /* The server asks for the second factor (or refuses the
+             code): stay on the MFA step and show its message. */
+          if (err.data && err.data.mfaRequired) {
+            setMfaNeeded(true);
+            setMfaCode('');
+            if (!mfaNeeded) setError('');
+            else setError(err.message);
+            return;
+          }
+          throw err;
+        }
       } else if (mode === 'teacher') {
         const r = await api.post('/api/auth/teacher-login', { teacherId, password });
         onLogin({ type: 'teacher', teacher: r.teacher, token: r.token });
@@ -161,13 +184,13 @@ export default function Login({ onLogin, notice }) {
             </button>
             <label>Reset Code (6 digits)</label>
             <input value={resetCode} onChange={(e) => setResetCode(e.target.value)} placeholder="e.g. 482913" inputMode="numeric" required />
-            <label>New Password (at least 6 characters)</label>
+            <label>New Password (at least 8 characters, with a letter and a number)</label>
             <div className="pw-wrap">
-              <input type={showPassword ? 'text' : 'password'} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="Choose a new password" required minLength={6} />
+              <input type={showPassword ? 'text' : 'password'} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="e.g. College2026" required minLength={8} />
               <EyeToggle show={showPassword} onToggle={() => setShowPassword((s) => !s)} />
             </div>
             <label>Confirm Password</label>
-            <input type={showPassword ? 'text' : 'password'} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Type it again" required minLength={6} />
+            <input type={showPassword ? 'text' : 'password'} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Type it again" required minLength={8} />
           </>
         ) : mode === 'student' ? (
           <>
@@ -189,6 +212,13 @@ export default function Login({ onLogin, notice }) {
               <input type={showPassword ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Your password" required />
               <EyeToggle show={showPassword} onToggle={() => setShowPassword((s) => !s)} />
             </div>
+            {mode === 'admin' && mfaNeeded && (
+              <>
+                <label>Authenticator Code (MFA)</label>
+                <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="6-digit code, or a recovery code" inputMode="numeric" autoComplete="one-time-code" required autoFocus />
+                <p className="muted">This account has two-factor authentication on. Enter the 6-digit code from your authenticator app — or one of your recovery codes if the phone is not with you. / Apni authenticator app ka 6-digit code likhein.</p>
+              </>
+            )}
             {mode === 'admin' && <p className="muted">The Super Admin and HOD accounts sign in here — full control over the whole college: all departments, teachers and reports.</p>}
           </>
         )}

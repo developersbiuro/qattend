@@ -565,7 +565,7 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
               </div>
             </form>
           </div>
-          <ChangePassword />
+          <ChangePassword staff={false} />
         </div>
       )}
 

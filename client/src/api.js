@@ -130,6 +130,7 @@ async function rawCall(path, options = {}) {
     const err = new Error(data.error || `Request failed (${res.status})`);
     err.status = res.status; // callers may branch on the status
     err.code = data.code || null; // e.g. WORKLOAD_WARNING (Phase 10C)
+    err.data = data; // full error body (e.g. mfaRequired on admin login, DP-B)
     throw err;
   }
   return data;

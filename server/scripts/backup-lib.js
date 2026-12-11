@@ -29,6 +29,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const MAIN_COLLECTION = 'qattenddbs'; // mongoose model QAttendDB (store.js) — do not rename
 const RECORD_COLLECTIONS = { lectures: 'lectures', attendance: 'attendance', audit: 'auditlogs', offerings: 'offerings', teachingAssignments: 'teachingassignments', teacherAttendance: 'teacherattendance' };
@@ -173,8 +174,14 @@ async function apiCall(baseUrl, p, { token, method = 'GET', body } = {}) {
    (the same shared computation the UI shows): a detailed row exists
    for every eligible (lecture, student) pair; rows whose status is
    not "Not Marked" are real attendance records. */
-async function snapshotFromApi(baseUrl, adminId, password) {
-  const login = await apiCall(baseUrl, '/api/auth/admin-login', { method: 'POST', body: { adminId, password } });
+async function snapshotFromApi(baseUrl, adminId, password, mfaCode) {
+  /* Phase 2 security (DP-B): if the backup admin account has MFA
+     enabled, the caller passes a current authenticator code (the CLI
+     derives it from ROLLSYNC_ADMIN_TOTP_SECRET when configured). */
+  const login = await apiCall(baseUrl, '/api/auth/admin-login', {
+    method: 'POST',
+    body: { adminId, password, ...(mfaCode ? { mfaCode } : {}) },
+  });
   const token = login.token;
   const [boot, auditRes, leavesRes, histRes, settingsRes, report] = await Promise.all([
     apiCall(baseUrl, '/api/bootstrap', { token }),
@@ -275,35 +282,146 @@ async function snapshotFromApi(baseUrl, adminId, password) {
   });
 }
 
-/* ------------------------------ files -------------------------------- */
+/* --------------------- encryption (DP-D) ---------------------------
+   Phase 2 security: snapshots hold password hashes, GC Rolls and
+   (now) MFA secrets, so at rest they can be encrypted with
+   AES-256-GCM. The key is derived from a passphrase with scrypt
+   (random salt per file); the passphrase comes ONLY from the
+   environment (ROLLSYNC_BACKUP_PASSPHRASE) — it is never committed,
+   logged, or stored in the snapshot. The envelope keeps the counts
+   and timestamp readable (operational metadata) while the dataset
+   itself is ciphertext; a wrong passphrase or a tampered file fails
+   the GCM authentication tag and decryption refuses. */
 
-function snapshotFilename(date = new Date()) {
-  const stamp = date.toISOString().replace(/[:.]/g, '-');
-  return `rollsync-backup-${stamp}.json`;
+const ENCRYPTED_KIND = 'rollsync-backup-encrypted';
+
+function deriveKey(passphrase, salt) {
+  return crypto.scryptSync(String(passphrase), salt, 32, { N: 16384, r: 8, p: 1 });
 }
 
-function writeSnapshotFile(dir, snapshot) {
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, snapshotFilename(new Date(snapshot.createdAt)));
-  fs.writeFileSync(file, JSON.stringify(snapshot, null, 2));
-  return file;
+function encryptSnapshot(snapshot, passphrase) {
+  if (!passphrase) throw new Error('encryptSnapshot requires a passphrase');
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', deriveKey(passphrase, salt), iv);
+  const ciphertext = Buffer.concat([
+    cipher.update(JSON.stringify(snapshot), 'utf8'),
+    cipher.final(),
+  ]);
+  return {
+    app: 'RollSync',
+    kind: ENCRYPTED_KIND,
+    version: 1,
+    createdAt: snapshot.createdAt,
+    method: snapshot.method,
+    counts: snapshot.counts,
+    encryption: {
+      algorithm: 'AES-256-GCM',
+      kdf: 'scrypt(N=16384,r=8,p=1)',
+      salt: salt.toString('base64'),
+      iv: iv.toString('base64'),
+      authTag: cipher.getAuthTag().toString('base64'),
+    },
+    ciphertext: ciphertext.toString('base64'),
+  };
 }
 
-function readSnapshotFile(file) {
-  const snap = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!snap || snap.kind !== 'rollsync-backup') throw new Error(`${file} is not a RollSync backup snapshot`);
+function decryptSnapshot(envelope, passphrase) {
+  if (!envelope || envelope.kind !== ENCRYPTED_KIND) {
+    throw new Error('Not an encrypted RollSync backup envelope');
+  }
+  if (!passphrase) {
+    throw new Error('This backup is encrypted — set ROLLSYNC_BACKUP_PASSPHRASE to read it');
+  }
+  const enc = envelope.encryption || {};
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    deriveKey(passphrase, Buffer.from(enc.salt || '', 'base64')),
+    Buffer.from(enc.iv || '', 'base64'),
+  );
+  decipher.setAuthTag(Buffer.from(enc.authTag || '', 'base64'));
+  let plain;
+  try {
+    plain = Buffer.concat([
+      decipher.update(Buffer.from(envelope.ciphertext || '', 'base64')),
+      decipher.final(),
+    ]).toString('utf8');
+  } catch {
+    throw new Error('Could not decrypt backup — wrong passphrase or the file is damaged/tampered');
+  }
+  const snap = JSON.parse(plain);
+  if (!snap || snap.kind !== 'rollsync-backup') throw new Error('Decrypted content is not a RollSync backup snapshot');
   return snap;
 }
 
+function isEncryptedSnapshot(obj) {
+  return !!obj && obj.kind === ENCRYPTED_KIND;
+}
+
+/* ------------------------------ files -------------------------------- */
+
+function snapshotFilename(date = new Date(), encrypted = false) {
+  const stamp = date.toISOString().replace(/[:.]/g, '-');
+  return `rollsync-backup-${stamp}.json${encrypted ? '.enc' : ''}`;
+}
+
+/* Write a snapshot. With a passphrase the file is an encrypted
+   envelope (.json.enc); without one it stays the plain JSON exactly
+   as before Phase 2 — encryption is opt-in via the environment so
+   existing backup jobs keep working until the owner sets the
+   passphrase. Returns { file, encrypted }. */
+function writeSnapshotFile(dir, snapshot, { passphrase } = {}) {
+  fs.mkdirSync(dir, { recursive: true });
+  const encrypted = !!passphrase;
+  const file = path.join(dir, snapshotFilename(new Date(snapshot.createdAt), encrypted));
+  const payload = encrypted ? encryptSnapshot(snapshot, passphrase) : snapshot;
+  fs.writeFileSync(file, JSON.stringify(payload, null, 2), { mode: 0o600 });
+  return { file, encrypted };
+}
+
+/* Read a snapshot file, transparently decrypting an encrypted
+   envelope when the passphrase is supplied (argument, else the
+   ROLLSYNC_BACKUP_PASSPHRASE environment variable). */
+function readSnapshotFile(file, passphrase = process.env.ROLLSYNC_BACKUP_PASSPHRASE) {
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (isEncryptedSnapshot(parsed)) return decryptSnapshot(parsed, passphrase);
+  if (!parsed || parsed.kind !== 'rollsync-backup') throw new Error(`${file} is not a RollSync backup snapshot`);
+  return parsed;
+}
+
+/* Backup history listing for a snapshot directory: newest first,
+   with each file's encryption state and (readable) counts. */
+function listSnapshots(dir) {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir)
+    .filter((name) => /^rollsync-backup-.*\.json(\.enc)?$/.test(name))
+    .map((name) => {
+      const full = path.join(dir, name);
+      const stat = fs.statSync(full);
+      let meta = {};
+      try {
+        const parsed = JSON.parse(fs.readFileSync(full, 'utf8'));
+        meta = {
+          createdAt: parsed.createdAt || null,
+          method: parsed.method || null,
+          counts: parsed.counts || null,
+          encrypted: isEncryptedSnapshot(parsed),
+        };
+      } catch { meta = { encrypted: name.endsWith('.enc'), unreadable: true }; }
+      return { file: name, bytes: stat.size, modifiedAt: stat.mtime.toISOString(), ...meta };
+    })
+    .sort((a, b) => String(b.file).localeCompare(String(a.file)));
+}
+
 /* Delete snapshot files older than keepDays (by file mtime). Returns
-   the list of removed file names. Only rollsync-backup-*.json files
-   in the given directory are considered. */
+   the list of removed file names. Plain and encrypted snapshots in
+   the given directory are both considered. */
 function pruneSnapshots(dir, keepDays) {
   if (!fs.existsSync(dir)) return [];
   const cutoff = Date.now() - keepDays * 24 * 60 * 60 * 1000;
   const removed = [];
   fs.readdirSync(dir).forEach((name) => {
-    if (!/^rollsync-backup-.*\.json$/.test(name)) return;
+    if (!/^rollsync-backup-.*\.json(\.enc)?$/.test(name)) return;
     const full = path.join(dir, name);
     if (fs.statSync(full).mtimeMs < cutoff) { fs.unlinkSync(full); removed.push(name); }
   });
@@ -316,4 +434,5 @@ module.exports = {
   snapshotFromMongo, restoreToMongo, verifyMongo,
   snapshotFromApi,
   snapshotFilename, writeSnapshotFile, readSnapshotFile, pruneSnapshots,
+  encryptSnapshot, decryptSnapshot, isEncryptedSnapshot, listSnapshots,
 };

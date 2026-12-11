@@ -8,7 +8,8 @@ const sessions = require('./sessions');
 const throttle = require('./throttle');
 const records = require('./records');
 const crypto = require('crypto');
-const { hashPassword, verifyPassword } = require('./passwords');
+const { hashPassword, verifyPassword, staffPasswordError, studentPasswordError } = require('./passwords');
+const mfa = require('./mfa');
 const stats = require('./stats');
 const whatsapp = require('./whatsapp');
 const { canonicalPkPhone, PHONE_ERROR } = require('./phone');
@@ -641,7 +642,16 @@ function safeStudent(s, { gcRoll = true } = {}) {
    section. */
 function safeAdmin(a) {
   if (!a) return a;
-  const { password, resetCodeHash, resetCodeExpiresAt, ...rest } = a;
+  /* Phase 2 security (DP-B): MFA material (the TOTP secret, a pending
+     enrolment secret and the recovery-code hashes) never leaves the
+     server either — only the boolean `mfaEnabled` is part of the
+     safe shape, so the client can show the account's MFA state. */
+  const {
+    password, resetCodeHash, resetCodeExpiresAt,
+    mfaSecret, mfaPendingSecret, mfaPendingExpiresAt,
+    mfaRecoveryHashes, mfaLastCounter, ...rest
+  } = a;
+  rest.mfaEnabled = a.mfaEnabled === true;
   return rest;
 }
 function adminByLoginId(id) {
@@ -649,6 +659,31 @@ function adminByLoginId(id) {
 }
 function adminById(id) {
   return (db().admins || []).find((x) => x.id === id) || null;
+}
+
+/* Phase 2 security (DP-B): verify a presented MFA code against an
+   admin record — a current TOTP code OR a single-use recovery code.
+   Side effects on success are applied to the record here (the caller
+   persists): the matched TOTP counter is remembered so the same code
+   cannot be replayed inside its 30-second window, and a used
+   recovery code's hash is removed so it can never work twice.
+   Returns { ok, recovery } — recovery=true when a recovery code was
+   consumed (the caller audit-logs that separately). */
+function verifyMfaCode(a, code) {
+  const counter = mfa.verifyTotp(a.mfaSecret, code);
+  if (counter !== null) {
+    if (typeof a.mfaLastCounter === 'number' && counter <= a.mfaLastCounter) {
+      return { ok: false, recovery: false }; // replay of an already-used code
+    }
+    a.mfaLastCounter = counter;
+    return { ok: true, recovery: false };
+  }
+  const idx = mfa.matchRecoveryCode(a.mfaRecoveryHashes, code);
+  if (idx >= 0) {
+    a.mfaRecoveryHashes.splice(idx, 1);
+    return { ok: true, recovery: true };
+  }
+  return { ok: false, recovery: false };
 }
 
 /* ---------------- Phase 2: teacher assignments ---------------------- */
@@ -1176,6 +1211,37 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
     await auditAuth('login-failed', 'admin', id, a.name, `${roleName} login refused — account deactivated`);
     return res.status(403).json({ ok: false, error: 'This admin account has been deactivated — contact the Super Admin.' });
   }
+  /* Phase 2 security (DP-B): opt-in TOTP MFA for Super Admin / HOD.
+     The password alone never opens an MFA-enabled account: the
+     caller must also present a current authenticator code (or a
+     single-use recovery code) as `mfaCode`. Asking for the code is
+     not a failure (the login form's first step has no code yet);
+     presenting a WRONG code counts toward the same account+IP
+     throttle as a wrong password and is audit-logged. Accounts
+     without MFA enabled (including every demo account) sign in
+     exactly as before — MFA is never forced. */
+  if (a.mfaEnabled === true) {
+    const mfaCode = String((req.body && req.body.mfaCode) || '').trim();
+    if (!mfaCode) {
+      return res.status(401).json({
+        ok: false, mfaRequired: true,
+        error: 'Enter the 6-digit code from your authenticator app (or a recovery code) to finish signing in. / Apni authenticator app ka 6-digit code likhein.',
+      });
+    }
+    const verdict = verifyMfaCode(a, mfaCode);
+    if (!verdict.ok) {
+      await throttleFailure(req, acctKey, THROTTLE_ACCOUNT);
+      await auditAuth('mfa-failed', 'admin', a.id, a.name, `${roleName} login refused — invalid MFA code`);
+      return res.status(401).json({
+        ok: false, mfaRequired: true,
+        error: 'That code is not correct or has expired — check your authenticator app and try again. / Code ghalat hai ya expire ho gaya hai — dobara try karein.',
+      });
+    }
+    if (verdict.recovery) {
+      await auditAuth('mfa-recovery-used', 'admin', a.id, a.name, `${roleName} signed in with a recovery code (${(a.mfaRecoveryHashes || []).length} recovery code(s) left)`);
+    }
+    store.persist();
+  }
   await throttle.success(acctKey);
   await auditAuth('login-success', 'admin', a.id, a.name, `${roleName} signed in`);
   a.lastLogin = new Date().toISOString();
@@ -1241,9 +1307,8 @@ app.post(['/api/auth/student-activate', '/api/auth/student/activate'], async (re
   if (s.passwordHash && s.authStatus === 'active') {
     return res.status(400).json({ ok: false, error: 'This account is already activated — log in with your password, or use Forgot Password with a reset code from your teacher.' });
   }
-  if (!newPassword || String(newPassword).length < 6) {
-    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
-  }
+  const pwErr = studentPasswordError(newPassword);
+  if (pwErr) return res.status(400).json({ ok: false, error: pwErr });
   s.passwordHash = hashPassword(newPassword);
   s.authStatus = 'active';
   s.activatedAt = new Date().toISOString();
@@ -1282,9 +1347,8 @@ app.post(['/api/auth/student-reset-password', '/api/auth/student/reset-password'
     return fail(400, 'This reset code has expired — ask your teacher or the Super Admin to issue a new one.');
   }
   if (!code || !verifyPassword(String(code).trim(), s.resetCodeHash)) return fail(401, 'Invalid College Roll No. or reset code');
-  if (!newPassword || String(newPassword).length < 6) {
-    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
-  }
+  const pwErr = studentPasswordError(newPassword);
+  if (pwErr) return res.status(400).json({ ok: false, error: pwErr });
   s.passwordHash = hashPassword(newPassword);
   s.authStatus = 'active';
   delete s.resetCodeHash; delete s.resetCodeExpiresAt;
@@ -1367,9 +1431,10 @@ app.post(['/api/auth/admin-reset-redeem', '/api/auth/admin/reset-redeem'], async
     return fail(400, 'This reset code has expired — request a new one from the login screen.');
   }
   if (!code || !verifyPassword(String(code).trim(), a.resetCodeHash)) return fail(401, 'Invalid login ID or reset code');
-  if (!newPassword || String(newPassword).length < 6) {
-    return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
-  }
+  /* Phase 2 security (DP-H): a reset staff password must meet the
+     staff policy (8+ with a letter and a number). */
+  const pwErr = staffPasswordError(newPassword);
+  if (pwErr) return res.status(400).json({ ok: false, error: pwErr });
   a.password = hashPassword(newPassword);
   delete a.resetCodeHash; delete a.resetCodeExpiresAt;
   a.mustChangePassword = false;
@@ -1417,9 +1482,12 @@ app.post('/api/auth/change-password', async (req, res) => {
   if (!verifyPassword(currentPassword, stored)) {
     return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
   }
-  if (String(newPassword).length < 6) {
-    return res.status(400).json({ ok: false, error: 'New password must be at least 6 characters long.' });
-  }
+  /* Phase 2 security (DP-H): staff (Admin/HOD/Teacher) new passwords
+     need 8+ characters with a letter and a number; students keep
+     the 6-character rule. Existing passwords keep working until
+     changed — this check only gates the NEW password. */
+  const pwErr = a.role === 'student' ? studentPasswordError(newPassword) : staffPasswordError(newPassword);
+  if (pwErr) return res.status(400).json({ ok: false, error: pwErr });
   if (String(newPassword) === String(currentPassword)) {
     return res.status(400).json({ ok: false, error: 'New password must be different from your current password.' });
   }
@@ -1445,6 +1513,157 @@ app.post('/api/auth/change-password', async (req, res) => {
   });
   store.persist();
   res.json({ ok: true });
+});
+
+/* ---------------- Phase 2 security: MFA (DP-B) --------------------
+   Opt-in TOTP two-factor authentication for Super Admin + HOD
+   accounts. Enrolment is per account and self-service only: an
+   admin enrols (or disables) MFA for his OWN account, proving his
+   password first; nobody can enrol or disable MFA for someone else.
+   Enabling MFA signs out every OTHER session of the account (a
+   session opened before MFA existed must not survive it), and so
+   does disabling. Recovery codes are generated at enrolment, shown
+   once, stored only as hashes, and each works exactly once.
+   Demo accounts are never forced into MFA — enrolment is a choice
+   the account owner makes in Settings. */
+
+function requireMfaAdmin(req, res) {
+  if (req.actor.role !== 'admin') {
+    res.status(403).json({ ok: false, error: 'Forbidden — MFA settings are for Super Admin / HOD accounts only.' });
+    return null;
+  }
+  return req.actor.record;
+}
+
+app.get('/api/auth/mfa/status', (req, res) => {
+  const a = requireMfaAdmin(req, res); if (!a) return;
+  res.json({
+    ok: true,
+    enabled: a.mfaEnabled === true,
+    enrolledAt: a.mfaEnrolledAt || null,
+    recoveryCodesRemaining: Array.isArray(a.mfaRecoveryHashes) ? a.mfaRecoveryHashes.length : 0,
+  });
+});
+
+/* Step 1 of enrolment: prove the password, receive a fresh secret +
+   otpauth URL for the QR code. The secret stays PENDING (10-minute
+   expiry) until a valid code from the authenticator proves the
+   setup — an abandoned setup changes nothing. */
+app.post('/api/auth/mfa/setup', async (req, res) => {
+  const a = requireMfaAdmin(req, res); if (!a) return;
+  if (a.mfaEnabled === true) {
+    return res.status(400).json({ ok: false, error: 'MFA is already enabled for this account — disable it first if you want to set it up again.' });
+  }
+  const { password } = req.body || {};
+  if (!password || !verifyPassword(password, a.password)) {
+    return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
+  }
+  a.mfaPendingSecret = mfa.generateSecret();
+  a.mfaPendingExpiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  store.persist();
+  await store.saveNow();
+  res.json({
+    ok: true,
+    secret: a.mfaPendingSecret,
+    otpauthUrl: mfa.otpauthUrl({ secret: a.mfaPendingSecret, account: a.loginId || a.id }),
+    expiresAt: a.mfaPendingExpiresAt,
+  });
+});
+
+/* Step 2: the authenticator's first code turns MFA on. Recovery
+   codes are returned in THIS response only — never stored in
+   plaintext, never shown again. Other sessions are revoked. */
+app.post('/api/auth/mfa/enable', async (req, res) => {
+  const a = requireMfaAdmin(req, res); if (!a) return;
+  if (a.mfaEnabled === true) {
+    return res.status(400).json({ ok: false, error: 'MFA is already enabled for this account.' });
+  }
+  if (!a.mfaPendingSecret || !a.mfaPendingExpiresAt
+    || new Date(a.mfaPendingExpiresAt).getTime() <= Date.now()) {
+    delete a.mfaPendingSecret; delete a.mfaPendingExpiresAt; store.persist();
+    return res.status(400).json({ ok: false, error: 'This MFA setup has expired — start the setup again.' });
+  }
+  const counter = mfa.verifyTotp(a.mfaPendingSecret, String((req.body || {}).code || '').trim());
+  if (counter === null) {
+    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA enrolment refused — invalid verification code');
+    return res.status(401).json({ ok: false, error: 'That code is not correct — check your authenticator app and try again. / Code ghalat hai — dobara try karein.' });
+  }
+  const recovery = mfa.generateRecoveryCodes();
+  a.mfaSecret = a.mfaPendingSecret;
+  delete a.mfaPendingSecret; delete a.mfaPendingExpiresAt;
+  a.mfaEnabled = true;
+  a.mfaEnrolledAt = new Date().toISOString();
+  a.mfaRecoveryHashes = recovery.hashes;
+  a.mfaLastCounter = counter;
+  store.persist();
+  await sessions.removeForUser('admin', a.id, req.actor.token);
+  await store.saveNow();
+  await addAudit({
+    type: 'mfa-enrolled', ...auditActor(req),
+    reason: `MFA (authenticator app) enabled for ${a.name} (${a.loginId || a.id}); recovery codes issued; other sessions signed out`,
+  });
+  store.persist();
+  res.json({ ok: true, enabled: true, recoveryCodes: recovery.codes });
+});
+
+/* Disabling needs BOTH the password and a current MFA code (TOTP or
+   a recovery code) — a hijacked session alone cannot turn MFA off.
+   Other sessions are revoked, exactly as on enrolment. */
+app.post('/api/auth/mfa/disable', async (req, res) => {
+  const a = requireMfaAdmin(req, res); if (!a) return;
+  if (a.mfaEnabled !== true) {
+    return res.status(400).json({ ok: false, error: 'MFA is not enabled for this account.' });
+  }
+  const { password, code } = req.body || {};
+  if (!password || !verifyPassword(password, a.password)) {
+    return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
+  }
+  const verdict = verifyMfaCode(a, String(code || '').trim());
+  if (!verdict.ok) {
+    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA disable refused — invalid MFA code');
+    return res.status(401).json({ ok: false, error: 'That code is not correct or has expired — MFA stays enabled. / Code ghalat hai — MFA on rahega.' });
+  }
+  delete a.mfaSecret; delete a.mfaRecoveryHashes; delete a.mfaLastCounter;
+  delete a.mfaPendingSecret; delete a.mfaPendingExpiresAt;
+  a.mfaEnabled = false;
+  a.mfaEnrolledAt = null;
+  store.persist();
+  await sessions.removeForUser('admin', a.id, req.actor.token);
+  await store.saveNow();
+  await addAudit({
+    type: 'mfa-disabled', ...auditActor(req),
+    reason: `MFA disabled for ${a.name} (${a.loginId || a.id}) with password + ${verdict.recovery ? 'recovery code' : 'authenticator code'}; other sessions signed out`,
+  });
+  store.persist();
+  res.json({ ok: true, enabled: false });
+});
+
+/* Fresh recovery codes (the old set stops working immediately).
+   Same proof as disabling: password + a current MFA code. */
+app.post('/api/auth/mfa/recovery-codes', async (req, res) => {
+  const a = requireMfaAdmin(req, res); if (!a) return;
+  if (a.mfaEnabled !== true) {
+    return res.status(400).json({ ok: false, error: 'MFA is not enabled for this account.' });
+  }
+  const { password, code } = req.body || {};
+  if (!password || !verifyPassword(password, a.password)) {
+    return res.status(401).json({ ok: false, error: 'Current password is incorrect.' });
+  }
+  const verdict = verifyMfaCode(a, String(code || '').trim());
+  if (!verdict.ok) {
+    await auditAuth('mfa-failed', 'admin', a.id, a.name, 'Recovery-code regeneration refused — invalid MFA code');
+    return res.status(401).json({ ok: false, error: 'That code is not correct or has expired. / Code ghalat hai — dobara try karein.' });
+  }
+  const recovery = mfa.generateRecoveryCodes();
+  a.mfaRecoveryHashes = recovery.hashes;
+  store.persist();
+  await store.saveNow();
+  await addAudit({
+    type: 'mfa-recovery-regenerated', ...auditActor(req),
+    reason: `New MFA recovery codes generated for ${a.name} (${a.loginId || a.id}); the previous set no longer works`,
+  });
+  store.persist();
+  res.json({ ok: true, recoveryCodes: recovery.codes });
 });
 
 /* ---------------------------- Bootstrap ----------------------------- */
@@ -1943,7 +2162,8 @@ app.post('/api/admins', async (req, res) => {
   const department = String(b.department || '').trim();
   if (!name) return res.status(400).json({ ok: false, error: 'Missing field: name' });
   if (!loginId) return res.status(400).json({ ok: false, error: 'Missing field: loginId' });
-  if (!b.password || String(b.password).length < 6) return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
+  const hodPwErr = staffPasswordError(b.password);
+  if (hodPwErr) return res.status(400).json({ ok: false, error: hodPwErr });
   if (!department || !activeDepartmentExists(department)) {
     return res.status(400).json({ ok: false, error: 'Choose a valid department — the HOD\'s home department must be an active department in Academic Structure.' });
   }
@@ -2010,7 +2230,8 @@ app.post('/api/admins/:id/reset-password', async (req, res) => {
   if (refuseRootTarget(res, t)) return;
   const password = req.body && req.body.password;
   if (!password || !String(password).trim()) return res.status(400).json({ ok: false, error: 'New password is required' });
-  if (String(password).length < 6) return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
+  const resetPwErr = staffPasswordError(password);
+  if (resetPwErr) return res.status(400).json({ ok: false, error: resetPwErr });
   const newSecret = String(password);
   t.password = hashPassword(newSecret);
   t.mustChangePassword = true;
@@ -2120,6 +2341,10 @@ app.post('/api/teachers', ah(async (req, res) => {
   const b = req.body || {};
   const required = ['name', 'teacherId', 'department', 'shift', 'password'];
   for (const f of required) if (!b[f] || !String(b[f]).trim()) return res.status(400).json({ ok: false, error: `Missing field: ${f}` });
+  /* Phase 2 security (DP-H): staff policy at creation (this route
+     previously had no password check at all). */
+  const teacherPwErr = staffPasswordError(b.password);
+  if (teacherPwErr) return res.status(400).json({ ok: false, error: teacherPwErr });
   if (db().teachers.some((t) => t.teacherId === String(b.teacherId).trim()))
     return res.status(400).json({ ok: false, error: 'A teacher with this Teacher ID already exists' });
   const assignments = validAssignments(b.assignments);
@@ -2285,6 +2510,8 @@ app.post('/api/teachers/:id/reset-password', async (req, res) => {
   if (!t) return res.status(404).json({ ok: false, error: 'Teacher not found' });
   const password = req.body && req.body.password;
   if (!password || !String(password).trim()) return res.status(400).json({ ok: false, error: 'New password is required' });
+  const teacherResetPwErr = staffPasswordError(password);
+  if (teacherResetPwErr) return res.status(400).json({ ok: false, error: teacherResetPwErr });
   t.password = hashPassword(String(password));
   /* Phase 7: an Admin-set password is temporary — the teacher must
      replace it with his own at next login. */
@@ -4014,10 +4241,25 @@ app.post('/api/admin/backup-status', ah(async (req, res) => {
     lastAt: nowIso,
     lastStatus: status,
     lastMethod: String(b.method || '').slice(0, 40),
+    /* Phase 2 security (DP-D): whether that snapshot was encrypted
+       at rest (AES-256-GCM) — reported by the backup tool, shown in
+       System Health so an unencrypted run is visible, not silent. */
+    lastEncrypted: b.encrypted === true,
     lastError: error,
     lastSuccessAt: status === 'success' ? nowIso : (prev.lastSuccessAt || null),
     reportedBy: req.actor.name || req.actor.id,
   };
+  /* Phase 2 security: a short backup HISTORY (newest first, capped
+     at 30 runs) alongside the Phase 9A last-status — System Health
+     lists recent runs instead of only the latest one. */
+  if (!Array.isArray(db().backupHistory)) db().backupHistory = [];
+  db().backupHistory.unshift({
+    at: nowIso, status,
+    method: String(b.method || '').slice(0, 40),
+    encrypted: b.encrypted === true,
+    error,
+  });
+  db().backupHistory = db().backupHistory.slice(0, 30);
   await addAudit({
     type: status === 'success' ? 'backup-completed' : 'backup-failed', ...auditActor(req),
     reason: status === 'success'
@@ -4263,7 +4505,12 @@ app.get('/api/reports/register', ah(async (req, res) => {
   res.json({ ok: true, date, lectures: out });
 }));
 
-async function scopedStudentPercentages(data, f, subject, teacherId) {
+/* Phase 2 security verification: the defaulter/absent lists used to
+   embed the RAW student record — password hash and GC Roll included —
+   in a response teachers can read. Callers now pass the actor role
+   and every embedded student goes through safeStudent (hash always
+   stripped; GC Roll admin-only, exactly like bootstrap/summary). */
+async function scopedStudentPercentages(data, f, subject, teacherId, actorRole) {
   const idx = stats.buildIndex(data);
   return data.students.filter((x) => inScope(x, f)).map((x) => {
     const lectures = data.lectures.filter(
@@ -4271,7 +4518,7 @@ async function scopedStudentPercentages(data, f, subject, teacherId) {
     );
     const agg = stats.studentStats(data, idx, x, lectures);
     return {
-      student: x, present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
+      student: safeStudent(x, { gcRoll: actorRole !== 'teacher' }), present: agg.present, late: agg.late, absent: agg.absent, leave: agg.leave,
       notMarked: agg.notMarked, total: agg.eligible, percentage: agg.percentage,
     };
   });
@@ -4284,7 +4531,7 @@ app.get('/api/reports/defaulters', ah(async (req, res) => {
   const teacherId = req.actor.role === 'teacher' ? req.actor.id : '';
   const threshold = defaulterThreshold();
   const data = await dataView();
-  const list = (await scopedStudentPercentages(data, f, subject, teacherId))
+  const list = (await scopedStudentPercentages(data, f, subject, teacherId, req.actor.role))
     .filter((x) => x.total > 0 && x.percentage < threshold)
     .sort((a, b) => a.percentage - b.percentage);
   res.json({ ok: true, defaulters: list, threshold });
@@ -4303,7 +4550,7 @@ app.get('/api/reports/absent-today', ah(async (req, res) => {
   const seen = new Map();
   absentRecs.forEach((a) => {
     const st = studentById(a.studentId);
-    if (st && !seen.has(st.id)) seen.set(st.id, { student: st, subject: (byId.get(a.lectureId) || {}).subject || '' });
+    if (st && !seen.has(st.id)) seen.set(st.id, { student: safeStudent(st, { gcRoll: req.actor.role !== 'teacher' }), subject: (byId.get(a.lectureId) || {}).subject || '' });
   });
   res.json({ ok: true, date: today, absent: [...seen.values()] });
 }));
@@ -7034,6 +7281,7 @@ app.get('/api/admin/storage', ah(async (req, res) => {
     /* Phase 9A: last reported backup outcome (null until the backup
        tool first reports) — System Health shows its age + status. */
     backupStatus: db().backupStatus || null,
+    backupHistory: Array.isArray(db().backupHistory) ? db().backupHistory.slice(0, 30) : [],
   });
 }));
 
