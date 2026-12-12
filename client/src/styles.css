@@ -1077,7 +1077,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   padding: 72px 32px 84px;
   display: grid; grid-template-columns: 1.15fr .85fr; gap: 56px; align-items: center;
 }
-.dl-logo { width: min(340px, 80vw); height: auto; display: block; background: linear-gradient(180deg,#ffffff,#eef6fa); border-radius: 20px; padding: 18px 22px; box-shadow: 0 18px 44px rgba(2,12,28,.45), inset 0 0 0 1px rgba(215,230,242,.9); }
+.dl-logo { width: min(380px, 82vw); height: auto; display: block; }
 .dl-eyebrow {
   margin: 26px 0 14px; display: inline-block;
   background: rgba(126,226,200,.12); border: 1px solid rgba(126,226,200,.45);
@@ -1111,7 +1111,10 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   border: 1.5px solid rgba(126,226,200,.6); backdrop-filter: blur(4px);
 }
 .dl-btn-ghost:hover { color: #fff; background: rgba(255,255,255,.13); }
-.dl-btn-icon { font-size: 30px; line-height: 1; }
+.dl-btn-icon { flex: none; width: 52px; height: 52px; border-radius: 14px; display: flex; align-items: center; justify-content: center; background: rgba(255,255,255,.94); box-shadow: 0 6px 16px rgba(2,12,28,.22), inset 0 0 0 1px rgba(255,255,255,.6); color: var(--teal-dark); }
+.dl-btn-ghost .dl-btn-icon { background: rgba(23,163,152,.18); box-shadow: inset 0 0 0 1px rgba(126,226,200,.45); color: #7ee2c8; }
+.dl-card-btn-main { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
+.dl-device-icon { color: #fff; }
 .dl-btn-text { display: flex; flex-direction: column; }
 .dl-btn-text strong { font-size: 20px; font-weight: 800; }
 .dl-btn-text small { font-size: 14px; opacity: .85; font-weight: 600; }
@@ -1144,7 +1147,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   font-size: 15.5px; font-weight: 800; padding: 12px 18px; border-radius: 16px;
   box-shadow: 0 18px 40px rgba(0,0,0,.35); white-space: nowrap;
 }
-.dl-float span { color: var(--teal-dark); font-size: 19px; }
+.dl-float svg { width: 19px; height: 19px; flex: none; }
 .dl-float-a { top: 12%; left: -2%; transform: rotate(-3deg); }
 .dl-float-b { bottom: 10%; right: -2%; transform: rotate(2.5deg); }
 
@@ -1238,7 +1241,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   color: #c9dcf2; text-align: center; padding: 56px 24px 48px;
   font-size: 16px; line-height: 1.7;
 }
-.dl-footer-logo { width: 230px; max-width: 76vw; height: auto; margin-bottom: 18px; background: linear-gradient(180deg,#ffffff,#eef6fa); border-radius: 16px; padding: 12px 16px; box-shadow: 0 12px 30px rgba(2,12,28,.4); }
+.dl-footer-logo { width: 260px; max-width: 76vw; height: auto; margin-bottom: 18px; }
 .dl-footer p { margin: 0 0 6px; }
 .dl-footer a { color: #7ee2c8; font-weight: 800; text-decoration: none; }
 .dl-footer a:hover { text-decoration: underline; }
@@ -1295,6 +1298,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
    both redirecting to /download. Premium teal gradient, theme-matched. */
 .login-download-btn {
   display: flex; align-items: center; justify-content: center; gap: 14px;
+  box-sizing: border-box; max-width: 100%;
   width: 100%; margin-top: 16px; padding: 13px 20px; border-radius: 15px;
   text-decoration: none; line-height: 1.3;
   background: linear-gradient(135deg, var(--navy2), var(--navy));
@@ -1313,13 +1317,15 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   box-shadow: 0 8px 18px rgba(23, 163, 152, .45);
 }
 .login-download-text { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; min-width: 0; }
-.login-download-main { color: #ffffff; font-size: 16.5px; font-weight: 800; white-space: nowrap; }
-.login-download-sub { color: #7ee2c8; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.login-download-main { color: #ffffff; font-size: 16.5px; font-weight: 800; white-space: normal; overflow-wrap: break-word; }
+.login-download-sub { color: #7ee2c8; font-size: 13px; font-weight: 600; white-space: normal; overflow-wrap: break-word; }
 .side-download {
-  display: flex; align-items: center; justify-content: center; gap: 9px;
-  margin: 0 0 12px; padding: 12px 14px; border-radius: 12px;
-  text-decoration: none; text-align: center; line-height: 1.3;
-  color: #ffffff; font-size: 14.5px; font-weight: 800; white-space: nowrap;
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  box-sizing: border-box; width: 100%; max-width: 100%;
+  margin: 0 0 12px; padding: 12px 12px; border-radius: 12px;
+  text-decoration: none; text-align: center; line-height: 1.35;
+  color: #ffffff; font-size: 13.5px; font-weight: 800; white-space: normal;
+  overflow-wrap: break-word;
   background: linear-gradient(135deg, var(--teal), var(--teal-dark));
   box-shadow: 0 10px 22px rgba(23, 163, 152, .35);
   transition: transform .15s ease, box-shadow .15s ease;
