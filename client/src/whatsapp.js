@@ -27,14 +27,28 @@ export function waMeLink(phone, message) {
   return `https://wa.me/${num}${text ? `?text=${encodeURIComponent(text)}` : ''}`;
 }
 
-/* Name of whoever is logged in, for the message signature. Reads the
-   same stored session the app shell uses; '' when unknown. */
+/* Name + role of whoever is logged in, for the message signature
+   (owner 2026-12-12: "message ese jay login kr message send kre uska
+   name mention ho"). HOD accounts sign in through the admin endpoint
+   with role 'hod' on the admin record, so the label is built from
+   that record — Prof. Khalid signs as "Prof. Khalid (HOD)". */
+export function senderLabel(session) {
+  if (!session) return '';
+  if (session.type === 'teacher') {
+    const t = session.teacher || {};
+    return t.name ? `${t.name} (Teacher)` : '';
+  }
+  if (session.type === 'admin') {
+    const a = session.admin || {};
+    if (!a.name) return '';
+    return `${a.name} (${a.role === 'hod' ? 'HOD' : 'Super Admin'})`;
+  }
+  return '';
+}
+
 export function senderName() {
   try {
-    const s = JSON.parse(localStorage.getItem('qattend_session') || 'null');
-    if (!s) return '';
-    const who = s.type === 'teacher' ? s.teacher : s.type === 'admin' ? s.admin : null;
-    return (who && who.name) || '';
+    return senderLabel(JSON.parse(localStorage.getItem('qattend_session') || 'null'));
   } catch { return ''; }
 }
 
@@ -47,7 +61,7 @@ export function shortageMessage({ studentName, percentage, threshold, sender }) 
   return `Assalam-o-Alaikum ${studentName || ''}, aap ki attendance ${pct} hai, jo college ki required ${req} se kam hai. Baraye meharbani apni hazri behtar karein, warna aap defaulter list me aa sakte hain.${sign(sender)}`;
 }
 
-/* Generic contact message (Student Register / roster). */
+/* Generic contact message. */
 export function contactMessage({ studentName, sender }) {
   return `Assalam-o-Alaikum ${studentName || ''}, main college se rabta kar raha hun. Baraye meharbani is message ka jawab dein.${sign(sender)}`;
 }
@@ -62,4 +76,18 @@ export function leaveMessage({ studentName, status, fromDate, toDate, sender }) 
     return `Assalam-o-Alaikum ${studentName || ''}, aap ki leave application${period} approve nahi ho saki. Tafseel ke liye college aa kar rabta karein.${sign(sender)}`;
   }
   return `Assalam-o-Alaikum ${studentName || ''}, aap ki leave application${period} ke baray me rabta kar raha hun.${sign(sender)}`;
+}
+
+/* Attendance report message (Student Summary / Detailed rows at or
+   above the required percentage): name + current % + required %. */
+export function attendanceMessage({ studentName, percentage, threshold, sender }) {
+  const pct = percentage != null ? `${percentage}%` : '';
+  const req = threshold != null ? `${threshold}%` : '75%';
+  return `Assalam-o-Alaikum ${studentName || ''}, aap ki attendance is waqt ${pct} hai. College ki required attendance ${req} hai — baraye meharbani apni hazri isi tarah barqarar rakhein.${sign(sender)}`;
+}
+
+/* Absent-today message (Daily report): subject + date named. */
+export function absentMessage({ studentName, subject, date, sender }) {
+  const what = subject ? ` (${subject}${date ? `, ${date}` : ''})` : '';
+  return `Assalam-o-Alaikum ${studentName || ''}, aaj aap lecture${what} me absent mark hue hain. Baraye meharbani wajah bata dein aur aindah hazri ka khayal rakhein.${sign(sender)}`;
 }

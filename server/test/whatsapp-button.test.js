@@ -50,3 +50,18 @@ test('whatsapp-button: prefilled Roman Urdu messages', async () => {
     assert.doesNotMatch(m, /GC Roll|password|code/i);
   }
 });
+
+test('whatsapp-button: sender name + role in every message (owner 2026-12-12)', async () => {
+  const { senderLabel, attendanceMessage, absentMessage } = await load();
+  assert.equal(senderLabel({ type: 'admin', admin: { name: 'Prof. Khalid', role: 'hod' } }), 'Prof. Khalid (HOD)');
+  assert.equal(senderLabel({ type: 'admin', admin: { name: 'Muhammad Abdullah', role: 'super' } }), 'Muhammad Abdullah (Super Admin)');
+  assert.equal(senderLabel({ type: 'admin', admin: { name: 'Admin' } }), 'Admin (Super Admin)');
+  assert.equal(senderLabel({ type: 'teacher', teacher: { name: 'Ayesha Khan' } }), 'Ayesha Khan (Teacher)');
+  assert.equal(senderLabel(null), '');
+  assert.equal(senderLabel({ type: 'student', student: { name: 'Ali' } }), '');
+  const att = attendanceMessage({ studentName: 'Ali Raza', percentage: 83.6, threshold: 75, sender: 'Prof. Khalid (HOD)' });
+  assert.match(att, /Ali Raza/); assert.match(att, /83\.6%/); assert.match(att, /75%/);
+  assert.match(att, /Prof\. Khalid \(HOD\), Govt\. Graduate College Samanabad/);
+  const abs = absentMessage({ studentName: 'Ali Raza', subject: 'ICT', date: '2026-12-12', sender: 'Ayesha Khan (Teacher)' });
+  assert.match(abs, /absent/); assert.match(abs, /ICT/); assert.match(abs, /Ayesha Khan \(Teacher\)/);
+});

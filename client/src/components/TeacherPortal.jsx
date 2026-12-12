@@ -10,7 +10,7 @@ import WhatsAppButton from './WhatsAppButton.jsx';
 import PhoneInput from './PhoneInput.jsx';
 import { PhotoPicker, StudentAvatar, useStudentPhoto } from './StudentPhoto.jsx';
 import { formatPkPhone, canonicalPkPhone, isValidPkMobile } from '../phone.js';
-import { contactMessage, leaveMessage, senderName } from '../whatsapp.js';
+import { leaveMessage, senderName } from '../whatsapp.js';
 const ReportsCenter = lazy(() => import('./ReportsCenter.jsx'));
 import { NewsSection, LatestNews } from './News.jsx';
 const MyTimetable = lazy(() => import('./TimetableBuilder.jsx').then((m) => ({ default: m.MyTimetable })));
@@ -857,7 +857,7 @@ export function CsvImport({ data, refresh, onDone }) {
    is validated by the server (College Roll conflicts answer 409) and
    academic-field changes are audit-logged old → new. The form makes
    the same promise the server keeps: past attendance never changes. */
-function StudentEditForm({ student, data, onClose, onSaved }) {
+function StudentEditForm({ student, data, onClose, onSaved, canChangeStatus = true }) {
   const [form, setForm] = useState({
     name: student.name || '', collegeRoll: student.collegeRoll || '', gcRoll: student.gcRoll || '',
     phone: formatPkPhone(student.phone), department: student.department || '', program: student.program || DEFAULT_PROGRAM,
@@ -956,6 +956,7 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
               )}
             </select>
           </div>
+          {canChangeStatus && (
           <div>
             <label>Status</label>
             <select value={form.active ? 'active' : 'inactive'} onChange={(e) => set('active', e.target.value === 'active')}>
@@ -963,6 +964,7 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
               <option value="inactive">Inactive (deactivated)</option>
             </select>
           </div>
+          )}
         </div>
         <div style={{ marginTop: 10 }}>
           <PhotoPicker
@@ -1054,6 +1056,11 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
   /* Phase 3: the student being edited (Super Admin) and the extra
      managed-record fields of the subject form (GAP-016). */
   const [editing, setEditing] = useState(null);
+  const [deleting, setDeleting] = useState(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteRequests, setDeleteRequests] = useState([]);
+  const sessionAdminRole = (() => { try { const sess = JSON.parse(localStorage.getItem('qattend_session') || 'null'); return sess && sess.admin ? sess.admin.role : ''; } catch { return ''; } })();
+  const isSuperAdmin = role === 'admin' && sessionAdminRole === 'superadmin';
   const blankSubExtra = { code: '', programme: '', programmes: [], semester: '', typicalSemester: '', session: '', teacherId: '', creditHours: '', theoryHours: '', practicalHours: '', subjectType: 'Theory' };
   const [subExtra, setSubExtra] = useState(blankSubExtra);
 
@@ -1135,6 +1142,41 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
       setMsg(`Student "${s.name}" ${active ? 'reactivated' : 'deactivated'}.`);
       refresh();
     } catch (ex) { setErr(ex.message); }
+  }
+
+  /* Owner 2026-12-12: delete with Super Admin approval. Teacher/HOD
+     sends a request; Super Admin approves/rejects here (pending
+     section) and deletes directly himself. History guard server-side. */
+  const loadDeleteRequests = async () => {
+    if (role !== 'admin') return;
+    try { const r = await api.get('/api/student-delete-requests'); setDeleteRequests(r.requests || []); } catch { /* section stays empty */ }
+  };
+  useEffect(() => { loadDeleteRequests(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  async function confirmDelete() {
+    if (!deleting) return;
+    setMsg(''); setErr('');
+    try {
+      if (isSuperAdmin) {
+        await api.del(`/api/students/${deleting.id}`);
+        setMsg(`Student "${deleting.name}" delete kar diya gaya (galti se register howa tha, attendance history nahi thi).`);
+      } else {
+        const r = await api.post(`/api/students/${deleting.id}/delete-request`, { reason: deleteReason.trim() });
+        setMsg(r.alreadyPending
+          ? `Student "${deleting.name}" ki delete request pehle se Super Admin ke paas pending hai.`
+          : `Delete request Super Admin ko bhej di gayi hai — approval ke baad student "${deleting.name}" delete hoga.`);
+      }
+      setDeleting(null); setDeleteReason(''); refresh(); loadDeleteRequests();
+    } catch (ex) { setErr(ex.message); setDeleting(null); }
+  }
+  async function decideDeleteRequest(r, decision) {
+    setMsg(''); setErr('');
+    try {
+      await api.post(`/api/student-delete-requests/${r.id}/${decision}`, {});
+      setMsg(decision === 'approve'
+        ? `Student "${r.studentName}" delete kar diya gaya — request approve ho gayi.`
+        : `Delete request reject kar di — student "${r.studentName}" ka record baqi hai.`);
+      refresh(); loadDeleteRequests();
+    } catch (ex) { setErr(ex.message); loadDeleteRequests(); }
   }
 
   async function submit(e) {
@@ -1285,16 +1327,35 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
         ? <CsvImport data={data} refresh={refresh} onDone={(m) => { setMsg(m); setErr(''); }} />
         : <p className="muted" style={{ marginTop: 12 }}>CSV import is switched off for your account by the Super Admin.</p>)}
 
-      {isAdmin && editing && (
-        <StudentEditForm
-          key={editing.id}
-          student={editing}
-          data={data}
-          onClose={() => setEditing(null)}
-          onSaved={(st, changed) => { setEditing(null); setMsg(changed ? `Student "${st.name}" updated — the change is recorded in the audit log.` : 'No changes were made.'); refresh(); }}
-        />
+      {editing && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(10,20,40,0.55)', zIndex: 1000, overflowY: 'auto', padding: 16 }}
+          onClick={() => setEditing(null)}>
+          <div className="card" style={{ maxWidth: 860, width: '100%', margin: '24px auto' }} onClick={(e) => e.stopPropagation()}>
+            <StudentEditForm
+              key={editing.id}
+              student={editing}
+              data={data}
+              canChangeStatus={isAdmin}
+              onClose={() => setEditing(null)}
+              onSaved={(st, changed) => { setEditing(null); setMsg(changed ? `Student "${st.name}" updated — the change is recorded in the audit log.` : 'No changes were made.'); refresh(); }}
+            />
+          </div>
+        </div>
       )}
       <PromoteClassPanel data={data} refresh={refresh} isAdmin={isAdmin} teacher={teacher} />
+      {isSuperAdmin && deleteRequests.some((r) => r.status === 'Pending') && (
+        <div style={{ background: '#fff7e6', border: '1px solid #f0d9a0', borderRadius: 10, padding: 12, margin: '14px 0' }}>
+          <b>Student Delete Requests — Approval Chahiye ({deleteRequests.filter((r) => r.status === 'Pending').length})</b>
+          {deleteRequests.filter((r) => r.status === 'Pending').map((r) => (
+            <div key={r.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 }}>
+              <span><b>{r.studentName}</b> (College Roll {r.collegeRoll}) — {r.requestedByName} ne manga{r.reason ? `: "${r.reason}"` : ''}</span>
+              <button type="button" className="btn small red" onClick={() => decideDeleteRequest(r, 'approve')}>Approve — Delete</button>
+              <button type="button" className="btn small ghost" onClick={() => decideDeleteRequest(r, 'reject')}>Reject</button>
+            </div>
+          ))}
+          <p className="muted" style={{ margin: '6px 0 0' }}>Attendance history wale student ka delete approve nahi hoga — us ke liye Deactivate istemal karein.</p>
+        </div>
+      )}
       <h3 style={{ marginTop: 22 }}>Registered Students — {shownStudents.length}</h3>
       {filter.trim() && (
         <div className="filter-note">
@@ -1328,9 +1389,9 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
             <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.semester || '7th'}</td><td>{s.session}</td><td>{s.shift}</td><td>{s.groupName || '—'}</td>
             <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <WhatsAppButton phone={s.phone} message={contactMessage({ studentName: s.name, sender: senderName() })} />
               {s.active !== false && <ResetCodeButton student={s} />}
-              {isAdmin && <button type="button" className="btn small" onClick={() => setEditing(editing && editing.id === s.id ? null : s)}>Edit</button>}
+              <button type="button" className="btn small" onClick={() => setEditing(editing && editing.id === s.id ? null : s)}>Edit</button>
+              <button type="button" className="btn small red" onClick={() => { setDeleting(s); setDeleteReason(''); }}>Delete</button>
               {isAdmin && (s.active === false
                 ? <button type="button" className="btn small green" onClick={() => setStudentActive(s, true)}>Reactivate</button>
                 : <button type="button" className="btn small red" onClick={() => setStudentActive(s, false)}>Deactivate</button>)}
@@ -1340,6 +1401,26 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
       </div>
       {data.students.length === 0 && <p className="muted">No students registered yet.</p>}
       {data.students.length > 0 && shownStudents.length === 0 && <p className="muted">No students match that search.</p>}
+      {deleting && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(10,20,40,0.55)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}
+          onClick={() => setDeleting(null)}>
+          <div className="card" style={{ maxWidth: 460, width: '100%' }} onClick={(e) => e.stopPropagation()}>
+            <h3>{isSuperAdmin ? 'Student Delete Karein?' : 'Delete Approval Mangein?'}</h3>
+            <p><b>{deleting.name}</b> (College Roll {deleting.collegeRoll})</p>
+            <p className="muted">{isSuperAdmin
+              ? 'Ye sirf galti se register hue student ke liye hai. Agar is ki attendance history hai to delete nahi hoga — phir Deactivate karein.'
+              : 'Delete ki request Super Admin ko jayegi. Approval ke baad hi student delete hoga, aur attendance history wala student delete nahi hoga.'}</p>
+            {!isSuperAdmin && (
+              <div><label>Wajah (optional)</label>
+                <input value={deleteReason} onChange={(e) => setDeleteReason(e.target.value)} placeholder="e.g. galti se do dafa register ho gaya" /></div>
+            )}
+            <div className="row" style={{ marginTop: 14 }}>
+              <button type="button" className="btn red" onClick={confirmDelete}>{isSuperAdmin ? 'Haan, Delete Kar Dein' : 'Request Bhejein'}</button>
+              <button type="button" className="btn ghost" onClick={() => setDeleting(null)}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1794,7 +1875,6 @@ export function Scanner({ data, teacher }) {
                     <button className="btn small green" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Present')}>Present</button>
                     <button className="btn small amber" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Late')}>Late</button>
                     <button className="btn small red" disabled={lecture ? (lecStatus === 'Open' ? false : !(lecStatus === 'Closed' && s.status)) : false} onClick={() => mark(s, 'Absent')}>Absent</button>
-                  <WhatsAppButton phone={s.phone} label="WhatsApp" message={contactMessage({ studentName: s.name, sender: senderName() })} />
                   </>)}
               </div>
             </div>

@@ -2423,6 +2423,155 @@ app.post('/api/students/:id/reactivate', ah(async (req, res) => {
   res.json({ ok: true, student: safeStudent(st) });
 }));
 
+/* Owner 2026-12-12: mistaken registration delete, WITH APPROVAL
+   ("agr koi galti ho jay student register me to delete kr sake" +
+   "us k liye approval chahiye ho"). Teacher/HOD taps Delete → a
+   delete REQUEST goes to the Super Admin (notification + pending
+   section in Student Register). Approve deletes ONLY when the
+   student has NO attendance history; with history the approval is
+   blocked and Deactivate is the guidance (history preserved).
+   Reject closes the request, student stays. The Super Admin, being
+   the approver, deletes directly with confirmation. Every step is
+   audit-logged. */
+function deleteRequestsList() {
+  if (!Array.isArray(db().studentDeleteRequests)) db().studentDeleteRequests = [];
+  return db().studentDeleteRequests;
+}
+async function studentAttendanceCount(studentId) {
+  const rows = await records.attendanceForStudent(studentId);
+  return rows.length;
+}
+async function performStudentDelete(st, req, via) {
+  const snapshot = { id: st.id, name: st.name, collegeRoll: st.collegeRoll, gcRoll: st.gcRoll, department: st.department, program: st.program, session: st.session, semester: st.semester, shift: st.shift };
+  db().students = db().students.filter((x) => x.id !== st.id);
+  if (Array.isArray(db().leaves)) db().leaves = db().leaves.filter((l) => l.studentId !== st.id);
+  if (Array.isArray(db().disputes)) db().disputes = db().disputes.filter((d) => d.studentId !== st.id);
+  await sessions.removeForUser('student', st.id);
+  await addAudit({
+    type: 'student-delete', ...auditActor(req),
+    studentId: snapshot.id, studentName: snapshot.name, collegeRoll: snapshot.collegeRoll,
+    reason: `Student deleted (${via}) — mistaken registration, no attendance history. ${JSON.stringify(snapshot)}`,
+  });
+  store.persist();
+  await store.saveNow();
+  return snapshot;
+}
+const HISTORY_BLOCK = 'Is student ki attendance history mojood hai, is liye delete nahi ho sakta — history mehfooz rakhne ke liye Deactivate karein. (Student has attendance history — delete blocked; use Deactivate instead.)';
+
+app.post('/api/students/:id/delete-request', ah(async (req, res) => {
+  if (!requireStaff(req, res)) return;
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (req.actor.role === 'teacher' && !studentScopeAssigned(req.actor.record, st, await loadTeachingAssignments())) {
+    return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
+  }
+  const existing = deleteRequestsList().find((r) => r.studentId === st.id && r.status === 'Pending');
+  if (existing) return res.json({ ok: true, request: existing, alreadyPending: true });
+  if (!db().counters) db().counters = {};
+  db().counters.studentDeleteRequest = (db().counters.studentDeleteRequest || 0) + 1;
+  const request = {
+    id: `SDR-${db().counters.studentDeleteRequest}`,
+    studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+    department: st.department, program: st.program, session: st.session, shift: st.shift,
+    reason: String((req.body && req.body.reason) || '').trim(),
+    requestedById: req.actor.id, requestedByName: req.actor.name, requestedByRole: req.actor.role,
+    status: 'Pending', createdAt: new Date().toISOString(), decidedByName: '', decidedAt: null,
+  };
+  deleteRequestsList().unshift(request);
+  await addAudit({
+    type: 'student-delete-request', ...auditActor(req),
+    studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll,
+    reason: `Delete approval requested${request.reason ? `: ${request.reason}` : ''}`,
+  });
+  notifySuperAdmins({
+    type: 'student-delete-request', relatedId: request.id,
+    title: 'Student delete approval chahiye',
+    message: `${req.actor.name} ne student "${st.name}" (College Roll ${st.collegeRoll}) delete karne ki approval mangi hai. Student Register me pending requests dekhein.`,
+  });
+  store.persist();
+  await store.saveNow();
+  res.json({ ok: true, request });
+}));
+
+app.get('/api/student-delete-requests', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const isSuper = req.actor.record && req.actor.record.role === 'superadmin';
+  res.json({ ok: true, isSuperAdmin: !!isSuper, requests: deleteRequestsList().slice(0, 50) });
+}));
+
+app.post('/api/student-delete-requests/:id/approve', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  if (!req.actor.record || req.actor.record.role !== 'superadmin') {
+    return res.status(403).json({ ok: false, error: 'Delete approval sirf Super Admin de sakta hai.' });
+  }
+  const request = deleteRequestsList().find((r) => r.id === req.params.id);
+  if (!request) return res.status(404).json({ ok: false, error: 'Delete request not found' });
+  if (request.status !== 'Pending') return res.status(409).json({ ok: false, error: `Ye request pehle hi ${request.status} hai.` });
+  const st = studentById(request.studentId);
+  if (!st) {
+    request.status = 'Approved'; request.decidedByName = req.actor.name; request.decidedAt = new Date().toISOString();
+    store.persist();
+    return res.json({ ok: true, request, alreadyGone: true });
+  }
+  if ((await studentAttendanceCount(st.id)) > 0) {
+    return res.status(409).json({ ok: false, error: HISTORY_BLOCK, historyBlocked: true });
+  }
+  await performStudentDelete(st, req, `approved request ${request.id} by ${request.requestedByName}`);
+  request.status = 'Approved'; request.decidedByName = req.actor.name; request.decidedAt = new Date().toISOString();
+  await addAudit({
+    type: 'student-delete-approved', ...auditActor(req),
+    studentId: request.studentId, studentName: request.studentName, collegeRoll: request.collegeRoll,
+    reason: `Delete request ${request.id} approved (requested by ${request.requestedByName})`,
+  });
+  notify({
+    userId: request.requestedById, userRole: request.requestedByRole, type: 'student-delete-decision', relatedId: request.id,
+    title: 'Delete request approve ho gayi',
+    message: `Student "${request.studentName}" (College Roll ${request.collegeRoll}) delete kar diya gaya hai — Super Admin ne approval de di.`,
+  });
+  store.persist();
+  await store.saveNow();
+  res.json({ ok: true, request });
+}));
+
+app.post('/api/student-delete-requests/:id/reject', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  if (!req.actor.record || req.actor.record.role !== 'superadmin') {
+    return res.status(403).json({ ok: false, error: 'Delete approval sirf Super Admin de sakta hai.' });
+  }
+  const request = deleteRequestsList().find((r) => r.id === req.params.id);
+  if (!request) return res.status(404).json({ ok: false, error: 'Delete request not found' });
+  if (request.status !== 'Pending') return res.status(409).json({ ok: false, error: `Ye request pehle hi ${request.status} hai.` });
+  request.status = 'Rejected'; request.decidedByName = req.actor.name; request.decidedAt = new Date().toISOString();
+  await addAudit({
+    type: 'student-delete-rejected', ...auditActor(req),
+    studentId: request.studentId, studentName: request.studentName, collegeRoll: request.collegeRoll,
+    reason: `Delete request ${request.id} rejected (requested by ${request.requestedByName}) — student record kept`,
+  });
+  notify({
+    userId: request.requestedById, userRole: request.requestedByRole, type: 'student-delete-decision', relatedId: request.id,
+    title: 'Delete request reject ho gayi',
+    message: `Student "${request.studentName}" (College Roll ${request.collegeRoll}) ki delete request Super Admin ne reject kar di — student record baqi hai.`,
+  });
+  store.persist();
+  await store.saveNow();
+  res.json({ ok: true, request });
+}));
+
+/* Super Admin direct delete (he is the approver) — same history guard. */
+app.delete('/api/students/:id', ah(async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  if (!req.actor.record || req.actor.record.role !== 'superadmin') {
+    return res.status(403).json({ ok: false, error: 'Direct delete sirf Super Admin kar sakta hai — delete request bhejein, approval ke baad delete hoga.' });
+  }
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if ((await studentAttendanceCount(st.id)) > 0) {
+    return res.status(409).json({ ok: false, error: HISTORY_BLOCK, historyBlocked: true });
+  }
+  const snapshot = await performStudentDelete(st, req, 'Super Admin direct');
+  res.json({ ok: true, deleted: snapshot });
+}));
+
 /* Super Admin / authorized Teacher: reissue a student's QR ID card (lost or
    damaged card). The QR payload never changes — it is still only the
    student's College Roll No. — the reissue is recorded in the audit log.
@@ -6431,9 +6580,21 @@ app.post('/api/disputes/:id/decision', ah(async (req, res) => {
    records reference the student's id and keep their own snapshots,
    so a profile edit never rewrites the past. */
 app.put('/api/students/:id', ah(async (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  /* Owner 2026-12-12: "teacher b edit kr sake" — a teacher edits
+     students in his assigned classes (audit-logged like admin edits);
+     deactivate/reactivate stays Super Admin/HOD only, so a teacher
+     edit that tries to flip `active` is refused. */
+  if (!requireStaff(req, res)) return;
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (req.actor.role === 'teacher') {
+    if (!studentScopeAssigned(req.actor.record, st, await loadTeachingAssignments())) {
+      return res.status(403).json({ ok: false, error: 'This student is not in your assigned classes.' });
+    }
+    if (req.body && typeof req.body.active === 'boolean' && req.body.active !== (st.active !== false)) {
+      return res.status(403).json({ ok: false, error: 'Only the Super Admin can deactivate or reactivate a student.' });
+    }
+  }
   const b = req.body || {};
   /* Phase 6 cascade: an edit that CHANGES the department/programme/
      semester combination must land on a possible one. An edit that

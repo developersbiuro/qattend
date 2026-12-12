@@ -1057,12 +1057,15 @@ test('phase2 teacher scoping: assignments + permission toggles enforced on every
   assert.equal((await req('GET', '/api/reports/query', { token: t202 })).status, 200);
 });
 
-test('phase2 destructive routes + teacher lifecycle: no student delete, reset-demo gated, teacher deactivation', async () => {
+test('phase2 destructive routes + teacher lifecycle: guarded student delete (history/approval), reset-demo gated, teacher deactivation', async () => {
   await resetAll();
-  // GAP-012: the permanent student-delete route is GONE (404) for
-  // admin and teacher alike, and the student is untouched.
-  assert.equal((await req('DELETE', '/api/students/ST-2', { token: tokens.admin })).status, 404);
-  assert.equal((await req('DELETE', '/api/students/ST-2', { token: tokens.t101 })).status, 404);
+  // Owner 2026-12-12 supersedes GAP-012: mistaken registrations can
+  // be deleted WITH Super Admin approval, but a student WITH
+  // attendance history (ST-2) is never deletable — direct admin
+  // delete is history-blocked (409), teacher direct delete is 403
+  // (request + approval only), and the student is untouched.
+  assert.equal((await req('DELETE', '/api/students/ST-2', { token: tokens.admin })).status, 409);
+  assert.equal((await req('DELETE', '/api/students/ST-2', { token: tokens.t101 })).status, 403);
   const boot = await req('GET', '/api/bootstrap', { token: tokens.admin });
   assert.ok(boot.json.students.some((s) => s.id === 'ST-2'));
 
@@ -1318,8 +1321,9 @@ test('phase3 student edit: 403/404/409/400 guards, audit entry, attendance histo
   const before = await req('GET', '/api/student/ST-2/summary', { token: tokens.admin });
   assert.equal(before.status, 200);
 
-  // Teachers cannot edit student records; unknown students 404.
-  assert.equal((await req('PUT', '/api/students/ST-2', { token: tokens.t101, body: { phone: '0300-0000000' } })).status, 403);
+  // Owner 2026-12-12: teachers CAN edit in-scope students, but
+  // deactivation via edit stays admin-only; unknown students 404.
+  assert.equal((await req('PUT', '/api/students/ST-2', { token: tokens.t101, body: { active: false } })).status, 403);
   assert.equal((await req('PUT', '/api/students/ST-999', { token: tokens.admin, body: { phone: '0300-0000000' } })).status, 404);
   // College Roll conflict → clear 409; invalid semester → 400.
   const conflict = await req('PUT', '/api/students/ST-2', { token: tokens.admin, body: { collegeRoll: '232838' } });

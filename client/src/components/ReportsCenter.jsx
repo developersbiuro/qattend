@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { HelpButton } from './Help.jsx';
 import WhatsAppButton from './WhatsAppButton.jsx';
-import { shortageMessage, contactMessage, senderName, waMeLink } from '../whatsapp.js';
+import { shortageMessage, attendanceMessage, absentMessage, senderName, waMeLink } from '../whatsapp.js';
 import { formatPkPhone } from '../phone.js';
 import { api, DEPARTMENTS, SESSIONS, SHIFTS, SEMESTER_VALUES, academicLists } from '../api.js';
 
@@ -256,13 +256,25 @@ export default function ReportsCenter({ data }) {
   /* "WhatsApp par bhejein" (owner 2026-12-11): opens the logged-in
      staff member's OWN WhatsApp with the message prefilled — below
      threshold the shortage text, otherwise a plain contact text. */
+  const waDetailedCol = {
+    key: 'whatsapp', label: 'WhatsApp',
+    render: (r) => {
+      const sum = summary.find((x) => x.studentId === r.studentId);
+      return (
+        <WhatsAppButton phone={r.phone}
+          message={sum && sum.eligible > 0 && sum.percentage < threshold
+            ? shortageMessage({ studentName: r.studentName, percentage: sum.percentage, threshold, sender: senderName() })
+            : attendanceMessage({ studentName: r.studentName, percentage: sum ? sum.percentage : null, threshold, sender: senderName() })} />
+      );
+    },
+  };
   const waCol = {
     key: 'whatsapp', label: 'WhatsApp',
     render: (r) => (
       <WhatsAppButton phone={r.phone}
         message={r.eligible > 0 && r.percentage < threshold
           ? shortageMessage({ studentName: r.studentName, percentage: r.percentage, threshold, sender: senderName() })
-          : contactMessage({ studentName: r.studentName, sender: senderName() })} />
+          : attendanceMessage({ studentName: r.studentName, percentage: r.percentage, threshold, sender: senderName() })} />
     ),
   };
 
@@ -357,7 +369,7 @@ export default function ReportsCenter({ data }) {
                   <div className="roster-item" key={a.student.id}>
                     <div><b>{a.student.name}</b><br /><span className="muted">{a.subject} • {formatPkPhone(a.student.phone)}</span></div>
                     <a className="btn small green" target="_blank" rel="noreferrer"
-                      href={waMeLink(a.student.phone, '')}>WhatsApp</a>
+                      href={waMeLink(a.student.phone, absentMessage({ studentName: a.student.name, subject: a.subject, date: dailyDate, sender: senderName() }))}>WhatsApp par bhejein</a>
                   </div>
                 ))}
                 {absent.length === 0 && <p className="muted">No absents recorded today in this scope.</p>}
@@ -375,6 +387,7 @@ export default function ReportsCenter({ data }) {
                   { key: 'sem', label: 'Sem', sortVal: (r) => r.semester, render: (r) => r.semester },
                   { key: 'class', label: 'Class', sortVal: (r) => r.department, render: (r) => `${r.department} • ${r.shift}` },
                   { key: 'status', label: 'Status', sortVal: (r) => r.status, render: (r) => <StatusBadge status={r.status} /> },
+                  waDetailedCol,
                 ]} />
               </div>
             )}

@@ -264,7 +264,7 @@ function runReportQuery(db, filters = {}, actorTeacherId = null) {
       lectureId: r.lecture.id, date: r.lecture.date, subject: r.lecture.subject,
       teacherId: r.lecture.teacherId, teacherName: r.lecture.teacherName || '',
       department: r.lecture.department, session: r.lecture.session, shift: r.lecture.shift,
-      studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll,
+      studentId: s.id, studentName: s.name, collegeRoll: s.collegeRoll, phone: s.phone || '',
       /* Phase 6 (promotion safety): a detailed row reports the
          LECTURE's semester when the lecture carries one (Phase 4
          timetable-generated lectures do), so promoting a class to
