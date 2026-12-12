@@ -8,6 +8,7 @@ import { I, HeroRow, StatCard, AttendanceChart, QuickActions, RecentActivity } f
 import { NewsSection, LatestNews } from './News.jsx';
 import { MyTimetable } from './TimetableBuilder.jsx';
 import PhoneInput from './PhoneInput.jsx';
+import { PhotoPicker, useStudentPhoto } from './StudentPhoto.jsx';
 import { formatPkPhone } from '../phone.js';
 
 function Calendar({ history }) {
@@ -184,6 +185,34 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
       load();
     } catch (ex) { setPErr(ex.message); }
     finally { setPBusy(false); }
+  }
+  /* Student photo (owner 2026-12-12): optional — student uploads /
+     replaces / removes his own photo from his profile; it appears
+     on his ID card. */
+  const myPhoto = useStudentPhoto(sum && sum.student);
+  const [photoPick, setPhotoPick] = useState(null);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  async function savePhoto() {
+    if (!photoPick) return;
+    setPMsg(''); setPErr(''); setPhotoBusy(true);
+    try {
+      await api.post(`/api/students/${student.id}/photo`, { photo: { fileName: photoPick.fileName, dataBase64: photoPick.dataBase64 } });
+      setPhotoPick(null);
+      setPMsg('Photo upload ho gayi — ab ye aap ke ID card par nazar ayegi.');
+      load();
+    } catch (ex) { setPErr(ex.message); }
+    finally { setPhotoBusy(false); }
+  }
+  async function removePhoto() {
+    if (!window.confirm('Apni photo remove kar dein? ID card par phir initials nazar ayenge.')) return;
+    setPMsg(''); setPErr(''); setPhotoBusy(true);
+    try {
+      await api.del(`/api/students/${student.id}/photo`);
+      setPhotoPick(null);
+      setPMsg('Photo remove ho gayi.');
+      load();
+    } catch (ex) { setPErr(ex.message); }
+    finally { setPhotoBusy(false); }
   }
   async function withdrawLeave(l) {
     if (!window.confirm(`Withdraw this leave application?\n\n${l.leaveType || 'Leave'} — ${l.fromDate} → ${l.toDate}\n\nA withdrawn application can no longer be approved or rejected.`)) return;
@@ -591,6 +620,22 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
                 </div>
               </div>
             </form>
+            <div style={{ marginTop: 16, borderTop: '1px dashed var(--line, #dde3ec)', paddingTop: 12 }}>
+              <h4 style={{ margin: '0 0 8px' }}>Meri Photo (ID Card ke liye)</h4>
+              <PhotoPicker
+                label="Photo browse karen (optional)"
+                value={photoPick || (myPhoto ? { preview: myPhoto } : null)}
+                onChange={setPhotoPick}
+              />
+              <div className="row" style={{ marginTop: 10 }}>
+                <button type="button" className="btn amber" disabled={photoBusy || !photoPick} onClick={savePhoto}>
+                  {photoBusy ? 'Upload ho rahi hai…' : 'Photo Upload Karen'}
+                </button>
+                {myPhoto && !photoPick && (
+                  <button type="button" className="btn ghost" disabled={photoBusy} onClick={removePhoto}>Photo Remove Karen</button>
+                )}
+              </div>
+            </div>
           </div>
           <ChangePassword staff={false} />
         </div>

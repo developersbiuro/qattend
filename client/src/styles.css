@@ -160,7 +160,7 @@ th { color: var(--muted); font-size: 12px; text-transform: uppercase; }
 }
 .idcard .phcol { flex: 0 0 auto; position: relative; display: flex; }
 .idcard .photo {
-  width: 23.5cqw; height: 100%; background: #8ecdf5; border: 1px solid #b6c2cc; border-radius: 1.8cqw;
+  width: 23.5cqw; height: 100%; background: #8ecdf5; overflow: hidden; border: 1px solid #b6c2cc; border-radius: 1.8cqw;
   display: flex; align-items: center; justify-content: center;
   font-family: Georgia, 'Times New Roman', serif; font-size: 8cqw; font-weight: 700; color: #182a7d;
 }

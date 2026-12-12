@@ -8,6 +8,7 @@ const QrCard = lazy(() => import('./QrCard.jsx'));
 import LeaveLetter, { LeaveDocumentButton } from './LeaveLetter.jsx';
 import WhatsAppButton from './WhatsAppButton.jsx';
 import PhoneInput from './PhoneInput.jsx';
+import { PhotoPicker, StudentAvatar, useStudentPhoto } from './StudentPhoto.jsx';
 import { formatPkPhone, canonicalPkPhone, isValidPkMobile } from '../phone.js';
 import { contactMessage, leaveMessage, senderName } from '../whatsapp.js';
 const ReportsCenter = lazy(() => import('./ReportsCenter.jsx'));
@@ -866,6 +867,9 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
   });
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const existingPhoto = useStudentPhoto(student);
+  const [photo, setPhoto] = useState(null);
+  const [photoRemoved, setPhotoRemoved] = useState(false);
   const lists = academicLists(data);
   const deptOptions = [...new Set([...lists.departments, student.department].filter(Boolean))];
   /* Phase 6 cascade: programmes follow the selected department and
@@ -898,7 +902,10 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
     e.preventDefault();
     setErr(''); setBusy(true);
     try {
-      const r = await api.put(`/api/students/${student.id}`, form);
+      const payload = { ...form };
+      if (photo) payload.photo = { fileName: photo.fileName, dataBase64: photo.dataBase64 };
+      else if (photoRemoved) payload.photoRemove = true;
+      const r = await api.put(`/api/students/${student.id}`, payload);
       onSaved(r.student, r.changed);
     } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
   }
@@ -956,6 +963,13 @@ function StudentEditForm({ student, data, onClose, onSaved }) {
               <option value="inactive">Inactive (deactivated)</option>
             </select>
           </div>
+        </div>
+        <div style={{ marginTop: 10 }}>
+          <PhotoPicker
+            label="Student Photo (optional — ID card par lagegi)"
+            value={photo || (!photoRemoved && existingPhoto ? { preview: existingPhoto } : null)}
+            onChange={(v) => { setPhoto(v); setPhotoRemoved(!v && !!existingPhoto); }}
+          />
         </div>
         <div className="row" style={{ marginTop: 10 }}>
           <button className="btn amber" disabled={busy}>{busy ? 'Saving…' : 'Save Changes'}</button>
@@ -1036,6 +1050,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
   const [filter, setFilter] = useState('');
   const blankForm = { name: '', collegeRoll: '', gcRoll: '', phone: '', department: '', program: DEFAULT_PROGRAM, semester: '7th', session: '', shift: '', groupId: '', teacherId: '', password: '', employeeId: '', email: '', designation: '', qualification: '', employmentStatus: '', departmentMemberships: [] };
   const [form, setForm] = useState(blankForm);
+  const [photo, setPhoto] = useState(null);
   /* Phase 3: the student being edited (Super Admin) and the extra
      managed-record fields of the subject form (GAP-016). */
   const [editing, setEditing] = useState(null);
@@ -1126,7 +1141,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
     e.preventDefault();
     setMsg(''); setErr('');
     try {
-      if (kind === 'student') { await api.post('/api/students', form); setMsg(`Student "${form.name}" registered — QR ID card is ready in the QR Cards tab. The student activates his account on the login page (College Roll + GC Roll) and sets his own password.`); }
+      if (kind === 'student') { await api.post('/api/students', photo ? { ...form, photo: { fileName: photo.fileName, dataBase64: photo.dataBase64 } } : form); setPhoto(null); setMsg(`Student "${form.name}" registered — QR ID card is ready in the QR Cards tab. The student activates his account on the login page (College Roll + GC Roll) and sets his own password.`); }
       if (kind === 'teacher') { await api.post('/api/teachers', form); setMsg(`Teacher "${form.name}" registered with ID ${form.teacherId}.`); }
       if (kind === 'subject') { await api.post('/api/subjects', { name: form.name, department: form.department, code: subExtra.code, programmes: subExtra.programmes, typicalSemester: subExtra.typicalSemester, session: subExtra.session, creditHours: subExtra.creditHours, theoryHours: subExtra.theoryHours, practicalHours: subExtra.practicalHours, subjectType: subExtra.subjectType, teacherId: subExtra.teacherId || undefined }); setMsg(`Subject "${form.name}" added.`); setSubExtra(blankSubExtra); }
       setForm(blankForm);
@@ -1257,6 +1272,11 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
             </div>
           )}
         </div>
+        {kind === 'student' && (
+          <div style={{ marginTop: 12 }}>
+            <PhotoPicker value={photo} onChange={setPhoto} label="Student Photo (optional — ID card ke liye)" />
+          </div>
+        )}
         <button className="btn amber" style={{ marginTop: 14 }}>Register {kind}</button>
       </form>
       )}
@@ -1304,7 +1324,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
       <table><thead><tr><th>Student</th><th>College Roll</th><th>GC Roll</th><th>Department</th><th>Program</th><th>Semester</th><th>Session</th><th>Shift</th><th>Group</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>{shownStudents.map((s) => (
           <tr key={s.id} style={s.active === false ? { opacity: 0.65 } : {}}>
-            <td><b>{s.name}</b><br /><span className="muted">{formatPkPhone(s.phone)}</span></td>
+            <td><StudentAvatar student={s} /><b>{s.name}</b><br /><span className="muted">{formatPkPhone(s.phone)}</span></td>
             <td>{s.collegeRoll}</td><td>{s.gcRoll}</td><td>{s.department}</td><td>{s.program || DEFAULT_PROGRAM}</td><td>{s.semester || '7th'}</td><td>{s.session}</td><td>{s.shift}</td><td>{s.groupName || '—'}</td>
             <td>{s.active === false ? <span className="chip absent">Inactive</span> : <span className="chip present">Active</span>}</td>
             <td><span style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>

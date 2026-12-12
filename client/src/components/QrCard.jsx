@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { qrTextForStudent } from '../api.js';
 import { COLLEGE_EMBLEM_CUTOUT } from '../assets/collegeEmblemCutout.js';
+import { useStudentPhoto } from './StudentPhoto.jsx';
 
 // ID card that mirrors the real college card: royal-navy band with the
 // college emblem, light-blue photo box, left-aligned serif details, QR on the
@@ -19,6 +20,7 @@ export default function QrCard({ student }) {
       .catch(() => setQr(''));
   }, [p]);
 
+  const photoSrc = useStudentPhoto(p);
   const initials = p.name.split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();
   // Long names step down one size instead of ever wrapping (see .nm-* rules).
   const nmCls = p.name.length > 22 ? 'nm nm-xl' : p.name.length > 16 ? 'nm nm-long' : 'nm';
@@ -35,7 +37,7 @@ export default function QrCard({ student }) {
       <div className="body">
         <img className="wm" src={COLLEGE_EMBLEM_CUTOUT} alt="" aria-hidden="true" />
         <div className="phcol">
-          <div className="photo">{initials}</div>
+          <div className="photo">{photoSrc ? <img src={photoSrc} alt="Student photo" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} /> : initials}</div>
         </div>
         <div className="info">
           <div className={nmCls}>{p.name}</div>

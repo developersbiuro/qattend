@@ -651,7 +651,12 @@ async function throttleFailure(req, accountKey, accountPolicy) {
    it; teachers do not) — callers pass gcRoll:false where required. */
 function safeStudent(s, { gcRoll = true } = {}) {
   if (!s) return s;
-  const { passwordHash, resetCodeHash, resetCodeExpiresAt, ...rest } = s;
+  const { passwordHash, resetCodeHash, resetCodeExpiresAt, photo, ...rest } = s;
+  /* Student photo (2026-12-12, optional): bytes NEVER ride list/
+     bootstrap payloads — only the flag; the image is fetched from
+     GET /api/students/:id/photo by authorized viewers. */
+  rest.hasPhoto = !!(photo && photo.dataBase64);
+  rest.photoUpdatedAt = photo ? (photo.uploadedAt || null) : null;
   if (!gcRoll) {
     delete rest.gcRoll;
     /* Phase 3 (production-readiness): card history (issuance actors,
@@ -667,6 +672,40 @@ function safeStudent(s, { gcRoll = true } = {}) {
   rest.cardVersion = Number.isFinite(s.cardVersion) && s.cardVersion >= 1 ? s.cardVersion : 1;
   rest.cardIssuanceId = s.cardIssuanceId || null;
   return rest;
+}
+
+
+/* Student photo (owner 2026-12-12): OPTIONAL at registration — if the
+   teacher has no photo, the student uploads his own from his portal;
+   staff can add/replace later. Client compresses to passport size
+   (300x375 JPEG); server re-validates by MAGIC BYTES (JPG/PNG only)
+   and caps at 512 KB so the free Atlas tier stays safe. Stored on
+   the student record; served only via the authorized photo route. */
+const STUDENT_PHOTO_MAX_BYTES = 512 * 1024;
+function validateStudentPhoto(input) {
+  if (!input || typeof input !== 'object') return { error: 'Attach the photo as { fileName, dataBase64 }.' };
+  const fileName = String(input.fileName || 'photo.jpg').trim().split(/[\\/]/).pop().slice(0, 120) || 'photo.jpg';
+  const raw = String(input.dataBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+  if (!raw || !/^[A-Za-z0-9+/=\s]+$/.test(raw)) return { error: 'Photo data is not valid base64.' };
+  let buffer;
+  try { buffer = Buffer.from(raw, 'base64'); } catch { return { error: 'Photo data could not be decoded.' }; }
+  if (!buffer.length) return { error: 'The attached photo is empty.' };
+  if (buffer.length > STUDENT_PHOTO_MAX_BYTES) return { error: `Photo is ${(buffer.length / 1024).toFixed(0)} KB — the limit is 512 KB. Please use a smaller photo.` };
+  let mime = null;
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) mime = 'image/jpeg';
+  else if (buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) mime = 'image/png';
+  if (!mime) return { error: 'Only JPG or PNG photos are allowed — this file is neither (checked by content, not just name).' };
+  return { fileName, mime, size: buffer.length, dataBase64: buffer.toString('base64') };
+}
+function studentPhotoRecord(validated, actorId) {
+  return { fileName: validated.fileName, mime: validated.mime, size: validated.size, dataBase64: validated.dataBase64, uploadedAt: new Date().toISOString(), uploadedBy: actorId };
+}
+async function canAccessStudentPhoto(req, st) {
+  if (!req.actor || !st) return false;
+  if (req.actor.role === 'admin') return true;
+  if (req.actor.role === 'student') return req.actor.id === st.id;
+  if (req.actor.role === 'teacher') return studentScopeAssigned(req.actor.record, st, await loadTeachingAssignments());
+  return false;
 }
 
 /* -------- Phase 3 (production-readiness): QR card status -------- */
@@ -2104,6 +2143,12 @@ app.post('/api/students', async (req, res) => {
   const createGroup = resolveStudentGroup({ ...st, groupId: b.groupId, groupName: b.groupName || b.group });
   if (createGroup.error) return res.status(400).json({ ok: false, error: createGroup.error });
   if (createGroup.group) { st.groupId = createGroup.group.id; st.groupName = createGroup.group.name; }
+  /* Optional student photo at registration (owner 2026-12-12). */
+  if (b.photo) {
+    const vp = validateStudentPhoto(b.photo);
+    if (vp.error) return res.status(400).json({ ok: false, error: vp.error });
+    st.photo = studentPhotoRecord(vp, req.actor.id);
+  }
   db().students.push(st);
   /* Phase 6 (§12): student creation is audited, including the first
      issue of the student's QR ID card (version 1 — the card is created
@@ -2511,6 +2556,43 @@ app.get('/api/students/:id/card', ah(async (req, res) => {
     return res.json({ ok: true, studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll, card: cardView(st) });
   }
   return res.status(403).json({ ok: false, error: 'Forbidden — card history is Admin/HOD only; a student can view his own current card.' });
+}));
+
+
+/* Student photo (owner 2026-12-12, OPTIONAL): student uploads/replaces
+   his OWN photo from his portal; Admin/HOD any student; teacher only
+   assigned-scope students. GET same authorization. Audit-logged. */
+app.get('/api/students/:id/photo', ah(async (req, res) => {
+  if (!req.actor) return res.status(401).json({ ok: false, error: 'Login required.' });
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (!(await canAccessStudentPhoto(req, st))) return res.status(403).json({ ok: false, error: 'Forbidden — you cannot view this student photo.' });
+  if (!st.photo || !st.photo.dataBase64) return res.status(404).json({ ok: false, error: 'No photo on record for this student.' });
+  res.json({ ok: true, mime: st.photo.mime, size: st.photo.size, uploadedAt: st.photo.uploadedAt, dataUrl: `data:${st.photo.mime};base64,${st.photo.dataBase64}` });
+}));
+app.post('/api/students/:id/photo', ah(async (req, res) => {
+  if (!req.actor) return res.status(401).json({ ok: false, error: 'Login required.' });
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (!(await canAccessStudentPhoto(req, st))) return res.status(403).json({ ok: false, error: 'Forbidden — you cannot change this student photo.' });
+  const vp = validateStudentPhoto((req.body || {}).photo || req.body);
+  if (vp.error) return res.status(400).json({ ok: false, error: vp.error });
+  st.photo = studentPhotoRecord(vp, req.actor.id);
+  await addAudit({ type: 'student-photo-upload', ...auditActor(req), studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll, reason: `Student photo ${req.actor.role === 'student' ? 'uploaded by student himself' : 'uploaded by staff'} (${vp.mime}, ${vp.size} bytes)` });
+  store.persist();
+  res.json({ ok: true, student: safeStudent(st) });
+}));
+app.delete('/api/students/:id/photo', ah(async (req, res) => {
+  if (!req.actor) return res.status(401).json({ ok: false, error: 'Login required.' });
+  const st = studentById(req.params.id);
+  if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
+  if (!(await canAccessStudentPhoto(req, st))) return res.status(403).json({ ok: false, error: 'Forbidden — you cannot change this student photo.' });
+  if (st.photo) {
+    delete st.photo;
+    await addAudit({ type: 'student-photo-remove', ...auditActor(req), studentId: st.id, studentName: st.name, collegeRoll: st.collegeRoll, reason: 'Student photo removed' });
+    store.persist();
+  }
+  res.json({ ok: true, student: safeStudent(st) });
 }));
 
 /* Staff-issued student password reset code (DP-3): the Super Admin, or
@@ -6416,6 +6498,16 @@ app.put('/api/students/:id', ah(async (req, res) => {
       changes.push({ field: 'group', from: st.groupName || '', to: nextName });
       st.groupId = nextId; st.groupName = nextName;
     }
+  }
+  /* Optional photo replace/remove from the edit form (2026-12-12). */
+  if (b.photo) {
+    const vp = validateStudentPhoto(b.photo);
+    if (vp.error) return res.status(400).json({ ok: false, error: vp.error });
+    st.photo = studentPhotoRecord(vp, req.actor.id);
+    changes.push({ field: 'photo', from: '', to: 'updated' });
+  } else if (b.photoRemove === true && st.photo) {
+    delete st.photo;
+    changes.push({ field: 'photo', from: 'present', to: 'removed' });
   }
   let deactivated = false;
   if (b.active !== undefined && typeof b.active === 'boolean' && b.active !== (st.active !== false)) {
