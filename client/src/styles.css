@@ -245,7 +245,7 @@ video.scan-video { width: 100%; max-width: 420px; border-radius: 12px; backgroun
    sidebar (black extracted to transparency). 2026-12-12: glow
    reduced in asset + larger display after 'ye kya krdiya'
    (washed-out/unreadable at sidebar size). */
-.side-logo-card { padding: 0; }
+.side-logo-card { padding: 0; background: #000; border: 1px solid rgba(126, 226, 200, .22); border-radius: 14px; overflow: hidden; }
 .side-logo-card img { width: 100%; height: auto; display: block; }
 .side-nav { padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; }
 /* Phase 10F: grouped sidebar navigation (People / Academics /
@@ -1077,7 +1077,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   padding: 72px 32px 84px;
   display: grid; grid-template-columns: 1.15fr .85fr; gap: 56px; align-items: center;
 }
-.dl-logo { width: min(380px, 82vw); height: auto; display: block; }
+.dl-logo { width: min(440px, 86vw); height: auto; display: block; background: #000; border: 1px solid rgba(126, 226, 200, .22); border-radius: 20px; }
 .dl-eyebrow {
   margin: 26px 0 14px; display: inline-block;
   background: rgba(126,226,200,.12); border: 1px solid rgba(126,226,200,.45);
@@ -1241,7 +1241,7 @@ table:not(.leave-app table) { border-collapse: separate; border-spacing: 0; }
   color: #c9dcf2; text-align: center; padding: 56px 24px 48px;
   font-size: 16px; line-height: 1.7;
 }
-.dl-footer-logo { width: 260px; max-width: 76vw; height: auto; margin-bottom: 18px; }
+.dl-footer-logo { width: 300px; max-width: 80vw; height: auto; margin: 0 auto 18px; display: block; background: #000; border: 1px solid rgba(126, 226, 200, .22); border-radius: 16px; }
 .dl-footer p { margin: 0 0 6px; }
 .dl-footer a { color: #7ee2c8; font-weight: 800; text-decoration: none; }
 .dl-footer a:hover { text-decoration: underline; }
