@@ -49,5 +49,5 @@ export function formatPhoneInput(raw) {
   return d.length > 4 ? `${d.slice(0, 4)}-${d.slice(4)}` : d;
 }
 
-export const PHONE_ERROR = 'Phone number theek nahi hai — 03XX-XXXXXXX format me likhein (11 digits, e.g. 0303-6253428).';
+export const PHONE_ERROR = 'Invalid phone number — enter it in 03XX-XXXXXXX format (11 digits, e.g. 0303-6253428).';
 export const PHONE_PLACEHOLDER = '03XX-XXXXXXX';

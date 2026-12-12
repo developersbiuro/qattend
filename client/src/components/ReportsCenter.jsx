@@ -253,7 +253,7 @@ export default function ReportsCenter({ data }) {
     { key: 'eligible', label: 'Eligible', sortVal: (r) => r.eligible, render: (r) => num(r.eligible) },
     { key: 'pct', label: '%', sortVal: (r) => r.percentage, render: (r) => pctCell(r.percentage) },
   ];
-  /* "WhatsApp par bhejein" (owner 2026-12-11): opens the logged-in
+  /* "Send on WhatsApp" (owner 2026-12-11): opens the logged-in
      staff member's OWN WhatsApp with the message prefilled — below
      threshold the shortage text, otherwise a plain contact text. */
   const waDetailedCol = {
@@ -369,7 +369,7 @@ export default function ReportsCenter({ data }) {
                   <div className="roster-item" key={a.student.id}>
                     <div><b>{a.student.name}</b><br /><span className="muted">{a.subject} • {formatPkPhone(a.student.phone)}</span></div>
                     <a className="btn small green" target="_blank" rel="noreferrer"
-                      href={waMeLink(a.student.phone, absentMessage({ studentName: a.student.name, subject: a.subject, date: dailyDate, sender: senderName() }))}>WhatsApp par bhejein</a>
+                      href={waMeLink(a.student.phone, absentMessage({ studentName: a.student.name, subject: a.subject, date: dailyDate, sender: senderName() }))}>Send on WhatsApp</a>
                   </div>
                 ))}
                 {absent.length === 0 && <p className="muted">No absents recorded today in this scope.</p>}

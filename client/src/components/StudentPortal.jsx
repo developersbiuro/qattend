@@ -87,12 +87,12 @@ function StudentMySubjects({ student }) {
       <h3>My Subjects <HelpButton guide="studentMySubjects" /></h3>
       <p className="muted">
         {student.department} · {student.program} · {student.session} · {student.semester} Sem · {student.shift}
-        {student.groupName ? ` · Group ${student.groupName}` : ''} — is class ke subjects aur un ke teachers.
+        {student.groupName ? ` · Group ${student.groupName}` : ''} — the subjects and teachers of this class.
       </p>
       {err && <div className="error">{err}</div>}
       {rows === null && <p className="muted">Loading…</p>}
       {rows !== null && rows.length === 0 && (
-        <p className="muted">Abhi aap ki class ke subjects add nahi hue — Admin/HOD Subject Offerings me add karega to yahan nazar ayenge.</p>
+        <p className="muted">No subjects have been added for your class yet — they will appear here once the Admin/HOD adds them in Subject Offerings.</p>
       )}
       {rows !== null && rows.length > 0 && (
         <div className="tbl-wrap">
@@ -104,7 +104,7 @@ function StudentMySubjects({ student }) {
                   <td><b>{o.subjectName}</b></td>
                   <td>{o.subjectCode || '—'}</td>
                   <td>{o.subjectType || 'Theory'}</td>
-                  <td>{o.teachers && o.teachers.length ? o.teachers.map((t) => t.teacherName).join(', ') : <span className="muted">Teacher assign nahi hua</span>}</td>
+                  <td>{o.teachers && o.teachers.length ? o.teachers.map((t) => t.teacherName).join(', ') : <span className="muted">No teacher assigned</span>}</td>
                   <td>{o.groupName ? `Group ${o.groupName}` : 'Whole class'}</td>
                 </tr>
               ))}
@@ -198,18 +198,18 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
     try {
       await api.post(`/api/students/${student.id}/photo`, { photo: { fileName: photoPick.fileName, dataBase64: photoPick.dataBase64 } });
       setPhotoPick(null);
-      setPMsg('Photo upload ho gayi — ab ye aap ke ID card par nazar ayegi.');
+      setPMsg('Photo uploaded — it will now appear on your ID card.');
       load();
     } catch (ex) { setPErr(ex.message); }
     finally { setPhotoBusy(false); }
   }
   async function removePhoto() {
-    if (!window.confirm('Apni photo remove kar dein? ID card par phir initials nazar ayenge.')) return;
+    if (!window.confirm('Remove your photo? Your initials will be shown on the ID card instead.')) return;
     setPMsg(''); setPErr(''); setPhotoBusy(true);
     try {
       await api.del(`/api/students/${student.id}/photo`);
       setPhotoPick(null);
-      setPMsg('Photo remove ho gayi.');
+      setPMsg('Photo removed.');
       load();
     } catch (ex) { setPErr(ex.message); }
     finally { setPhotoBusy(false); }
@@ -621,15 +621,15 @@ export default function StudentPortal({ student, tab = 'dashboard', goTo }) {
               </div>
             </form>
             <div style={{ marginTop: 16, borderTop: '1px dashed var(--line, #dde3ec)', paddingTop: 12 }}>
-              <h4 style={{ margin: '0 0 8px' }}>Meri Photo (ID Card ke liye)</h4>
+              <h4 style={{ margin: '0 0 8px' }}>My Photo (for ID Card)</h4>
               <PhotoPicker
-                label="Photo browse karen (optional)"
+                label="Browse Photo (optional)"
                 value={photoPick || (myPhoto ? { preview: myPhoto } : null)}
                 onChange={setPhotoPick}
               />
               <div className="row" style={{ marginTop: 10 }}>
                 <button type="button" className="btn amber" disabled={photoBusy || !photoPick} onClick={savePhoto}>
-                  {photoBusy ? 'Upload ho rahi hai…' : 'Photo Upload Karen'}
+                  {photoBusy ? 'Uploading…' : 'Upload Photo'}
                 </button>
                 {myPhoto && !photoPick && (
                   <button type="button" className="btn ghost" disabled={photoBusy} onClick={removePhoto}>Photo Remove Karen</button>

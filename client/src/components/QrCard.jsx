@@ -14,7 +14,7 @@ export default function QrCard({ student }) {
   const p = student;
   const [qr, setQr] = useState('');
   useEffect(() => {
-    // QR payload = the College Roll No. ONLY (see qrTextForStudent).
+    // Versioned QR payload from the server (see qrTextForStudent).
     QRCode.toDataURL(qrTextForStudent(p), { width: 220, margin: 1 })
       .then(setQr)
       .catch(() => setQr(''));
@@ -49,10 +49,8 @@ export default function QrCard({ student }) {
         </div>
         <div className="qr">
           {qr ? <img src={qr} alt="QR code" /> : <div className="muted">QR…</div>}
-          {/* Phase 3: card version + unique issuance id printed as
-              small text under the QR — OUTSIDE the QR payload (the
-              QR itself contains ONLY the College Roll No.). A Lost/
-              Deactivated status is printed in red the same way. */}
+          {/* Card version + issuance id printed under the QR. The
+              secret token lives only inside the QR, never as text. */}
           <div className="issuance">Card v{p.cardVersion || 1}{p.cardIssuanceId ? ` · ${p.cardIssuanceId}` : ''}</div>
           {(p.cardStatus === 'Lost' || p.cardStatus === 'Deactivated') && (
             <div className="cardstatus">CARD {p.cardStatus.toUpperCase()}</div>

@@ -77,6 +77,12 @@ before(async () => {
 after(() => server.close());
 
 const SCOPE = { department: 'Information Technology', session: '2023-2027', shift: 'Evening' };
+/* Versioned QR (2026-12-12): fetch the student's CURRENT QR payload. */
+async function qrFor(roll) {
+  const b = await req('GET', '/api/bootstrap', { token: tokens.admin });
+  const s = (b.json.students || []).find((x) => x.collegeRoll === String(roll));
+  return s ? s.qrPayload : undefined;
+}
 const SUBJ = 'Programming Fundamentals';
 
 /* ---------------------------------------------------------- (e) auth */
@@ -318,7 +324,7 @@ test('calculation: Late counts, approved leave excluded + converted, unmarked co
 /* ------------------------------------------------- (b) duplicate scan */
 test('duplicate scan prevention: second scan reports already marked, no duplicate record', async () => {
   await resetAll();
-  const body = { ...SCOPE, subject: 'Web Development', date: '2026-02-02', roll: '232838' };
+  const body = { ...SCOPE, subject: 'Web Development', date: '2026-02-02', roll: await qrFor('232838') };
   const first = await req('POST', '/api/attendance/scan', { token: tokens.t101, body });
   assert.equal(first.status, 200, JSON.stringify(first.json));
   assert.ok(!first.json.alreadyMarked);
@@ -470,10 +476,10 @@ test('regression: register/import/scan/correction/deactivate/reissue/leave/reset
   assert.ok(audit.json.audit.some((a) => a.type === 'mark-all-absent' && a.count === maa.json.marked), 'mark-all-absent audit entry missing');
   // Deactivate → scan refused; reactivate → scan works
   await req('POST', `/api/students/${sid}/deactivate`, { token: tokens.admin, body: {} });
-  const refused = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-06', roll: '900010' } });
+  const refused = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-06', roll: await qrFor('900010') } });
   assert.equal(refused.status, 400);
   await req('POST', `/api/students/${sid}/reactivate`, { token: tokens.admin, body: {} });
-  const okScan = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-06', roll: '900010' } });
+  const okScan = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-05-06', roll: await qrFor('900010') } });
   assert.equal(okScan.status, 200);
   // Card reissue (staff) increments the version
   const re = await req('POST', `/api/students/${sid}/reissue-card`, { token: tokens.t101, body: {} });
@@ -1573,7 +1579,7 @@ test('phase4 lifecycle: Scheduled → Open → Closed → correction → reopen,
   const early = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: markBody({ studentId: 'ST-1', status: 'Present' }) });
   assert.equal(early.status, 409, JSON.stringify(early.json));
   assert.match(early.json.error, /not open/);
-  assert.equal((await req('POST', '/api/attendance/scan', { token: tokens.t101, body: markBody({ roll: '232838' }) })).status, 409);
+  assert.equal((await req('POST', '/api/attendance/scan', { token: tokens.t101, body: markBody({ roll: await qrFor('232838') }) })).status, 409);
   // An unassigned teacher cannot open it
   assert.equal((await req('POST', `/api/lectures/${lec.id}/open`, { token: tokens.t102, body: {} })).status, 403);
   // Assigned teacher opens → Open
@@ -1603,7 +1609,7 @@ test('phase4 lifecycle: Scheduled → Open → Closed → correction → reopen,
   // New marks on a Closed lecture → 409; scan too
   const lateMark = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: markBody({ studentId: 'ST-2', status: 'Present', reason: 'trying' }) });
   assert.equal(lateMark.status, 200, 'ST-2 has an Absent record from the close — this is a correction, allowed with a reason');
-  const noRecordStudent = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: markBody({ roll: '232838' }) });
+  const noRecordStudent = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: markBody({ roll: await qrFor('232838') }) });
   assert.equal(noRecordStudent.status, 409);
   assert.match(noRecordStudent.json.error, /closed/);
   // Correction without a reason → 400; with a reason by the assigned teacher → 200 + flagged audit entry
@@ -2787,10 +2793,10 @@ test('phase7 method: scan/mark records carry method + markedAt; legacy records r
   assert.equal(manual.status, 200, JSON.stringify(manual.json));
   assert.equal(manual.json.record.method, 'Manual');
   assert.ok(manual.json.record.markedAt, 'manual mark carries markedAt');
-  const scan = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: b.collegeRoll } });
+  const scan = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: b.qrPayload } });
   assert.equal(scan.status, 200, JSON.stringify(scan.json));
   assert.equal(scan.json.record.method, 'QR', 'a plain scan is method QR');
-  const photo = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: c.collegeRoll, method: 'Photo' } });
+  const photo = await req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: c.qrPayload, method: 'Photo' } });
   assert.equal(photo.status, 200, JSON.stringify(photo.json));
   assert.equal(photo.json.record.method, 'Photo', 'a client-declared photo scan is method Photo');
   // Detailed report rows carry method + markedAt too
@@ -5507,18 +5513,18 @@ test('phase10g e2e W15-W17: open + QR/manual marking, duplicate scan, 75% bounda
     assert.equal((await req('POST', '/api/lectures/roster', { token: tokens.t102, body: { lectureId: lec.id } })).status, 403,
       'unassigned teacher refused the roster');
     if (i === 0) {
-      /* QR scan (roll-only) marks the boundary student; a scan of
+      /* QR scan (versioned payload) marks the boundary student; a scan of
          the other group's card is refused by scope. */
-      const scan = await req('POST', '/api/attendance/scan', { ...TT, body: { lectureId: lec.id, roll: '880101' } });
+      const scan = await req('POST', '/api/attendance/scan', { ...TT, body: { lectureId: lec.id, roll: await qrFor('880101') } });
       assert.equal(scan.status, 200, JSON.stringify(scan.json));
       assert.ok(!scan.json.alreadyMarked, 'first scan marks');
       assert.equal(scan.json.record.method, 'QR');
       /* W16: duplicate scan prevented — alreadyMarked, same record. */
-      const again = await req('POST', '/api/attendance/scan', { ...TT, body: { lectureId: lec.id, roll: '880101' } });
+      const again = await req('POST', '/api/attendance/scan', { ...TT, body: { lectureId: lec.id, roll: await qrFor('880101') } });
       assert.equal(again.status, 200);
       assert.equal(again.json.alreadyMarked, true, 'second scan reports already marked');
       assert.equal(again.json.record.id, scan.json.record.id, 'no duplicate record created');
-      const wrongGroup = await req('POST', '/api/attendance/scan', { ...TT, body: { lectureId: lec.id, roll: '880104' } });
+      const wrongGroup = await req('POST', '/api/attendance/scan', { ...TT, body: { lectureId: lec.id, roll: await qrFor('880104') } });
       assert.equal(wrongGroup.status, 400, 'other-group student scan refused');
     }
     /* Manual marking for the rest of the pattern. */
@@ -5928,7 +5934,7 @@ test('card-phase3 scan: Lost/Deactivated blocked, reactivation scans, bad payloa
   await resetAll();
   const ADM = { token: tokens.admin };
   const st = await mkCardStudent('261002');
-  const scan = (roll, date = '2026-03-02') => req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll } });
+  const scan = async (roll, date = '2026-03-02') => req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: /^\d+$/.test(roll) ? (await qrFor(roll)) : roll } });
 
   await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Lost' } });
   const lostScan = await scan('261002');
@@ -5974,7 +5980,7 @@ test('card-phase3 reissue: version+issuance rotate, previous Reissued, history a
   await resetAll();
   const ADM = { token: tokens.admin };
   const st = await mkCardStudent('261004');
-  const scan = (date) => req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: '261004' } });
+  const scan = async (date) => req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll: await qrFor('261004') } });
   assert.equal((await scan('2026-03-04')).status, 200, 'v1 card scans');
 
   // Lost, then reissue: new version + new issuance id, back to Active.
@@ -6011,26 +6017,26 @@ test('card-phase3 reissue: version+issuance rotate, previous Reissued, history a
   await resetAll();
 });
 
-test('card-phase3 payload: QR encodes the College Roll No. ONLY (decode assertion)', async () => {
+test('versioned QR payload: RS1 roll+version+secret token (decode assertion)', async () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const apiSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'client', 'src', 'api.js'), 'utf8');
   const m = apiSrc.match(/export function qrTextForStudent\(s\) \{\s*return ([^;]+);/);
   assert.ok(m, 'qrTextForStudent exists');
-  assert.equal(m[1].trim(), "String(s.collegeRoll || '')", 'payload builder returns the roll and nothing else');
+  assert.equal(m[1].trim(), "String(s.qrPayload || '')", 'payload builder returns the server-issued versioned payload');
   const cardSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'client', 'src', 'components', 'QrCard.jsx'), 'utf8');
   assert.match(cardSrc, /QRCode\.toDataURL\(qrTextForStudent\(p\)/, 'card QR is built from qrTextForStudent');
-  assert.doesNotMatch(cardSrc, /toDataURL\([^)]*(gcRoll|cardIssuanceId|cardVersion|phone)/, 'no GC Roll / issuance / version inside the QR');
+  assert.doesNotMatch(cardSrc, /toDataURL\([^)]*(gcRoll|phone)/, 'no GC Roll / phone inside the QR');
 
-  // Real decode: render the QR modules for a roll and decode with
-  // jsQR (the scanner library) — the decoded text must be the roll.
+  // Real decode: render the QR modules for a versioned payload and
+  // decode with jsQR (the scanner library).
   let QRCode = null; let jsQR = null;
   try {
     QRCode = require(path.join(__dirname, '..', '..', 'client', 'node_modules', 'qrcode'));
     jsQR = require(path.join(__dirname, '..', '..', 'client', 'node_modules', 'jsqr'));
   } catch { /* client deps absent in this environment */ }
   if (QRCode && jsQR) {
-    const roll = '261004';
+    const roll = 'RS1.261004.2.0123456789abcdef01234567';
     const qr = QRCode.create(roll, { errorCorrectionLevel: 'M' });
     const size = qr.modules.size;
     const scale = 8; const quiet = 4;
@@ -6045,6 +6051,43 @@ test('card-phase3 payload: QR encodes the College Roll No. ONLY (decode assertio
     }
     const decoded = jsQR(data, dim, dim);
     assert.ok(decoded, 'QR decodes');
-    assert.equal(decoded.data, roll, 'decoded payload is exactly the College Roll No.');
+    assert.equal(decoded.data, roll, 'decoded payload is the versioned RS1 payload');
   }
+});
+
+
+test('versioned QR: current scans, old version + tampered + legacy rejected, manual mark works', async () => {
+  await resetAll();
+  const ADM = { token: tokens.admin };
+  const st = await mkCardStudent('261005');
+  assert.match(st.qrPayload, /^RS1\.261005\.1\.[0-9a-f]{24}$/, 'register response carries versioned payload');
+  assert.ok(!('cardToken' in st), 'raw secret token never leaves the server');
+  const scan = (roll, date = '2026-03-06') => req('POST', '/api/attendance/scan', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date, roll } });
+  const v1 = st.qrPayload;
+  assert.equal((await scan(v1)).status, 200, 'current card scans');
+  // Legacy roll-only card rejected with reprint guidance.
+  const legacy = await scan('261005', '2026-03-07');
+  assert.equal(legacy.status, 400);
+  assert.match(legacy.json.error, /old QR card.*no longer scans/i);
+  // Tampered token rejected.
+  const tampered = v1.replace(/[0-9a-f]{24}$/, 'f'.repeat(24));
+  const tam = await scan(tampered === v1 ? v1.replace(/[0-9a-f]{24}$/, 'e'.repeat(24)) : tampered, '2026-03-07');
+  assert.equal(tam.status, 400);
+  assert.match(tam.json.error, /no longer valid/i);
+  // Reissue rotates version+token: old screenshot rejected, new scans.
+  const re = await req('POST', `/api/students/${st.id}/reissue-card`, { ...ADM, body: { reason: 'Shared screenshot' } });
+  assert.equal(re.status, 200, JSON.stringify(re.json));
+  assert.match(re.json.student.qrPayload, /^RS1\.261005\.2\.[0-9a-f]{24}$/);
+  assert.notEqual(re.json.student.qrPayload, v1, 'payload rotates on reissue');
+  const oldScan = await scan(v1, '2026-03-07');
+  assert.equal(oldScan.status, 400, 'old version rejected after reissue');
+  assert.match(oldScan.json.error, /no longer valid/i);
+  assert.equal((await scan(re.json.student.qrPayload, '2026-03-07')).status, 200, 'new card scans');
+  // Lost card with current token still refused.
+  await req('POST', `/api/students/${st.id}/card-status`, { ...ADM, body: { status: 'Lost' } });
+  assert.equal((await scan(re.json.student.qrPayload, '2026-03-08')).status, 400, 'lost current card refused');
+  // Manual roster marking by teacher still works.
+  const manual = await req('POST', '/api/attendance/mark', { token: tokens.t101, body: { ...SCOPE, subject: SUBJ, date: '2026-03-08', studentId: st.id, status: 'Present' } });
+  assert.equal(manual.status, 200, JSON.stringify(manual.json));
+  await resetAll();
 });

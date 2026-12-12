@@ -88,40 +88,40 @@ export default function InstallPrompt() {
     <>
       {offline && (
         <div className="pwa-banner pwa-offline no-print" role="alert">
-          <span><strong>Internet nahi hai.</strong> RollSync ka data live server se aata hai — attendance, login aur reports ke liye internet zaroori hai. Connection wapas aate hi ye message khud hat jayega.</span>
+          <span><strong>No internet connection.</strong> RollSync data comes from the live server — internet is required for attendance, sign-in and reports. This message will disappear when the connection returns.</span>
         </div>
       )}
       {updateReady && (
         <div className="pwa-banner no-print" role="status">
-          <span><strong>Naya version tayyar hai.</strong> Refresh karen taake latest RollSync chale.</span>
-          <button type="button" className="btn small" onClick={applyUpdate}>Refresh karen</button>
-          <button type="button" className="btn small ghost" onClick={() => setUpdateReady(false)} aria-label="Band karen">✕</button>
+          <span><strong>A new version is ready.</strong> Refresh to run the latest RollSync.</span>
+          <button type="button" className="btn small" onClick={applyUpdate}>Refresh</button>
+          <button type="button" className="btn small ghost" onClick={() => setUpdateReady(false)} aria-label="Close">✕</button>
         </div>
       )}
       {showInstall && (
         <div className="pwa-banner no-print" role="status">
-          <span><strong>RollSync App install karen</strong> — desktop aur mobile dono par, wahi account aur wahi live data. Camera se QR scan bhi app me chalega.</span>
+          <span><strong>Install the RollSync App</strong> — on desktop and mobile, with the same account and live data. Camera QR scanning also works in the app.</span>
           {promptEvent
             ? <button type="button" className="btn small" onClick={install}>Install App</button>
             : <button type="button" className="btn small" onClick={() => setShowIosSteps(true)}>Install App</button>}
-          <button type="button" className="btn small ghost" onClick={dismiss} aria-label="Abhi nahi">✕</button>
+          <button type="button" className="btn small ghost" onClick={dismiss} aria-label="Not now">✕</button>
         </div>
       )}
       {showIosSteps && (
-        <div className="help-overlay" role="dialog" aria-modal="true" aria-label="iPhone par RollSync install karen"
+        <div className="help-overlay" role="dialog" aria-modal="true" aria-label="Install RollSync on iPhone"
           onClick={() => setShowIosSteps(false)}>
           <div className="help-modal" onClick={(e) => e.stopPropagation()}>
             <div className="help-head">
-              <h3 style={{ margin: 0 }}>iPhone / iPad par Install karen</h3>
+              <h3 style={{ margin: 0 }}>Install on iPhone / iPad</h3>
               <button type="button" className="btn small ghost" onClick={() => setShowIosSteps(false)} aria-label="Close">✕</button>
             </div>
-            <p className="muted">Apple Safari khud install prompt nahi deta, is liye ye 3 steps khud karne honge:</p>
+            <p className="muted">Apple Safari does not show an install prompt, so please follow these 3 steps:</p>
             <ol className="help-steps">
-              <li>Safari me neeche wala <strong>Share</strong> button dabayen (square + upar arrow).</li>
-              <li>List me <strong>“Add to Home Screen”</strong> chunen.</li>
-              <li><strong>Add</strong> dabayen — RollSync ka icon home screen par aa jayega, wahi account aur live data chalega.</li>
+              <li>Tap the <strong>Share</strong> button at the bottom of Safari (square with an up arrow).</li>
+              <li>Choose <strong>“Add to Home Screen”</strong> from the list.</li>
+              <li>Tap <strong>Add</strong> — the RollSync icon will appear on your home screen, with the same account and live data.</li>
             </ol>
-            <button type="button" className="btn" onClick={() => setShowIosSteps(false)}>Samajh gaya — Close</button>
+            <button type="button" className="btn" onClick={() => setShowIosSteps(false)}>Got it — Close</button>
           </div>
         </div>
       )}

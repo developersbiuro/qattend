@@ -256,10 +256,10 @@ function LegacyScopeView({ teacher, goTo }) {
     <div style={{ background: '#fff8e6', border: '1px dashed #e5c15c', borderRadius: 10, padding: 12, margin: '6px 0' }}>
       <b>Legacy class scope (read-only)</b>
       <p className="muted" style={{ margin: '2px 0 8px' }}>
-        Purana checkbox tareeqa — ye classes ab bhi access deti hain, kisi ki access khatam nahi hui.
-        Nayi assignment ab <b>Teaching Assignments</b> se hoti hai (Teacher → Subject → Class).
-        Har row ko wahan proper assignment me convert kar sakte hain; convert karne ke baad bhi
-        legacy scope chalta rahega jab tak Admin usay server se na hataye.
+        Legacy checkbox method — these classes still grant access; nobody has lost access.
+        New assignments are now made in <b>Teaching Assignments</b> (Teacher → Subject → Class).
+        Each row can be converted to a proper assignment there; after conversion the
+        legacy scope keeps working until an Admin removes it from the server.
       </p>
       {scopes.length === 0 && <p className="muted" style={{ margin: 0 }}>No legacy class scope — this teacher's access comes from Teaching Assignments only.</p>}
       {scopes.map((a, i) => (
@@ -446,7 +446,7 @@ function TeacherManagement({ data, refresh, goTo }) {
   return (
     <div className="card">
       <h3>Faculty Management — {shownTeachers.length} <HelpButton guide="teachers" /></h3>
-      <p className="muted">Teacher records, profile, permissions aur account lifecycle yahan hai. Add a new teacher from the <b>Student Register</b> tab. Subject assign karna ab <b>Teaching Assignments</b> se hota hai (Teacher → Subject → Class) — purani checkbox classes neeche read-only dikhti hain aur ab bhi access deti hain. Teachers are never deleted — deactivation keeps their history.</p>
+      <p className="muted">Teacher records, profiles, permissions and account lifecycle are managed here. Add a new teacher from the <b>Student Register</b> tab. Subjects are now assigned in <b>Teaching Assignments</b> (Teacher → Subject → Class) — the legacy checkbox classes below are read-only and still grant access. Teachers are never deleted — deactivation keeps their history.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
       <div className="row no-print" style={{ alignItems: 'end', marginBottom: 10 }}>
@@ -1340,8 +1340,8 @@ function MfaSettingsCard() {
       setSetup({ maskedEmail: r.maskedEmail });
       setPassword('');
       setMsg(r.otpSent === false
-        ? 'OTP pehle hi email ho chuka hai — wahi code likhein, ya thodi dair baad dobara bhejein.'
-        : 'OTP code aap ki email par bhej diya hai — neeche wo code likhein.');
+        ? 'An OTP has already been emailed — enter that code, or resend after a short wait.'
+        : 'An OTP code has been sent to your email — enter it below.');
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
   }
@@ -1352,8 +1352,8 @@ function MfaSettingsCard() {
       const r = await api.post('/api/auth/mfa/setup', { password, email: email.trim() });
       setSetup({ maskedEmail: r.maskedEmail });
       setMsg(r.otpSent === false
-        ? `Code pehle hi bheja ja chuka hai — ${r.resendAfterSeconds || 60} second baad dobara bheja ja sakta hai.`
-        : 'Naya OTP code email kar diya hai.');
+        ? `A code has already been sent — you can resend it after ${r.resendAfterSeconds || 60} seconds.`
+        : 'A new OTP code has been emailed.');
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
   }
@@ -1365,7 +1365,7 @@ function MfaSettingsCard() {
       const r = await api.post('/api/auth/mfa/enable', { code: code.trim() });
       setSetup(null); setCode('');
       setRecoveryCodes(r.recoveryCodes || []);
-      setMsg('MFA is now ON for this account. Har login par password ke baad OTP code aap ki email par ayega. Other signed-in sessions were signed out.');
+      setMsg('MFA is now ON for this account. At every login, an OTP code will be emailed to you after your password. Other signed-in sessions were signed out.');
       load();
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
@@ -1377,8 +1377,8 @@ function MfaSettingsCard() {
       const r = await api.post('/api/auth/mfa/send-code', { password, purpose });
       setOtpSentTo(r.maskedEmail || '');
       setMsg(r.otpSent === false
-        ? 'OTP pehle hi email ho chuka hai — wahi code likhein.'
-        : 'OTP code aap ki email par bhej diya hai — neeche wo code likhein.');
+        ? 'An OTP has already been emailed — enter that code.'
+        : 'An OTP code has been sent to your email — enter it below.');
     } catch (ex) { setErr(ex.message); }
     finally { setBusy(false); }
   }
@@ -1412,28 +1412,28 @@ function MfaSettingsCard() {
     <div className="card" style={{ marginTop: 16 }}>
       <h3>Two-Factor Authentication (MFA) — Email OTP</h3>
       <p className="muted">
-        Extra protection for your Super Admin / HOD account: password ke baad login par ek
-        <b> 6-digit OTP code aap ki email par ayega</b> — koi authenticator app nahi, koi QR code nahi.
+        Extra protection for your Super Admin / HOD account: after your password at login, a
+        <b> 6-digit OTP code will be emailed to you</b> — no authenticator app, no QR code.
         It is <b>optional</b> and only for your own account — nobody else is affected.
       </p>
       {err && <div className="error">{err}</div>}
       {msg && <div className="success">{msg}</div>}
       {!status && !err && <p className="muted">Loading…</p>}
       {status && status.legacyDisabled && !status.enabled && (
-        <div className="error">Purana authenticator-app MFA band kar diya gaya hai — ab MFA sirf email OTP se chalta hai. Neeche apni email de kar dobara ON kar lein; login band nahi hua.</div>
+        <div className="error">The old authenticator-app MFA has been retired — MFA now works by email OTP only. Enter your email below to turn it ON again; your login is not blocked.</div>
       )}
       {emailPending && (
         <div className="demo-box" style={{ textAlign: 'left' }}>
-          <b>⚠️ Email setup pending</b> — server par email bhejne ki setting abhi nahi hui, is liye OTP
-          email nahi ho sakta aur MFA enrolment ruka hua hai. Login bilkul wese hi chal raha hai.
-          <br />Owner step: Vercel env me <b>SMTP_HOST</b>, <b>SMTP_USER</b> aur <b>SMTP_PASS</b> set karein
-          (Gmail ke liye App Password), phir ye card khud tayyar ho jayega.
+          <b>⚠️ Email setup pending</b> — email sending is not configured on the server yet, so OTP
+          emails cannot be sent and MFA enrolment is paused. Login works exactly as before.
+          <br />Owner step: set <b>SMTP_HOST</b>, <b>SMTP_USER</b> and <b>SMTP_PASS</b> in the Vercel environment
+          (an App Password for Gmail), then this card will become ready automatically.
         </div>
       )}
       {status && (
         <p>
           Status: {status.enabled
-            ? <b>✅ ON{status.enrolledAt ? ` since ${String(status.enrolledAt).slice(0, 10)}` : ''} — OTP {status.email} par jata hai — {status.recoveryCodesRemaining} recovery code(s) left</b>
+            ? <b>✅ ON{status.enrolledAt ? ` since ${String(status.enrolledAt).slice(0, 10)}` : ''} — OTP is sent to {status.email} — {status.recoveryCodesRemaining} recovery code(s) left</b>
             : <b>OFF — login uses only your password</b>}
         </p>
       )}
@@ -1455,23 +1455,23 @@ function MfaSettingsCard() {
             <div><label>Your current password</label>
               <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Prove it is you" required autoComplete="current-password" /></div>
           </div>
-          <button className="btn amber" style={{ marginTop: 12 }} disabled={busy}>{busy ? 'OTP bhej raha hai…' : 'Email par OTP bhejein'}</button>
+          <button className="btn amber" style={{ marginTop: 12 }} disabled={busy}>{busy ? 'Sending OTP…' : 'Send OTP by Email'}</button>
         </form>
       )}
       {setup && (
         <div>
-          <p><b>OTP code {setup.maskedEmail} par bhej diya hai.</b> Email khol kar 6-digit code neeche likhein
-            (code 10 minute me expire ho jata hai):</p>
+          <p><b>An OTP code has been sent to {setup.maskedEmail}.</b> Open your email and enter the 6-digit code below
+            (the code expires in 10 minutes):</p>
           <form onSubmit={enable}>
             <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
               <div><label>Email OTP code</label>
                 <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="e.g. 482913" inputMode="numeric" autoComplete="one-time-code" required autoFocus /></div>
-              <div><label>Password (dobara bhejne ke liye, agar code na mile)</label>
-                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Sirf resend ke liye" autoComplete="current-password" /></div>
+              <div><label>Password (required to resend if the code does not arrive)</label>
+                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Only needed for resend" autoComplete="current-password" /></div>
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
               <button className="btn amber" disabled={busy}>{busy ? 'Please wait…' : 'Turn MFA ON'}</button>
-              <button type="button" className="btn ghost" disabled={busy || !password} onClick={resendSetupOtp}>OTP dobara bhejein</button>
+              <button type="button" className="btn ghost" disabled={busy || !password} onClick={resendSetupOtp}>Resend OTP</button>
               <button type="button" className="btn ghost" onClick={() => { setSetup(null); setCode(''); }}>Cancel setup</button>
             </div>
           </form>
@@ -1482,8 +1482,8 @@ function MfaSettingsCard() {
       )}
       {status && status.enabled && disableForm && (
         <form onSubmit={disable}>
-          <p className="muted">Pehle password likh kar email par OTP mangwayein, phir code likh kar choose karein
-            (recovery code bhi chalega{otpSentTo ? <> — OTP <b>{otpSentTo}</b> par bheja gaya hai</> : ''}):</p>
+          <p className="muted">First enter your password to request an OTP by email, then enter the code and choose an option
+            (a recovery code also works{otpSentTo ? <> — OTP sent to <b>{otpSentTo}</b></> : ''}):</p>
           <div style={{ maxWidth: 420, display: 'grid', gap: 10 }}>
             <div><label>Your current password</label>
               <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="current-password" /></div>
@@ -1491,12 +1491,12 @@ function MfaSettingsCard() {
               <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="6-digit OTP code, or a recovery code" autoComplete="one-time-code" required /></div>
           </div>
           <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
-            <button type="button" className="btn ghost" disabled={busy || !password} onClick={() => sendChangeOtp('disable')}>Email par OTP bhejein</button>
+            <button type="button" className="btn ghost" disabled={busy || !password} onClick={() => sendChangeOtp('disable')}>Send OTP by Email</button>
             <button className="btn red" disabled={busy}>{busy ? 'Please wait…' : 'Turn MFA OFF'}</button>
             <button type="button" className="btn ghost" disabled={busy} onClick={regenerate}>Generate new recovery codes</button>
             <button type="button" className="btn ghost" onClick={() => { setDisableForm(false); setPassword(''); setCode(''); setOtpSentTo(''); }}>Cancel</button>
           </div>
-          <p className="muted">New recovery codes ke liye bhi wahi OTP chalega — pehle “Email par OTP bhejein”, phir code likh kar “Generate new recovery codes”.</p>
+          <p className="muted">The same OTP also works for new recovery codes — first tap “Send OTP by Email”, then enter the code and tap “Generate new recovery codes”.</p>
         </form>
       )}
     </div>

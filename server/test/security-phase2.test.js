@@ -225,7 +225,7 @@ test('password policy: staff 8+ letter+digit at create/change/reset; students ke
     });
     assert.equal(r.status, 400, `weak teacher password "${weak}" refused`);
     assert.match(r.json.error, /at least 8 characters/);
-    assert.match(r.json.error, /kam az kam 8/);
+    assert.match(r.json.error, /at least 8 characters/);
   }
   const created = await req('POST', '/api/teachers', {
     token: admin,

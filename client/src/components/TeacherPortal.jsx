@@ -735,7 +735,7 @@ export function CsvImport({ data, refresh, onDone }) {
           let error = '';
           if (values.phone && isValidPkMobile(values.phone)) values.phone = canonicalPkPhone(values.phone);
           if (missing.length) error = `Missing: ${missing.join(', ')}`;
-          else if (!isValidPkMobile(values.phone)) error = `Invalid phone "${values.phone}" — 03XX-XXXXXXX format me likhein`;
+          else if (!isValidPkMobile(values.phone)) error = `Invalid phone "${values.phone}" — enter it in 03XX-XXXXXXX format`;
           else if (existing.has(values.collegeRoll)) error = `College Roll ${values.collegeRoll} is already registered`;
           else if (seenInFile.has(values.collegeRoll)) error = `College Roll ${values.collegeRoll} is repeated in this file`;
           if (!error) seenInFile.add(values.collegeRoll);
@@ -804,7 +804,7 @@ export function CsvImport({ data, refresh, onDone }) {
   return (
     <div style={{ marginTop: 22, borderTop: '1px solid var(--border)', paddingTop: 14 }}>
       <h3>Import Students from CSV</h3>
-      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). Optional <b>program</b> (e.g. BS-IT, ADP-CS — defaults to {DEFAULT_PROGRAM}), <b>semester</b> (1st–8th — defaults to 7th) and <b>group</b> (class group name, e.g. 1-3) columns are also accepted. Phone <b>03XX-XXXXXXX</b> format me likhein (+92 wala number bhi chalega, khud convert ho jayega). You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
+      <p className="muted">CSV columns: <b>name, collegeRoll, gcRoll, phone, department, session, shift</b> (first row = header). Optional <b>program</b> (e.g. BS-IT, ADP-CS — defaults to {DEFAULT_PROGRAM}), <b>semester</b> (1st–8th — defaults to 7th) and <b>group</b> (class group name, e.g. 1-3) columns are also accepted. Enter phone numbers in <b>03XX-XXXXXXX</b> format (+92 numbers also work and are converted automatically). You will see a preview with duplicate and invalid rows flagged before anything is saved.</p>
       {err && <div className="error">{err}</div>}
       <div className="row" style={{ gap: 8 }}>
         <label className="btn ghost" style={{ textAlign: 'center', margin: 0, display: 'inline-block' }}>
@@ -968,7 +968,7 @@ function StudentEditForm({ student, data, onClose, onSaved, canChangeStatus = tr
         </div>
         <div style={{ marginTop: 10 }}>
           <PhotoPicker
-            label="Student Photo (optional — ID card par lagegi)"
+            label="Student Photo (optional — shown on the ID card)"
             value={photo || (!photoRemoved && existingPhoto ? { preview: existingPhoto } : null)}
             onChange={(v) => { setPhoto(v); setPhotoRemoved(!v && !!existingPhoto); }}
           />
@@ -1158,12 +1158,12 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
     try {
       if (isSuperAdmin) {
         await api.del(`/api/students/${deleting.id}`);
-        setMsg(`Student "${deleting.name}" delete kar diya gaya (galti se register howa tha, attendance history nahi thi).`);
+        setMsg(`Student "${deleting.name}" has been deleted (registered by mistake, no attendance history).`);
       } else {
         const r = await api.post(`/api/students/${deleting.id}/delete-request`, { reason: deleteReason.trim() });
         setMsg(r.alreadyPending
-          ? `Student "${deleting.name}" ki delete request pehle se Super Admin ke paas pending hai.`
-          : `Delete request Super Admin ko bhej di gayi hai — approval ke baad student "${deleting.name}" delete hoga.`);
+          ? `A delete request for student "${deleting.name}" is already pending with the Super Admin.`
+          : `Delete request sent to the Super Admin — student "${deleting.name}" will be deleted after approval.`);
       }
       setDeleting(null); setDeleteReason(''); refresh(); loadDeleteRequests();
     } catch (ex) { setErr(ex.message); setDeleting(null); }
@@ -1173,8 +1173,8 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
     try {
       await api.post(`/api/student-delete-requests/${r.id}/${decision}`, {});
       setMsg(decision === 'approve'
-        ? `Student "${r.studentName}" delete kar diya gaya — request approve ho gayi.`
-        : `Delete request reject kar di — student "${r.studentName}" ka record baqi hai.`);
+        ? `Student "${r.studentName}" has been deleted — the request was approved.`
+        : `Delete request rejected — student "${r.studentName}"'s record remains.`);
       refresh(); loadDeleteRequests();
     } catch (ex) { setErr(ex.message); loadDeleteRequests(); }
   }
@@ -1316,7 +1316,7 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
         </div>
         {kind === 'student' && (
           <div style={{ marginTop: 12 }}>
-            <PhotoPicker value={photo} onChange={setPhoto} label="Student Photo (optional — ID card ke liye)" />
+            <PhotoPicker value={photo} onChange={setPhoto} label="Student Photo (optional — for the ID card)" />
           </div>
         )}
         <button className="btn amber" style={{ marginTop: 14 }}>Register {kind}</button>
@@ -1348,12 +1348,12 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
           <b>Student Delete Requests — Approval Chahiye ({deleteRequests.filter((r) => r.status === 'Pending').length})</b>
           {deleteRequests.filter((r) => r.status === 'Pending').map((r) => (
             <div key={r.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 }}>
-              <span><b>{r.studentName}</b> (College Roll {r.collegeRoll}) — {r.requestedByName} ne manga{r.reason ? `: "${r.reason}"` : ''}</span>
+              <span><b>{r.studentName}</b> (College Roll {r.collegeRoll}) — requested by {r.requestedByName}{r.reason ? `: "${r.reason}"` : ''}</span>
               <button type="button" className="btn small red" onClick={() => decideDeleteRequest(r, 'approve')}>Approve — Delete</button>
               <button type="button" className="btn small ghost" onClick={() => decideDeleteRequest(r, 'reject')}>Reject</button>
             </div>
           ))}
-          <p className="muted" style={{ margin: '6px 0 0' }}>Attendance history wale student ka delete approve nahi hoga — us ke liye Deactivate istemal karein.</p>
+          <p className="muted" style={{ margin: '6px 0 0' }}>Deletion of a student with attendance history will not be approved — use Deactivate instead.</p>
         </div>
       )}
       <h3 style={{ marginTop: 22 }}>Registered Students — {shownStudents.length}</h3>
@@ -1408,11 +1408,11 @@ export function Register({ data, refresh, role = 'teacher', preset = null, teach
             <h3>{isSuperAdmin ? 'Student Delete Karein?' : 'Delete Approval Mangein?'}</h3>
             <p><b>{deleting.name}</b> (College Roll {deleting.collegeRoll})</p>
             <p className="muted">{isSuperAdmin
-              ? 'Ye sirf galti se register hue student ke liye hai. Agar is ki attendance history hai to delete nahi hoga — phir Deactivate karein.'
-              : 'Delete ki request Super Admin ko jayegi. Approval ke baad hi student delete hoga, aur attendance history wala student delete nahi hoga.'}</p>
+              ? 'This is only for a student registered by mistake. If the student has attendance history, deletion is blocked — use Deactivate instead.'
+              : 'The delete request will go to the Super Admin. The student is deleted only after approval, and a student with attendance history cannot be deleted.'}</p>
             {!isSuperAdmin && (
               <div><label>Wajah (optional)</label>
-                <input value={deleteReason} onChange={(e) => setDeleteReason(e.target.value)} placeholder="e.g. galti se do dafa register ho gaya" /></div>
+                <input value={deleteReason} onChange={(e) => setDeleteReason(e.target.value)} placeholder="e.g. Registered twice by mistake" /></div>
             )}
             <div className="row" style={{ marginTop: 14 }}>
               <button type="button" className="btn red" onClick={confirmDelete}>{isSuperAdmin ? 'Haan, Delete Kar Dein' : 'Request Bhejein'}</button>
@@ -1549,7 +1549,7 @@ export function QrCards({ data, refresh, teacher = null }) {
     /* Phase 7 (G-20): the reissue reason is collected and stored with
        the audit entry, instead of an auto-generated text. Cancel on
        the prompt aborts the reissue. */
-    const reason = window.prompt(`Reissue the QR ID card for "${s.name}" (College Roll ${s.collegeRoll})?\n\nUse this when the student's card is lost or damaged. The new card has the same QR (College Roll No. only) and the reissue is recorded.\n\nReason (optional):`, '');
+    const reason = window.prompt(`Reissue the QR ID card for "${s.name}" (College Roll ${s.collegeRoll})?\n\nUse this when the student's card is lost or damaged. The new card gets a new QR code — the old card and any shared screenshots will stop scanning.\n\nReason (optional):`, '');
     if (reason === null) return;
     setMsg(''); setErr('');
     try {
@@ -1599,7 +1599,7 @@ export function QrCards({ data, refresh, teacher = null }) {
             <option value="">All</option>{academicLists(data).shifts.map((s) => <option key={s} value={s}>{s}</option>)}
           </select></div>
       </div>
-      <p className="muted" style={{ marginTop: 8 }}>Printing is the student's own action — each student prints his own card from the Student Portal. Every QR code contains only the student's College Roll No. The card version and issuance ID printed on the card are outside the QR. A Lost or Deactivated card is refused when scanned; reissuing creates a new version and marks the previous one Reissued in the history. Note: an old printed copy carries the same QR (College Roll No. only), so it cannot be told apart from the new card at scan level — if a lost card may be misused, keep the card Deactivated instead of reissuing, or mark it Lost again if it resurfaces.</p>
+      <p className="muted" style={{ marginTop: 8 }}>Printing is the student's own action — each student prints his own card from the Student Portal. Each QR code carries the College Roll No. with a secret card code. A Lost or Deactivated card is refused when scanned; reissuing creates a new version with a new secret code, so the old card and any shared screenshots stop working. Old cards printed before this update must be reprinted from the Student Portal.</p>
       {msg && <div className="success">{msg}</div>}
       {err && <div className="error">{err}</div>}
       <div className="cards-grid" style={{ marginTop: 14 }}>
@@ -1722,8 +1722,8 @@ export function Scanner({ data, teacher }) {
     loadRoster();
   }
 
-  /* The QR contains ONLY the College Roll No. The server resolves it:
-     unknown roll → rejection, deactivated student → rejection, second
+  /* Versioned QR: the server validates roll + card version + secret
+     token. Old/tampered/Lost/Deactivated cards are rejected; a second
      scan in the same lecture → "Already marked present". */
   async function handleScanText(text) {
     const roll = String(text || '').trim();
@@ -1852,7 +1852,7 @@ export function Scanner({ data, teacher }) {
           )}
           <div className="row" style={{ marginTop: 12 }}>
             {!camOn
-              ? <button className="btn amber" disabled={!markingOpen} onClick={startCamera}>📷 Camera se Scan Karein</button>
+              ? <button className="btn amber" disabled={!markingOpen} onClick={startCamera}>📷 Scan with Camera</button>
               : <button className="btn red" onClick={stopCamera}>Stop Camera</button>}
             <label className="btn ghost" style={{ textAlign: 'center', margin: 0, ...(markingOpen ? {} : { opacity: 0.5, pointerEvents: 'none' }) }}>
               🖼 Photo Scan<input type="file" accept="image/*" capture="environment" style={{ display: 'none' }} onChange={photoScan} />
@@ -2023,7 +2023,7 @@ export function Leaves({ approverName = '', isAdmin = false, data = null }) {
                     <button className="btn small green" onClick={() => decide(l.id, 'Approved')}>Approve</button>
                     <button className="btn small red" onClick={() => decide(l.id, 'Rejected')}>Reject</button>
                   </>)}
-                  {/* "WhatsApp par bhejein": decided → decision text,
+                  {/* "Send on WhatsApp": decided → decision text,
                       pending → plain contact text; opens the logged-in
                       staff member's own WhatsApp. Phone from the
                       student record, else the leave contact number. */}
@@ -2140,7 +2140,7 @@ export function ChangePassword({ onChanged = null, staff = true }) {
     e.preventDefault();
     setMsg(''); setErr('');
     if (staff && (next.length < 8 || !/[A-Za-z]/.test(next) || !/\d/.test(next))) {
-      setErr('Staff password must be at least 8 characters long and include at least one letter and one number (e.g. College2026). / Staff password kam az kam 8 characters ka ho, aur us me ek letter aur ek number lazmi ho.');
+      setErr('Staff password must be at least 8 characters long and include at least one letter and one number (e.g. College2026).');
       return;
     }
     if (!staff && next.length < 6) { setErr('New password must be at least 6 characters long.'); return; }
@@ -2377,11 +2377,11 @@ export function MyClasses({ teacher, data }) {
   return (
     <div className="card">
       <h3>My Classes <HelpButton guide="myClasses" /></h3>
-      <p className="muted">Har woh class jo aap parhate hain — exact scope, subjects aur students ki tadaad ke saath.</p>
+      <p className="muted">Every class you teach — with its exact scope, subjects and student count.</p>
       {err && <div className="error">{err}</div>}
       {teaching === null && <p className="muted">Loading…</p>}
       {teaching !== null && list.length === 0 && (
-        <p className="muted">Abhi koi class assign nahi hai — Admin/HOD Teaching Assignments se assign karega to yahan nazar aayegi.</p>
+        <p className="muted">No class is assigned yet — it will appear here once the Admin/HOD assigns one in Teaching Assignments.</p>
       )}
       {list.map((c, i) => (
         <div key={i} style={{ borderTop: i ? '1px dashed var(--line, #dde3ec)' : 'none', padding: '10px 0' }}>

@@ -12,11 +12,11 @@ import { api } from '../api.js';
 export function compressPhoto(file) {
   return new Promise((resolve, reject) => {
     if (!['image/jpeg', 'image/png'].includes(file.type)) {
-      reject(new Error('Sirf JPG ya PNG photo chalegi — please choose a JPG/PNG image.'));
+      reject(new Error('Only JPG or PNG photos are supported — please choose a JPG/PNG image.'));
       return;
     }
     if (file.size > 8 * 1024 * 1024) {
-      reject(new Error('Photo 8 MB se bari hai — please choose a smaller photo.'));
+      reject(new Error('The photo is larger than 8 MB — please choose a smaller photo.'));
       return;
     }
     const url = URL.createObjectURL(file);
@@ -38,7 +38,7 @@ export function compressPhoto(file) {
         preview: dataUrl,
       });
     };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Photo parhi nahi gayi — please try another JPG/PNG.')); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('The photo could not be read — please try another JPG/PNG.')); };
     img.src = url;
   });
 }
@@ -126,7 +126,7 @@ function PhotoCropper({ file, onDone, onCancel }) {
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(10,20,40,0.6)', zIndex: 1100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
       <div className="card" style={{ maxWidth: 360, width: '100%', textAlign: 'center' }}>
         <h3 style={{ marginTop: 0 }}>Photo Crop Karen (ID Card Size)</h3>
-        <p className="muted" style={{ margin: '0 0 10px' }}>Photo auto card size me crop ho gayi hai — drag ya zoom karke apni marzi se adjust karein.</p>
+        <p className="muted" style={{ margin: '0 0 10px' }}>The photo has been auto-cropped to ID card size — drag or zoom to adjust it as you like.</p>
         <div
           data-testid="photo-crop-frame"
           onPointerDown={onPointerDown}
@@ -172,8 +172,8 @@ export function PhotoPicker({ value, onChange, label = 'Student Photo (optional)
     e.target.value = '';
     if (!file) return;
     setErr('');
-    if (!['image/jpeg', 'image/png'].includes(file.type)) { setErr('Sirf JPG ya PNG photo chalegi — please choose a JPG/PNG image.'); return; }
-    if (file.size > 8 * 1024 * 1024) { setErr('Photo 8 MB se bari hai — please choose a smaller photo.'); return; }
+    if (!['image/jpeg', 'image/png'].includes(file.type)) { setErr('Only JPG or PNG photos are supported — please choose a JPG/PNG image.'); return; }
+    if (file.size > 8 * 1024 * 1024) { setErr('The photo is larger than 8 MB — please choose a smaller photo.'); return; }
     setCropFile(file);
   }
   return (
@@ -193,13 +193,13 @@ export function PhotoPicker({ value, onChange, label = 'Student Photo (optional)
         <div>
           <input ref={inputRef} type="file" accept="image/jpeg,image/png" style={{ display: 'none' }} onChange={pick} />
           <button type="button" className="btn small" onClick={() => inputRef.current && inputRef.current.click()}>
-            {value ? 'Photo Badlein (Browse)' : 'Photo Browse Karen'}
+            {value ? 'Change Photo (Browse)' : 'Browse Photo'}
           </button>
           {value && (
             <button type="button" className="btn small ghost" style={{ marginLeft: 6 }} onClick={() => onChange(null)}>Remove</button>
           )}
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-            JPG/PNG — browse karein, photo ID card size me auto crop hogi, zoom/drag se adjust kar sakte hain. Optional hai — photo na ho to student apne portal se khud upload kar sakta hai.
+            JPG/PNG — browse for a photo; it will be auto-cropped to ID card size and you can adjust it with zoom/drag. Optional — if there is no photo now, the student can upload one later from their own portal.
           </div>
           {err && <div className="error" style={{ marginTop: 4 }}>{err}</div>}
         </div>

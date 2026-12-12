@@ -236,9 +236,9 @@ export default function Login({ onLogin, notice }) {
               <>
                 <label>Email OTP Code (MFA)</label>
                 <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="6-digit OTP code, or a recovery code" inputMode="numeric" autoComplete="one-time-code" required autoFocus />
-                <p className="muted">OTP aap ki email{mfaMaskedEmail ? <> (<b>{mfaMaskedEmail}</b>)</> : ''} par bheja gaya hai — wo 6-digit code likhein. Code 10 minute me expire ho jata hai. Email na mile to recovery code bhi chalega.</p>
+                <p className="muted">An OTP has been sent to your email{mfaMaskedEmail ? <> (<b>{mfaMaskedEmail}</b>)</> : ''} — enter the 6-digit code. The code expires in 10 minutes. If the email does not arrive, a recovery code also works.</p>
                 <button type="button" className="btn ghost sm" onClick={resendMfaOtp} disabled={mfaResendBusy}>
-                  {mfaResendBusy ? 'Bhej raha hai…' : 'OTP dobara bhejein (Resend)'}
+                  {mfaResendBusy ? 'Sending…' : 'Resend OTP'}
                 </button>
               </>
             )}
@@ -278,8 +278,8 @@ export default function Login({ onLogin, notice }) {
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12"/><path d="m6.5 10.5 5.5 5.5 5.5-5.5"/><path d="M4 20h16"/></svg>
           </span>
           <span className="login-download-text">
-            <span className="login-download-main">RollSync App Download karen</span>
-            <span className="login-download-sub">Desktop + Mobile · Bilkul free</span>
+            <span className="login-download-main">Download RollSync App</span>
+            <span className="login-download-sub">Desktop + Mobile · Completely free</span>
           </span>
         </a>
 

@@ -42,7 +42,7 @@ function verifyPassword(plain, stored) {
    STUDENT accounts: unchanged — at least 6 characters.
    Messages are bilingual (English + Roman Urdu) so every staff
    member understands exactly what to fix. */
-const STAFF_PASSWORD_ERROR = 'Staff password must be at least 8 characters long and include at least one letter and one number (e.g. College2026). / Staff password kam az kam 8 characters ka ho, aur us me ek letter aur ek number lazmi ho (masalan College2026).';
+const STAFF_PASSWORD_ERROR = 'Staff password must be at least 8 characters long and include at least one letter and one number (e.g. College2026).';
 const STUDENT_PASSWORD_ERROR = 'Password must be at least 6 characters long.';
 
 function staffPasswordError(plain) {

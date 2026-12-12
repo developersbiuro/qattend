@@ -49,7 +49,7 @@ export function TeacherAttendanceSection() {
     const payload = Object.entries(marks)
       .filter(([, v]) => v.status)
       .map(([teacherId, v]) => ({ teacherId, status: v.status, remarks: v.remarks || '' }));
-    if (!payload.length) { setErr('Pehle kisi teacher ko Present/Absent/Late/Leave mark karen.'); return; }
+    if (!payload.length) { setErr('Mark at least one teacher Present/Absent/Late/Leave first.'); return; }
     setErr(''); setMsg(''); setBusy(true);
     try {
       const r = await api.post('/api/teacher-attendance', { date, marks: payload, reason });
@@ -70,7 +70,7 @@ export function TeacherAttendanceSection() {
   return (
     <div className="card">
       <h3>Teacher Attendance <HelpButton guide="teacherAttendance" /></h3>
-      <p className="muted">HOD/Super Admin har teacher ki rozana attendance lagata hai — Present, Absent, Late ya Leave. Ek hi Save me saari ho jati hai. Purani date ki attendance badalne par wajah (reason) lazmi hai, aur har change audit log me likha jata hai.</p>
+      <p className="muted">The HOD/Super Admin marks every teacher's daily attendance — Present, Absent, Late or Leave. Everything is saved in one Save. Changing attendance for a past date requires a reason, and every change is written to the audit log.</p>
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok">{msg}</div>}
       <div className="row" style={{ alignItems: 'end' }}>
@@ -86,8 +86,8 @@ export function TeacherAttendanceSection() {
       </div>
       {isPast && (
         <div style={{ marginTop: 8 }}>
-          <label>Reason (purani date ki change ke liye lazmi)</label>
-          <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Register me ghalti thi, HOD ne confirm kiya" />
+          <label>Reason (required for past-date changes)</label>
+          <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="e.g. Register mistake, confirmed by the HOD" />
         </div>
       )}
       {rows === null ? <p className="muted">Loading…</p> : (
@@ -116,7 +116,7 @@ export function TeacherAttendanceSection() {
               ))}
             </tbody>
           </table>
-          {rows.length === 0 && <p className="muted">Koi active teacher nahi hai.</p>}
+          {rows.length === 0 && <p className="muted">There are no active teachers.</p>}
         </div>
       )}
 
@@ -163,7 +163,7 @@ export function MyTeacherAttendance() {
   return (
     <div className="card">
       <h3>My Attendance <HelpButton guide="myTeacherAttendance" /></h3>
-      <p className="muted">Aap ki apni teacher attendance — HOD/Super Admin lagata hai. Sirf aap ko dikhti hai.</p>
+      <p className="muted">Your own teacher attendance — marked by the HOD/Super Admin. Only you can see it.</p>
       {err && <div className="error">{err}</div>}
       <div className="row" style={{ alignItems: 'end' }}>
         <div style={{ maxWidth: 220 }}><label>Month</label>
@@ -190,7 +190,7 @@ export function MyTeacherAttendance() {
                 ))}
               </tbody>
             </table>
-            {data.records.length === 0 && <p className="muted">Is month me abhi koi attendance nahi lagi.</p>}
+            {data.records.length === 0 && <p className="muted">No attendance has been marked this month yet.</p>}
           </div>
         </>
       )}

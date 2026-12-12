@@ -338,11 +338,12 @@ export function fixSemesterFor(programme, semester) {
   return i >= 0 && i + 1 > max ? SEMESTER_VALUES[max - 1] : semester;
 }
 
-/* QR RULE: the QR code contains the student's College Roll No. ONLY —
-   a plain string like "232838". No name, no GC roll, no phone, no other
-   personal data. The server resolves the roll number when it is scanned. */
+/* QR RULE (owner approved 2026-12-12): versioned QR payload
+   RS1.<CollegeRoll>.<cardVersion>.<secretToken>, issued by the server
+   (s.qrPayload). No name, GC roll or phone. Reissue rotates the
+   token, so old cards/screenshots stop scanning. */
 export function qrTextForStudent(s) {
-  return String(s.collegeRoll || '');
+  return String(s.qrPayload || '');
 }
 
 export function downloadCsv(filename, rows) {

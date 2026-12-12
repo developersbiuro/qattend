@@ -87,7 +87,7 @@ test('client registers SW + install prompt without touching auth', () => {
   const banner = fs.readFileSync(path.join(root, 'client', 'src', 'components', 'InstallPrompt.jsx'), 'utf8');
   assert.ok(banner.includes('Add to Home Screen'), 'iOS instructions present');
   assert.ok(banner.includes('display-mode: standalone'), 'hidden once installed');
-  assert.ok(banner.includes('Internet nahi hai'), 'honest offline message');
+  assert.ok(banner.includes('No internet connection'), 'honest offline message');
   assert.ok(!banner.includes('/api/'), 'banner never calls the API');
 });
 

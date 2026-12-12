@@ -139,16 +139,16 @@ export function TimetableBuilder({ data }) {
           if (r.warning) warnings.push(r.warning);
           created += 1;
         }
-        setMsg(`${created} entr${created === 1 ? 'y' : 'ies'} saved as ${asDraft ? 'DRAFT — students/teachers ko abhi nahi dikhega, Publish karne par live hoga' : 'published — lectures ban gaye hain'}.${warnings.length ? ` Note: ${warnings[0]}` : ''}`);
+        setMsg(`${created} entr${created === 1 ? 'y' : 'ies'} saved as ${asDraft ? 'DRAFT — hidden from students/teachers until published' : 'published — lectures have been created'}.${warnings.length ? ` Note: ${warnings[0]}` : ''}`);
       } else {
         const body = { ...form, day: form.days[0] }; delete body.days; delete body.status;
         const r = await api.put(`/api/timetable/${editing}`, body);
         if (!asDraft && r.entry.status === 'draft') {
           const p = await api.post('/api/timetable/publish', { ids: [editing] });
-          setMsg(`Entry published (${p.publication.id}) — lectures ban gaye, teacher ko notification chali gayi.`);
+          setMsg(`Entry published (${p.publication.id}) — lectures created and the teacher has been notified.`);
         } else {
           setMsg(r.entry.status === 'published'
-            ? `Entry saved — revision ${r.entry.revision} live hai, purani revision history me mehfooz hai.`
+            ? `Entry saved — revision ${r.entry.revision} is live; the previous revision is kept in history.`
             : 'Draft saved.');
         }
         if (r.warning) setMsg((m) => `${m} Note: ${r.warning}`);
@@ -159,11 +159,11 @@ export function TimetableBuilder({ data }) {
   }
 
   async function publishAll() {
-    if (!window.confirm(`Publish ${drafts.length} draft entr${drafts.length === 1 ? 'y' : 'ies'}?\n\nLectures ban jayenge, teachers ko notification jayegi, students ko timetable dikhne lagega.`)) return;
+    if (!window.confirm(`Publish ${drafts.length} draft entr${drafts.length === 1 ? 'y' : 'ies'}?\n\nLectures will be created, teachers will be notified, and students will see the timetable.`)) return;
     setErr(''); setMsg(''); setBusy(true);
     try {
       const r = await api.post('/api/timetable/publish', {});
-      setMsg(`Timetable published (${r.publication.id}): ${r.published} entries live, ${r.generation.created} lectures created. Teachers ko notification chali gayi.`);
+      setMsg(`Timetable published (${r.publication.id}): ${r.published} entries live, ${r.generation.created} lectures created. Teachers have been notified.`);
       await load();
     } catch (ex) { setErr(ex.message); } finally { setBusy(false); }
   }
@@ -171,7 +171,7 @@ export function TimetableBuilder({ data }) {
   async function act(e, action) {
     setErr(''); setMsg(''); setBusy(true);
     try {
-      if (action === 'deactivate' && !window.confirm(`Remove this entry?\n\n${subjectLabel(e)} — ${e.day} ${e.startTime}–${e.endTime}\nFuture Scheduled lectures jo hue nahi hain woh hat jayenge. Ho chuke lectures kabhi nahi badalte.`)) { setBusy(false); return; }
+      if (action === 'deactivate' && !window.confirm(`Remove this entry?\n\n${subjectLabel(e)} — ${e.day} ${e.startTime}–${e.endTime}\nFuture Scheduled lectures that have not taken place will be removed. Lectures already held never change.`)) { setBusy(false); return; }
       await api.post(`/api/timetable/${e.id}/${action}`, {});
       setMsg(`Entry ${action === 'deactivate' ? 'removed (deactivated)' : 'reactivated'}.`);
       setEditing(null); setForm(null);
@@ -185,7 +185,7 @@ export function TimetableBuilder({ data }) {
   return (
     <div className="card">
       <h3>Timetable Builder <HelpButton guide="timetable" /></h3>
-      <p className="muted">Kagaz wali date sheet jaisi grid — periods columns me, classes rows me. Khaali khane par click karen to entry add hogi, bhare khane par click karen to edit. Pehle <b>Draft</b> save karen, phir <b>Publish</b> — publish par lectures bante hain aur teachers ko notification jati hai. Morning 6 lectures, Evening 3; Friday timings khud lagti hain.</p>
+      <p className="muted">A grid like the paper date sheet — periods in columns, classes in rows. Click an empty cell to add an entry, a filled cell to edit. Save as <b>Draft</b> first, then <b>Publish</b> — publishing creates lectures and notifies teachers. Morning has 6 lectures, Evening 3; Friday timings apply automatically.</p>
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok">{msg}</div>}
 
@@ -220,7 +220,7 @@ export function TimetableBuilder({ data }) {
 
       {drafts.length > 0 && (
         <div className="ok" style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span><b>{drafts.length} draft entr{drafts.length === 1 ? 'y' : 'ies'}</b> publish hona baqi hai — drafts students/teachers ko nahi dikhte.</span>
+          <span><b>{drafts.length} draft entr{drafts.length === 1 ? 'y' : 'ies'}</b> still to publish — drafts are hidden from students/teachers.</span>
           <button className="primary" disabled={busy} onClick={publishAll}>Publish Timetable</button>
         </div>
       )}
@@ -275,14 +275,14 @@ export function TimetableBuilder({ data }) {
         </table>
       </div>
       {rows.length === 0 && (
-        <p className="muted">Abhi koi timetable entry nahi hai. Upar class select karen (Department, Programme, Session, Semester) to us class ki row aa jayegi — phir khaali khane par click kar ke pehli entry add karen. Ya "+ Add Entry" dabayen.</p>
+        <p className="muted">There are no timetable entries yet. Select a class above (Department, Programme, Session, Semester) to show its row — then click an empty cell to add the first entry, or tap "+ Add Entry".</p>
       )}
       {offGrid.length > 0 && (
-        <p className="muted" style={{ fontSize: 12.5 }}>{offGrid.length} entr{offGrid.length === 1 ? 'y' : 'ies'} custom time par hai (period grid se bahar): {offGrid.map((e) => `${subjectLabel(e)} ${e.day} ${e.startTime}`).join('; ')}</p>
+        <p className="muted" style={{ fontSize: 12.5 }}>{offGrid.length} entr{offGrid.length === 1 ? 'y' : 'ies'} at a custom time (outside the period grid): {offGrid.map((e) => `${subjectLabel(e)} ${e.day} ${e.startTime}`).join('; ')}</p>
       )}
       <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontWeight: 400, marginTop: 8, whiteSpace: 'nowrap', width: 'auto' }}>
         <input type="checkbox" checked={showInactive} onChange={(e) => setShowInactive(e.target.checked)} />
-        Removed (inactive) entries bhi dikhayen
+        Also show removed (inactive) entries
       </label>
 
       {editing !== null && form && (
@@ -319,7 +319,7 @@ export function TimetableBuilder({ data }) {
                   <option key={o.id} value={o.id}>{o.subjectCode && o.subjectCode !== o.subjectName ? `${o.subjectCode} — ${o.subjectName}` : o.subjectName}</option>
                 ))}
               </select>
-              <span className="muted" style={{ fontSize: 12 }}>Offering link ho to teacher ki assignment verify hoti hai.</span></div>
+              <span className="muted" style={{ fontSize: 12 }}>When an offering is linked, the teacher assignment is verified.</span></div>
             <div><label>Subject</label>
               <select value={form.subject} onChange={(e) => set({ subject: e.target.value })}>
                 <option value="">Select subject…</option>
@@ -354,7 +354,7 @@ export function TimetableBuilder({ data }) {
                     </label>
                   ))}
                 </div>
-                <span className="muted" style={{ fontSize: 12.5 }}>Evening: Mon–Wed ek set of subjects, Thu–Sat agla set. Friday timings khud lagti hain.</span>
+                <span className="muted" style={{ fontSize: 12.5 }}>Evening: one set of subjects Mon–Wed, the next set Thu–Sat. Friday timings apply automatically.</span>
               </div>
             ) : (
               <div><label>Day</label>
@@ -424,10 +424,10 @@ export function MyTimetable({ role }) {
     <div className="card">
       <h3>My Timetable <HelpButton guide="myTimetable" /></h3>
       <p className="muted">{role === 'teacher'
-        ? 'Aap ke published lectures, din ke hisaab se period order me. Draft timetable yahan nahi dikhta.'
-        : 'Aap ki class ka published timetable, din ke hisaab se. Sirf published timetable dikhta hai.'}</p>
+        ? 'Your published lectures, in period order by day. Draft timetables are not shown here.'
+        : 'The published timetable for your class, by day. Only the published timetable is shown.'}</p>
       {err && <div className="error">{err}</div>}
-      {byDay.length === 0 && !err && <p className="muted">Abhi koi published timetable nahi hai. Admin/HOD publish karega to yahan nazar ayega.</p>}
+      {byDay.length === 0 && !err && <p className="muted">There is no published timetable yet. It will appear here once the Admin/HOD publishes one.</p>}
       {byDay.map(([day, list]) => (
         <div key={day} style={{ marginTop: 14 }}>
           <b>{day}</b>

@@ -40,6 +40,6 @@ function formatPkPhone(raw) {
   return canonicalPkPhone(v) || v;
 }
 
-const PHONE_ERROR = 'Phone number theek nahi hai — 03XX-XXXXXXX format me likhein (11 digits, e.g. 0303-6253428).';
+const PHONE_ERROR = 'Invalid phone number — enter it in 03XX-XXXXXXX format (11 digits, e.g. 0303-6253428).';
 
 module.exports = { normalizePkMobile, isValidPkMobile, canonicalPkPhone, formatPkPhone, PHONE_ERROR };

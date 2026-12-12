@@ -1,26 +1,26 @@
 import React from 'react';
 import { waMeLink } from '../whatsapp.js';
 
-/* "WhatsApp par bhejein" button (owner decision 2026-12-11).
+/* "Send on WhatsApp" button (owner decision 2026-12-11).
    Opens the LOGGED-IN staff member's own WhatsApp (app or web) with
    the message prefilled — they press Send, so it goes from their own
    number. Official wa.me click-to-chat only; no automation.
    Staff surfaces only — never rendered in the student portal.
    Disabled (with tooltip) when the student has no valid phone. */
-export default function WhatsAppButton({ phone, message, label = 'WhatsApp par bhejein', small = true }) {
+export default function WhatsAppButton({ phone, message, label = 'Send on WhatsApp', small = true }) {
   const href = waMeLink(phone, message);
   const cls = `btn whatsapp${small ? ' small' : ''} no-print`;
   if (!href) {
     return (
       <button type="button" className={cls} disabled
-        title="Student ka valid phone number record me nahi hai — pehle Register me number theek karein">
+        title="No valid phone number on this student record — fix the number in the Register first">
         <WhatsAppIcon /> {label}
       </button>
     );
   }
   return (
     <a className={cls} href={href} target="_blank" rel="noopener noreferrer"
-      title="Aap ka apna WhatsApp khulega, message pehle se likha hoga — bas Send dabayen">
+      title="Your own WhatsApp will open with the message prefilled — just tap Send">
       <WhatsAppIcon /> {label}
     </a>
   );

@@ -74,7 +74,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
     if (preset?.convertScope) {
       const c = preset.convertScope;
       setCls({ department: c.department || '', programme: '', session: c.session || '', semester: '', shift: c.shift || '', groupId: '' });
-      setMsg(`Legacy scope convert kar rahe hain: ${c.department} · ${c.session} · ${c.shift}. Programme, Semester, Group aur Subject select kar ke Assign karen — legacy access waisa hi chalta rahega.`);
+      setMsg(`Converting legacy scope: ${c.department} · ${c.session} · ${c.shift}. Select Programme, Semester, Group and Subject, then Assign — legacy access keeps working as before.`);
     }
   }, [preset?.offeringId, offerings.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -166,7 +166,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
 
   async function saveSchedule(workloadOverride = false) {
     const rows = scheduleRows();
-    if (!rows) { setErr('Period select karen — period list class ki Shift se aati hai (Morning 1-6, Evening 7-9).'); return; }
+    if (!rows) { setErr('Select a period — the period list comes from the class Shift (Morning 1-6, Evening 7-9).'); return; }
     setBusy(true); setErr(''); setMsg('');
     try {
       const r = await api.post('/api/assign-and-schedule', {
@@ -177,7 +177,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
         effectiveFrom: sched.effectiveFrom, effectiveTo: sched.effectiveTo,
         status: sched.status,
       });
-      setMsg(`Ho gaya — ${r.assignment.teacherName} ko ${r.assignment.subjectLabel} assign ${r.assignmentCreated ? 'kar diya' : '(pehle se assigned tha)'} aur ${r.entries.length} timetable entr${r.entries.length === 1 ? 'y' : 'ies'} ${sched.status === 'published' ? 'publish' : 'draft'} save ho gayin (${r.entries.map((e) => `${e.day} ${e.startTime}`).join(', ')}).${sched.status === 'draft' ? ' Publish karne ke liye Timetable Builder kholen.' : ''}`);
+      setMsg(`Done — ${r.assignment.subjectLabel} ${r.assignmentCreated ? 'assigned to' : 'was already assigned to'} ${r.assignment.teacherName}, and ${r.entries.length} timetable entr${r.entries.length === 1 ? 'y' : 'ies'} saved as ${sched.status === 'published' ? 'published' : 'draft'} (${r.entries.map((e) => `${e.day} ${e.startTime}`).join(', ')}).${sched.status === 'draft' ? ' Open the Timetable Builder to publish.' : ''}`);
       await load();
     } catch (ex) {
       if (ex.code === 'WORKLOAD_WARNING' || /Workload warning/.test(ex.message || '')) {
@@ -313,7 +313,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
             <div style={{ marginTop: 14, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <b>Mode:</b>
               <button type="button" className={`btn small ${mode === 'assign' ? '' : 'ghost'}`} onClick={() => setMode('assign')}>Sirf Assign</button>
-              <button type="button" className={`btn small ${mode === 'schedule' ? '' : 'ghost'}`} onClick={() => setMode('schedule')}>Assign &amp; Schedule (timetable bhi)</button>
+              <button type="button" className={`btn small ${mode === 'schedule' ? '' : 'ghost'}`} onClick={() => setMode('schedule')}>Assign &amp; Schedule (with timetable)</button>
             </div>
           )}
           {!editingId && mode === 'schedule' && (
@@ -322,7 +322,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
                 <div>
                   <label>Days</label>
                   <select value={sched.dayBlock} onChange={(e) => setSched({ ...sched, dayBlock: e.target.value })}>
-                    <option value="Mon-Wed">Mon–Wed (pehle 3 din)</option>
+                    <option value="Mon-Wed">Mon–Wed (first 3 days)</option>
                     <option value="Thu-Sat">Thu–Sat (agle 3 din)</option>
                     <option value="Mon-Fri">Mon–Fri</option>
                     <option value="single">Ek din…</option>
@@ -345,7 +345,7 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
                     ))}
                   </select>
                   {cls.shift && periodOptions.length === 0 && (
-                    <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>Is shift ka period template nahi hai — Academic Setup me banayen.</div>
+                    <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>This shift has no period template — create one in Academic Setup.</div>
                   )}
                 </div>
                 <div>
@@ -376,14 +376,14 @@ export function TeachingAssignmentsSection({ data, preset = null }) {
                 <div>
                   <label>Timetable Status</label>
                   <select value={sched.status} onChange={(e) => setSched({ ...sched, status: e.target.value })}>
-                    <option value="draft">Draft (students ko nahi dikhega)</option>
+                    <option value="draft">Draft (hidden from students)</option>
                     <option value="published">Published (lectures ban jayenge)</option>
                   </select>
                 </div>
               </div>
               <p className="muted" style={{ fontSize: 13 }}>
-                Friday wale din Friday timings khud lag jayengi. Teacher/class/room double-book ho to
-                kuch bhi save nahi hoga — wajah screen par aa jayegi.
+                Friday timings apply automatically on Fridays. If a teacher/class/room is double-booked,
+                nothing will be saved — the reason will be shown on screen.
               </p>
             </div>
           )}

@@ -26,10 +26,10 @@ export const GUIDES = {
       'Save karen. College Roll duplicate hoga to system rok dega.',
       'Bohat saare students hon to CSV Import use karen — pehle preview dikhega, phir confirm karen.',
       'Student ne document (medical certificate waghera) attach kiya ho to application par 📎 file ka button ayega — dabane se document khulega. Sirf Admin/HOD aur assigned teacher dekh sakte hain, har access audit log me likha jata hai.',
-      'WhatsApp par bhejein button dabayen — aap ka apna WhatsApp khulega, message pehle se likha hoga. Bas Send dabayen, message aap ke apne number se jayega. Bhejne se pehle message badal bhi sakte hain.',
+      'Send on WhatsApp button dabayen — aap ka apna WhatsApp khulega, message pehle se likha hoga. Bas Send dabayen, message aap ke apne number se jayega. Bhejne se pehle message badal bhi sakte hain.',
       'Subject ke liye Subjects tab me name + code + department den; "+ Add new subject" dusri screens se bhi milta hai.',
     ],
-    notes: ['Student delete nahi hota — sirf Deactivate hota hai, history mehfooz rehti hai.', 'QR card College Roll se banta hai, is liye roll ghalat na likhen.'],
+    notes: ['Student delete nahi hota — sirf Deactivate hota hai, history mehfooz rehti hai.', 'QR card College Roll se banta hai, is liye roll ghalat na likhen. Card reissue ho to purana card/screenshot scan nahi hoga.'],
   },
   teachers: {
     title: 'Faculty Management Guide',
@@ -149,9 +149,9 @@ export const GUIDES = {
     about: 'QR scan ya list se attendance mark karen. Sirf Open lecture me marking hoti hai.',
     steps: [
       'Pehle My Lectures se aaj ka lecture Open karen (ya yahan class select kar ke lecture shuru karen).',
-      'Student ka ID card QR scan karen — QR me sirf College Roll hota hai.',
+      'Student ka ID card QR scan karen — QR me College Roll ke sath secret card code hota hai, purana card scan nahi hota.',
       'Camera na chale to list me student ke samne Present / Absent / Late dabayen.',
-      'WhatsApp par bhejein button dabayen — aap ka apna WhatsApp khulega, message pehle se likha hoga. Bas Send dabayen, message aap ke apne number se jayega. Bhejne se pehle message badal bhi sakte hain.',
+      'Send on WhatsApp button dabayen — aap ka apna WhatsApp khulega, message pehle se likha hoga. Bas Send dabayen, message aap ke apne number se jayega. Bhejne se pehle message badal bhi sakte hain.',
       'Ghalti ho jaye to dobara sahi status mark karen; correction audit log me likhi jati hai.',
       'Sab mark ho jayen to lecture Close kar den.',
     ],
@@ -165,7 +165,7 @@ export const GUIDES = {
       'Approve karen to un dates ki Absent entries Leave me badal jayengi aur percentage se nikal jayengi (policy on ho to).',
       'Reject karte waqt remarks lazmi likhen — student ko wajah pata chalegi.',
       'Student ko notification khud chali jati hai.',
-      'WhatsApp par bhejein button dabayen — aap ka apna WhatsApp khulega, message pehle se likha hoga. Bas Send dabayen, message aap ke apne number se jayega. Bhejne se pehle message badal bhi sakte hain.',
+      'Send on WhatsApp button dabayen — aap ka apna WhatsApp khulega, message pehle se likha hoga. Bas Send dabayen, message aap ke apne number se jayega. Bhejne se pehle message badal bhi sakte hain.',
     ],
     notes: ['Teacher sirf apni classes ke students ki leave dekh sakta hai.', 'Admin kisi faislay ko reason de kar override kar sakta hai; purana faisla history me rehta hai.'],
   },
@@ -177,7 +177,7 @@ export const GUIDES = {
       'Summary cards aur table me result dekhen; sorting aur pages neeche hain.',
       'Export ke liye CSV / Excel / PDF select karen — pehle preview dikhega, phir download hoga.',
       'Defaulter report me threshold se kam attendance wale students aate hain.',
-      'Defaulter ya Summary row me WhatsApp par bhejein button hai — aap ka apna WhatsApp khulega, shortage wala message pehle se likha hoga (student ka naam, us ki attendance % aur required %). Bas Send dabayen, message aap ke apne number se jayega.',
+      'Defaulter ya Summary row me Send on WhatsApp button hai — aap ka apna WhatsApp khulega, shortage wala message pehle se likha hoga (student ka naam, us ki attendance % aur required %). Bas Send dabayen, message aap ke apne number se jayega.',
     ],
     notes: ['Har report wahi ek calculation use karti hai jo dashboard par hai.', 'Teacher ko sirf apni classes ka data milta hai.'],
   },
@@ -230,13 +230,13 @@ export const GUIDES = {
   },
   cards: {
     title: 'QR ID Cards Guide',
-    about: 'Student ID cards — QR code me sirf College Roll No. hota hai.',
+    about: 'Student ID cards — QR code me College Roll No. ke sath secret card code hota hai.',
     steps: [
       'Class select karen, students ki list aayegi.',
-      'Card preview dekhen, Print / Download karen.',
+      'Card preview dekhen, Print / Download button dabayen.',
       'Card gum ho jaye to Reissue karen — wajah likhni hogi, record ban jayega.',
     ],
-    notes: ['Reissue se purani print copy band nahi hoti — QR wahi College Roll rehta hai.', 'Teacher ka QR card nahi hota.'],
+    notes: ['Reissue se purani print copy aur shared screenshot band ho jate hain — naya QR code banta hai.', 'Purane print card dobara print karne honge.', 'Teacher ka QR card nahi hota.'],
   },
   myAttendance: {
     title: 'My Attendance Guide',
@@ -261,7 +261,7 @@ export const GUIDES = {
   },
   myCard: {
     title: 'My QR ID Card Guide',
-    about: 'Ye aap ka digital ID card hai. QR me sirf aap ka College Roll No. hai.',
+    about: 'Ye aap ka digital ID card hai. QR me aap ka College Roll No. aur secret card code hai — card reissue ho to purana screenshot scan nahi hoga, naya card print karen.',
     steps: [
       'Class me teacher QR scan kar ke attendance mark karta hai — card saath rakhen.',
       'Card Download/Print kar sakte hain.',
@@ -359,7 +359,7 @@ export function HelpButton({ guide }) {
                 </ul>
               </>
             )}
-            <button type="button" className="btn" onClick={() => setOpen(false)}>Samajh gaya — Close</button>
+            <button type="button" className="btn" onClick={() => setOpen(false)}>Got it — Close</button>
           </div>
         </div>
       )}

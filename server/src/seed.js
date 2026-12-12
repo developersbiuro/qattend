@@ -289,7 +289,7 @@ function buildSeed() {
   };
 
   students.forEach((s) => {
-    s.active = true; s.cardVersion = 1; s.cardStatus = 'Active'; s.cardIssuanceId = `CID-${require('crypto').randomBytes(4).toString('hex').toUpperCase()}`; /* Phase 3: unique issuance id (printed outside the QR) */ s.semester = '7th';
+    s.active = true; s.cardVersion = 1; s.cardStatus = 'Active'; s.cardIssuanceId = `CID-${require('crypto').randomBytes(4).toString('hex').toUpperCase()}`; s.cardToken = require('crypto').randomBytes(12).toString('hex'); /* versioned QR secret token (inside QR, never printed) */ s.semester = '7th';
     /* Phase 7: enrollment + card histories exist from birth (the API
        create path records the first entries; seed records start with
        empty histories rather than invented ones). */

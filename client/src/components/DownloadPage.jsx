@@ -21,17 +21,17 @@ function detectPlatform() {
 }
 
 const FEATURES = [
-  { icon: 'qr', title: 'QR Attendance', text: 'Teacher camera se student ke college card ka QR scan kare — attendance foran lag jati hai, duplicate scan khud ruk jata hai.' },
-  { icon: 'chart', title: 'Live Reports', text: 'Class-wise, subject-wise aur defaulter reports har waqt tayyar — 75% se neeche wale students saaf nazar ate hain.' },
-  { icon: 'mail', title: 'Leave Requests', text: 'Student app se leave apply kare, teacher approve ya reject kare — status dono ko foran mil jata hai.' },
-  { icon: 'bell', title: 'Notifications & News', text: 'College ki khabrein, timetable tabdeeli aur attendance ki warning — sab kuch app ke andar, bell me.' },
+  { icon: 'qr', title: 'QR Attendance', text: 'The teacher scans the QR on the student college card with the camera — attendance is marked instantly and duplicate scans are blocked automatically.' },
+  { icon: 'chart', title: 'Live Reports', text: 'Class-wise, subject-wise and defaulter reports are always ready — students below 75% are clearly highlighted.' },
+  { icon: 'mail', title: 'Leave Requests', text: 'Students apply for leave in the app and teachers approve or reject it — both see the status instantly.' },
+  { icon: 'bell', title: 'Notifications & News', text: 'College news, timetable changes and attendance warnings — everything inside the app, in the bell.' },
 ];
 
 const FAQS = [
-  { q: 'Kya app bilkul free hai?', a: 'Ji haan — app, APK aur install, sab bilkul free hai. Koi charges nahi.' },
-  { q: 'Kya app ka data website se alag hoga?', a: 'Nahi. App aur website ek hi system hain — wahi account, wahi attendance, wahi reports. Jahan se login karen, data ek hi milega.' },
-  { q: 'iPhone par app kaise lagegi?', a: 'Safari me ye page kholen, Share button dabayen aur "Add to Home Screen" chunen — icon home screen par aa jayega.' },
-  { q: 'Kya internet lazmi hai?', a: 'Ji, attendance aur data live server se ata hai, is liye internet chahiye. Bina internet ke attendance save nahi hoti.' },
+  { q: 'Is the app completely free?', a: 'Yes — the app, the APK and installation are all completely free. There are no charges.' },
+  { q: 'Is the app data separate from the website?', a: 'No. The app and website are one system — the same account, attendance and reports. Wherever you sign in, you see the same data.' },
+  { q: 'How do I install the app on iPhone?', a: 'Open this page in Safari, tap the Share button and choose "Add to Home Screen" — the icon will appear on your home screen.' },
+  { q: 'Is internet required?', a: 'Yes. Attendance and data come from the live server, so an internet connection is required. Attendance cannot be saved offline.' },
 ];
 
 
@@ -81,7 +81,7 @@ function DeviceCard({ icon, title, current, children }) {
         <span className="dl-device-icon" aria-hidden="true">{icon}</span>
         <div>
           <h3>{title}</h3>
-          {current && <span className="dl-device-badge">Aap ka device</span>}
+          {current && <span className="dl-device-badge">Your device</span>}
         </div>
       </div>
       {children}
@@ -126,15 +126,15 @@ export default function DownloadPage() {
           <div className="dl-hero-copy">
             <img className="dl-logo" src={ROLLSYNC_LOGO_DARK} alt="RollSync — Smart Attendance System" />
             <p className="dl-eyebrow">Govt. Graduate College Samanabad, Faisalabad</p>
-            <h1>RollSync <span className="dl-grad">App</span><br />Download karen</h1>
+            <h1>Download the<br />RollSync <span className="dl-grad">App</span></h1>
             <p className="dl-hero-sub">
-              Smart attendance ab aap ke phone aur desktop par — QR scan,
-              live reports, leave aur college news, sab ek hi app me.
-              Wahi account, wahi live data jo website par hai.
+              Smart attendance on your phone and desktop — QR scanning,
+              live reports, leave and college news, all in one app.
+              The same account and live data as the website.
             </p>
 
             {installed ? (
-              <p className="dl-installed">✓ App install ho chuki hai — home screen / desktop se RollSync kholen.</p>
+              <p className="dl-installed">✓ The app is installed — open RollSync from your home screen or desktop.</p>
             ) : (
               <div className="dl-cta-row">
                 {platform === 'desktop' && (
@@ -142,7 +142,7 @@ export default function DownloadPage() {
                     <a className="dl-btn dl-btn-primary" href="/RollSync-Setup.exe" download="RollSync-Setup.exe">
                       <span className="dl-btn-icon" aria-hidden="true"><WindowsIcon /></span>
                       <span className="dl-btn-text">
-                        <strong>.exe File Download karen</strong>
+                        <strong>Download .exe File</strong>
                         <small>Windows setup · RollSync-Setup.exe · 81 MB</small>
                       </span>
                     </a>
@@ -150,7 +150,7 @@ export default function DownloadPage() {
                       <button type="button" className="dl-btn dl-btn-ghost" onClick={install}>
                         <span className="dl-btn-icon" aria-hidden="true"><DownloadIcon /></span>
                         <span className="dl-btn-text">
-                          <strong>Browser me Install karen</strong>
+                          <strong>Install in Browser</strong>
                           <small>Install RollSync App · Chrome/Edge</small>
                         </span>
                       </button>
@@ -158,8 +158,8 @@ export default function DownloadPage() {
                       <a className="dl-btn dl-btn-ghost" href="#install">
                         <span className="dl-btn-icon" aria-hidden="true"><DownloadIcon /></span>
                         <span className="dl-btn-text">
-                          <strong>Browser me Install karen</strong>
-                          <small>Install RollSync App ke steps</small>
+                          <strong>Install in Browser</strong>
+                          <small>Steps to install the RollSync App</small>
                         </span>
                       </a>
                     )}
@@ -171,7 +171,7 @@ export default function DownloadPage() {
                       <span className="dl-btn-icon" aria-hidden="true"><AndroidIcon /></span>
                       <span className="dl-btn-text">
                         <strong>Android APK</strong>
-                        <small>Download karen · v1.0.1 · 0.19 MB</small>
+                        <small>Download · v1.0.1 · 0.19 MB</small>
                       </span>
                     </a>
                     {promptEvent && (
@@ -179,7 +179,7 @@ export default function DownloadPage() {
                         <span className="dl-btn-icon" aria-hidden="true"><DownloadIcon /></span>
                         <span className="dl-btn-text">
                           <strong>Install RollSync App</strong>
-                          <small>Browser se seedha install</small>
+                          <small>Install directly from the browser</small>
                         </span>
                       </button>
                     )}
@@ -190,7 +190,7 @@ export default function DownloadPage() {
                     <span className="dl-btn-icon" aria-hidden="true"><AppleIcon /></span>
                     <span className="dl-btn-text">
                       <strong>Add to Home Screen</strong>
-                      <small>iPhone par lagane ke steps dekhen</small>
+                      <small>See the iPhone installation steps</small>
                     </span>
                   </a>
                 )}
@@ -198,14 +198,14 @@ export default function DownloadPage() {
             )}
 
             <ul className="dl-perks">
-              <li>✓ Bilkul free</li>
-              <li>✓ Wahi account, wahi data</li>
-              <li>✓ Camera se QR scan</li>
-              <li>✓ Chand MB, tez update</li>
+              <li>✓ Completely free</li>
+              <li>✓ Same account, same data</li>
+              <li>✓ QR scanning with the camera</li>
+              <li>✓ Only a few MB, fast updates</li>
             </ul>
 
             <p className="dl-login-link">
-              Pehle se account hai? <a href="/">Login karen →</a>
+              Already have an account? <a href="/">Sign in →</a>
             </p>
           </div>
 
@@ -223,8 +223,8 @@ export default function DownloadPage() {
       {/* ---------- FEATURES ---------- */}
       <section className="dl-section">
         <div className="dl-wrap">
-          <p className="dl-kicker">App me kya milega</p>
-          <h2 className="dl-h2">College attendance, ab jeb me</h2>
+          <p className="dl-kicker">What you get in the app</p>
+          <h2 className="dl-h2">College attendance, now in your pocket</h2>
           <div className="dl-features">
             {FEATURES.map((f) => (
               <article className="dl-feature" key={f.title}>
@@ -240,64 +240,64 @@ export default function DownloadPage() {
       {/* ---------- INSTALL STEPS ---------- */}
       <section className="dl-section dl-section-alt" id="install">
         <div className="dl-wrap">
-          <p className="dl-kicker">Install karna asaan hai</p>
-          <h2 className="dl-h2">Apne device ke steps follow karen</h2>
-          <p className="dl-devices-note">Aap ke device ka option sab se pehle hai — doosre device ke liye neeche wale options bhi maujood hain.</p>
+          <p className="dl-kicker">Easy to install</p>
+          <h2 className="dl-h2">Follow the steps for your device</h2>
+          <p className="dl-devices-note">Your device option is shown first — the options for other devices are also available below.</p>
           <div className="dl-devices">
             <DeviceCard icon={<MonitorIcon />} title="Desktop" current={platform === 'desktop'}>
               <div className="dl-card-btns">
                 {promptEvent ? (
                   <button type="button" className="dl-card-btn dl-card-btn-primary" onClick={install}>
-                    <span className="dl-card-btn-main"><DownloadIcon size={20} /> Browser me Install karen</span>
+                    <span className="dl-card-btn-main"><DownloadIcon size={20} /> Install in Browser</span>
                   </button>
                 ) : (
                   <span className="dl-card-btn dl-card-btn-primary dl-card-btn-note">
-                    <span className="dl-card-btn-main"><DownloadIcon size={20} /> Browser me Install karen</span>
-                    <small>Chrome/Edge address bar ke install icon se</small>
+                    <span className="dl-card-btn-main"><DownloadIcon size={20} /> Install in Browser</span>
+                    <small>Use the install icon in the Chrome/Edge address bar</small>
                   </span>
                 )}
                 <a className="dl-card-btn dl-card-btn-ghost" href="/RollSync-Setup.exe" download="RollSync-Setup.exe">
-                  <span className="dl-card-btn-main"><WindowsIcon size={22} /> .exe File Download karen</span>
-                  <small>Windows ke liye setup file · 81 MB</small>
+                  <span className="dl-card-btn-main"><WindowsIcon size={22} /> Download .exe File</span>
+                  <small>Setup file for Windows · 81 MB</small>
                 </a>
               </div>
               <ol className="dl-steps">
-                <li><strong>Browser install:</strong> Chrome ya Edge me ye page khol kar <strong>Install RollSync App</strong> dabayen, phir <strong>Install</strong> confirm karen — app alag window me khulegi, taskbar par pin bhi ho sakti hai.</li>
-                <li><strong>.exe file:</strong> <strong>RollSync-Setup.exe</strong> download kar ke chalayen aur setup mukammal karen.</li>
-                <li>Windows warning de to <strong>“More info” → “Run anyway”</strong> chunen — ye har nayi app par ata hai.</li>
+                <li><strong>Browser install:</strong> Open this page in Chrome or Edge, tap <strong>Install RollSync App</strong>, then confirm <strong>Install</strong> — the app opens in its own window and can be pinned to the taskbar.</li>
+                <li><strong>.exe file:</strong> Download <strong>RollSync-Setup.exe</strong>, run it and complete the setup.</li>
+                <li>If Windows shows a warning, choose <strong>“More info” → “Run anyway”</strong> — this appears for every new app.</li>
               </ol>
             </DeviceCard>
 
             <DeviceCard icon={<AndroidIcon />} title="Android" current={platform === 'android'}>
               <div className="dl-card-btns">
                 <a className="dl-card-btn dl-card-btn-primary" href="/RollSync.apk" download="RollSync.apk">
-                  <span className="dl-card-btn-main"><AndroidIcon size={22} /> APK Download karen</span>
+                  <span className="dl-card-btn-main"><AndroidIcon size={22} /> Download APK</span>
                   <small>RollSync.apk · v1.0.1 · 0.19 MB</small>
                 </a>
               </div>
               <ol className="dl-steps">
-                <li>Upar wale button se <strong>RollSync.apk</strong> download karen.</li>
-                <li>Download hui file par tap karen.</li>
-                <li>Android ijazat mange to <strong>“Install unknown apps”</strong> me browser ko allow karen, phir <strong>Install</strong> dabayen.</li>
-                <li>Play Protect roke to <strong>“Install anyway”</strong> chunen — ye warning har Play Store se bahar wali app par ati hai.</li>
-                <li>Icon home screen par aa jayega — wahi account se login karen.</li>
+                <li>Download <strong>RollSync.apk</strong> using the button above.</li>
+                <li>Tap the downloaded file.</li>
+                <li>If Android asks for permission, allow the browser under <strong>“Install unknown apps”</strong>, then tap <strong>Install</strong>.</li>
+                <li>If Play Protect blocks it, choose <strong>“Install anyway”</strong> — this warning appears for every app installed outside the Play Store.</li>
+                <li>The icon will appear on your home screen — sign in with the same account.</li>
               </ol>
             </DeviceCard>
 
 
             <DeviceCard icon={<AppleIcon size={30} />} title="iPhone / iPad" current={platform === 'ios'}>
               <ol className="dl-steps">
-                <li>Safari me <strong>rollsync.malac.pp.ua/download</strong> kholen.</li>
-                <li>Neeche wala <strong>Share</strong> button dabayen (square + upar arrow).</li>
-                <li>List me <strong>“Add to Home Screen”</strong> chunen.</li>
-                <li><strong>Add</strong> dabayen — icon home screen par aa jayega.</li>
+                <li>Open <strong>rollsync.malac.pp.ua/download</strong> in Safari.</li>
+                <li>Tap the <strong>Share</strong> button at the bottom (square with an up arrow).</li>
+                <li>Choose <strong>“Add to Home Screen”</strong> from the list.</li>
+                <li>Tap <strong>Add</strong> — the icon will appear on your home screen.</li>
               </ol>
             </DeviceCard>
           </div>
 
           <p className="dl-requirements">
             <strong>System Requirements:</strong> Windows 10/11 (Chrome/Edge) · Android 8+ · iOS 14+ (Safari) ·
-            Internet lazmi hai · QR scan ke liye camera + permission chahiye.
+            Internet connection required · Camera and permission required for QR scanning.
           </p>
         </div>
       </section>
@@ -305,8 +305,8 @@ export default function DownloadPage() {
       {/* ---------- FAQ ---------- */}
       <section className="dl-section">
         <div className="dl-wrap">
-          <p className="dl-kicker">Aam sawalat</p>
-          <h2 className="dl-h2">Sawal jawab</h2>
+          <p className="dl-kicker">Common questions</p>
+          <h2 className="dl-h2">Questions &amp; Answers</h2>
           <div className="dl-faqs">
             {FAQS.map((f) => (
               <article className="dl-faq" key={f.q}>
@@ -322,7 +322,7 @@ export default function DownloadPage() {
       <footer className="dl-footer">
         <img className="dl-footer-logo" src={ROLLSYNC_LOGO_DARK} alt="RollSync" />
         <p>RollSync — Smart Attendance System • Govt. Graduate College Samanabad, Faisalabad</p>
-        <p><a href="/">rollsync.malac.pp.ua</a> par wapas jayen aur apne account se login karen.</p>
+        <p>Go back to <a href="/">rollsync.malac.pp.ua</a> and sign in with your account.</p>
       </footer>
     </div>
   );

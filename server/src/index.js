@@ -651,7 +651,7 @@ async function throttleFailure(req, accountKey, accountPolicy) {
    it; teachers do not) — callers pass gcRoll:false where required. */
 function safeStudent(s, { gcRoll = true } = {}) {
   if (!s) return s;
-  const { passwordHash, resetCodeHash, resetCodeExpiresAt, photo, ...rest } = s;
+  const { passwordHash, resetCodeHash, resetCodeExpiresAt, photo, cardToken, ...rest } = s;
   /* Student photo (2026-12-12, optional): bytes NEVER ride list/
      bootstrap payloads — only the flag; the image is fetched from
      GET /api/students/:id/photo by authorized viewers. */
@@ -671,6 +671,10 @@ function safeStudent(s, { gcRoll = true } = {}) {
   rest.cardStatus = cardStatusOf(s);
   rest.cardVersion = Number.isFinite(s.cardVersion) && s.cardVersion >= 1 ? s.cardVersion : 1;
   rest.cardIssuanceId = s.cardIssuanceId || null;
+  /* Versioned QR payload for rendering the e-card. The raw secret
+     token itself never leaves the server as a separate field. */
+  ensureCardFields(s);
+  rest.qrPayload = qrPayloadOf(s);
   return rest;
 }
 
@@ -708,20 +712,19 @@ async function canAccessStudentPhoto(req, st) {
   return false;
 }
 
-/* -------- Phase 3 (production-readiness): QR card status -------- */
+/* -------- QR card status + versioned QR payload -------- */
 /* A student's CURRENT card has a status: Active, Lost or
-   Deactivated. Lost/Deactivated cards are refused at scan time
-   (server-side, below) even though the QR payload is still ONLY
-   the College Roll No. (owner's settled rule — the payload never
-   gains name/GC Roll/phone/JSON/URL). Each issuance also carries
-   a version and a unique issuance identifier, stored server-side
-   and printed on the card OUTSIDE the QR payload. A superseded
-   issuance is marked 'Reissued' in the card history.
-   HONEST LIMIT: because old and new printed QR payloads are
-   identical (roll only), scan-level rejection of an old printed
-   copy after a reissue is physically impossible without changing
-   the payload — that payload change is an owner decision, not
-   taken here. The QR remains an identifier, not identity proof. */
+   Deactivated. Lost/Deactivated cards are refused at scan time.
+   VERSIONED QR (owner approved 2026-12-12, supersedes the old
+   roll-only payload): the QR payload is
+   RS1.<CollegeRoll>.<cardVersion>.<secretToken> — no name, GC Roll,
+   phone, JSON or URL. The secret token is stored server-side, never
+   printed as text, and ROTATES on every reissue, so a shared
+   screenshot or old printed copy stops working after a reissue.
+   Existing students were migrated a token automatically (e-card QR
+   updates itself; old printed cards need a reprint). Manual roster
+   marking by the teacher is unaffected. The QR remains an
+   identifier, not identity proof. */
 const CARD_STATUSES = ['Active', 'Lost', 'Deactivated'];
 function cardStatusOf(s) {
   return s && CARD_STATUSES.includes(s.cardStatus) ? s.cardStatus : 'Active';
@@ -736,12 +739,18 @@ function newCardIssuanceId() {
   do { id = `CID-${crypto.randomBytes(4).toString('hex').toUpperCase()}`; } while (used.has(id));
   return id;
 }
+function newCardToken() { return crypto.randomBytes(12).toString('hex'); }
 function ensureCardFields(st) {
   if (!Number.isFinite(st.cardVersion) || st.cardVersion < 1) st.cardVersion = 1;
   if (!CARD_STATUSES.includes(st.cardStatus)) st.cardStatus = 'Active';
   if (!st.cardIssuanceId) st.cardIssuanceId = newCardIssuanceId();
+  if (!/^[0-9a-f]{24}$/.test(String(st.cardToken || ''))) st.cardToken = newCardToken();
   if (!Array.isArray(st.cardHistory)) st.cardHistory = [];
   return st;
+}
+function qrPayloadOf(st) {
+  ensureCardFields(st);
+  return `RS1.${st.collegeRoll}.${st.cardVersion}.${st.cardToken}`;
 }
 function cardView(st) {
   ensureCardFields(st);
@@ -884,8 +893,8 @@ async function issueMfaOtp(a, purpose, emailOverride) {
       `Your RollSync one-time code is: ${code}`,
       '',
       `Use it to ${what}. It works once and expires in 10 minutes.`,
-      'Agar ye code aap ne nahi manga to is email ko ignore kar dein —',
-      'aap ka account mehfooz hai, aur ye code kisi ke sath share na karein.',
+      'If you did not request this code, ignore this email —',
+      'your account is safe, and never share this code with anyone.',
       '',
       '— RollSync (Govt. Graduate College Samanabad, Faisalabad)',
     ].join('\n'),
@@ -1495,8 +1504,8 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
           ok: false, mfaRequired: true, otpSent: issued.sent,
           maskedEmail: issued.maskedEmail, resendAfterSeconds: issued.cooldownSeconds,
           error: issued.sent
-            ? `We emailed a 6-digit OTP code to ${issued.maskedEmail} — enter it to finish signing in. / OTP code aap ki email par bhej diya hai — wo code likhein.`
-            : `An OTP code was already emailed to ${issued.maskedEmail} — enter it, or wait ${issued.cooldownSeconds} seconds to resend. / Code pehle hi email ho chuka hai.`,
+            ? `We emailed a 6-digit OTP code to ${issued.maskedEmail} — enter it to finish signing in.`
+            : `An OTP code was already emailed to ${issued.maskedEmail} — enter it, or wait ${issued.cooldownSeconds} seconds to resend.`,
         });
       } catch (err) {
         /* Email unavailable must not become a silent bypass: the
@@ -1505,7 +1514,7 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
         return res.status(401).json({
           ok: false, mfaRequired: true, otpSent: false,
           maskedEmail: mfa.maskEmail(a.mfaEmail || a.email),
-          error: 'The OTP email could not be sent right now — enter one of your recovery codes, or try again shortly. / OTP email nahi ja saka — recovery code istemal karein ya thodi dair baad try karein.',
+          error: 'The OTP email could not be sent right now — enter one of your recovery codes, or try again shortly.',
         });
       }
     }
@@ -1517,7 +1526,7 @@ app.post(['/api/auth/admin-login', '/api/auth/admin/login'], async (req, res) =>
       return res.status(401).json({
         ok: false, mfaRequired: true,
         maskedEmail: mfa.maskEmail(a.mfaEmail || a.email),
-        error: 'That code is not correct or has expired — check your email and try again, or resend a new code. / Code ghalat hai ya expire ho gaya hai — email check kar ke dobara try karein.',
+        error: 'That code is not correct or has expired — check your email and try again, or resend a new code.',
       });
     }
     if (verdict.recovery) {
@@ -1847,7 +1856,7 @@ app.get('/api/auth/mfa/status', async (req, res) => {
 function emailSetupPending(res) {
   return res.status(503).json({
     ok: false, emailSetupPending: true,
-    error: 'Email sending is not set up on the server yet, so the OTP cannot be emailed. / Email setup abhi pending hai — OTP nahi bheja ja sakta. (Owner step: set SMTP_HOST, SMTP_USER and SMTP_PASS in Vercel.)',
+    error: 'Email sending is not set up on the server yet, so the OTP cannot be emailed. (Owner step: set SMTP_HOST, SMTP_USER and SMTP_PASS in Vercel.)',
   });
 }
 
@@ -1866,7 +1875,7 @@ app.post('/api/auth/mfa/setup', async (req, res) => {
   }
   const email = String((req.body || {}).email || a.email || '').trim().toLowerCase();
   if (!mfa.isValidEmail(email)) {
-    return res.status(400).json({ ok: false, error: 'Enter a valid email address — the OTP code will be sent there. / Sahi email address likhein — OTP code wahi ayega.' });
+    return res.status(400).json({ ok: false, error: 'Enter a valid email address — the OTP code will be sent there.' });
   }
   if (!mailer.isConfigured()) return emailSetupPending(res);
   try {
@@ -1883,7 +1892,7 @@ app.post('/api/auth/mfa/setup', async (req, res) => {
   } catch (err) {
     if (err && err.code === 'MAIL_NOT_CONFIGURED') return emailSetupPending(res);
     await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA enrolment OTP could not be emailed (SMTP error)');
-    return res.status(502).json({ ok: false, error: 'The OTP email could not be sent — check the email address and try again. / OTP email nahi ja saka — email address check kar ke dobara try karein.' });
+    return res.status(502).json({ ok: false, error: 'The OTP email could not be sent — check the email address and try again.' });
   }
 });
 
@@ -1903,7 +1912,7 @@ app.post('/api/auth/mfa/enable', async (req, res) => {
   if (!verdict.ok) {
     store.persist();
     await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA enrolment refused — invalid or expired email OTP');
-    return res.status(401).json({ ok: false, error: 'That code is not correct or has expired — check your email and try again. / Code ghalat hai ya expire ho gaya hai — email check kar ke dobara try karein.' });
+    return res.status(401).json({ ok: false, error: 'That code is not correct or has expired — check your email and try again.' });
   }
   const recovery = mfa.generateRecoveryCodes();
   a.mfaEmail = a.mfaPendingEmail;
@@ -1949,7 +1958,7 @@ app.post('/api/auth/mfa/send-code', async (req, res) => {
   } catch (err) {
     if (err && err.code === 'MAIL_NOT_CONFIGURED') return emailSetupPending(res);
     await auditAuth('mfa-failed', 'admin', a.id, a.name, `MFA ${purpose} OTP could not be emailed (SMTP error)`);
-    return res.status(502).json({ ok: false, error: 'The OTP email could not be sent — try again shortly, or use a recovery code. / OTP email nahi ja saka — recovery code istemal karein.' });
+    return res.status(502).json({ ok: false, error: 'The OTP email could not be sent — try again shortly, or use a recovery code.' });
   }
 });
 
@@ -1969,7 +1978,7 @@ app.post('/api/auth/mfa/disable', async (req, res) => {
   if (!verdict.ok) {
     store.persist();
     await auditAuth('mfa-failed', 'admin', a.id, a.name, 'MFA disable refused — invalid or expired email OTP');
-    return res.status(401).json({ ok: false, error: 'That code is not correct or has expired — MFA stays enabled. / Code ghalat hai — MFA on rahega.' });
+    return res.status(401).json({ ok: false, error: 'That code is not correct or has expired — MFA stays enabled.' });
   }
   delete a.mfaRecoveryHashes; delete a.mfaOtp; delete a.mfaPendingEmail;
   delete a.mfaSecret; delete a.mfaPendingSecret; delete a.mfaPendingExpiresAt; delete a.mfaLastCounter;
@@ -2002,7 +2011,7 @@ app.post('/api/auth/mfa/recovery-codes', async (req, res) => {
   if (!verdict.ok) {
     store.persist();
     await auditAuth('mfa-failed', 'admin', a.id, a.name, 'Recovery-code regeneration refused — invalid or expired email OTP');
-    return res.status(401).json({ ok: false, error: 'That code is not correct or has expired. / Code ghalat hai — dobara try karein.' });
+    return res.status(401).json({ ok: false, error: 'That code is not correct or has expired.' });
   }
   const recovery = mfa.generateRecoveryCodes();
   a.mfaRecoveryHashes = recovery.hashes;
@@ -2115,7 +2124,7 @@ app.post('/api/students', async (req, res) => {
     active: true,
     cardVersion: 1,
     cardStatus: 'Active',
-    cardIssuanceId: newCardIssuanceId(),
+    cardIssuanceId: newCardIssuanceId(), cardToken: newCardToken(),
     /* New students start UNACTIVATED: no password exists until the
        student sets one through first-time activation (GAP-001). */
     authStatus: 'unactivated',
@@ -2224,7 +2233,7 @@ app.post('/api/students/bulk', async (req, res) => {
       active: true,
       cardVersion: 1,
       cardStatus: 'Active',
-      cardIssuanceId: newCardIssuanceId(),
+      cardIssuanceId: newCardIssuanceId(), cardToken: newCardToken(),
       authStatus: 'unactivated',
       passwordHash: null,
       enrollmentHistory: [{
@@ -2456,7 +2465,7 @@ async function performStudentDelete(st, req, via) {
   await store.saveNow();
   return snapshot;
 }
-const HISTORY_BLOCK = 'Is student ki attendance history mojood hai, is liye delete nahi ho sakta — history mehfooz rakhne ke liye Deactivate karein. (Student has attendance history — delete blocked; use Deactivate instead.)';
+const HISTORY_BLOCK = 'This student has attendance history, so deletion is blocked to preserve the record — use Deactivate instead.';
 
 app.post('/api/students/:id/delete-request', ah(async (req, res) => {
   if (!requireStaff(req, res)) return;
@@ -2485,8 +2494,8 @@ app.post('/api/students/:id/delete-request', ah(async (req, res) => {
   });
   notifySuperAdmins({
     type: 'student-delete-request', relatedId: request.id,
-    title: 'Student delete approval chahiye',
-    message: `${req.actor.name} ne student "${st.name}" (College Roll ${st.collegeRoll}) delete karne ki approval mangi hai. Student Register me pending requests dekhein.`,
+    title: 'Student delete approval required',
+    message: `${req.actor.name} has requested approval to delete student "${st.name}" (College Roll ${st.collegeRoll}). See pending requests in Student Register.`,
   });
   store.persist();
   await store.saveNow();
@@ -2502,11 +2511,11 @@ app.get('/api/student-delete-requests', ah(async (req, res) => {
 app.post('/api/student-delete-requests/:id/approve', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   if (!req.actor.record || req.actor.record.role !== 'superadmin') {
-    return res.status(403).json({ ok: false, error: 'Delete approval sirf Super Admin de sakta hai.' });
+    return res.status(403).json({ ok: false, error: 'Only the Super Admin can approve deletions.' });
   }
   const request = deleteRequestsList().find((r) => r.id === req.params.id);
   if (!request) return res.status(404).json({ ok: false, error: 'Delete request not found' });
-  if (request.status !== 'Pending') return res.status(409).json({ ok: false, error: `Ye request pehle hi ${request.status} hai.` });
+  if (request.status !== 'Pending') return res.status(409).json({ ok: false, error: `This request is already ${request.status}.` });
   const st = studentById(request.studentId);
   if (!st) {
     request.status = 'Approved'; request.decidedByName = req.actor.name; request.decidedAt = new Date().toISOString();
@@ -2525,8 +2534,8 @@ app.post('/api/student-delete-requests/:id/approve', ah(async (req, res) => {
   });
   notify({
     userId: request.requestedById, userRole: request.requestedByRole, type: 'student-delete-decision', relatedId: request.id,
-    title: 'Delete request approve ho gayi',
-    message: `Student "${request.studentName}" (College Roll ${request.collegeRoll}) delete kar diya gaya hai — Super Admin ne approval de di.`,
+    title: 'Delete request approved',
+    message: `Student "${request.studentName}" (College Roll ${request.collegeRoll}) has been deleted — approved by the Super Admin.`,
   });
   store.persist();
   await store.saveNow();
@@ -2536,11 +2545,11 @@ app.post('/api/student-delete-requests/:id/approve', ah(async (req, res) => {
 app.post('/api/student-delete-requests/:id/reject', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   if (!req.actor.record || req.actor.record.role !== 'superadmin') {
-    return res.status(403).json({ ok: false, error: 'Delete approval sirf Super Admin de sakta hai.' });
+    return res.status(403).json({ ok: false, error: 'Only the Super Admin can approve deletions.' });
   }
   const request = deleteRequestsList().find((r) => r.id === req.params.id);
   if (!request) return res.status(404).json({ ok: false, error: 'Delete request not found' });
-  if (request.status !== 'Pending') return res.status(409).json({ ok: false, error: `Ye request pehle hi ${request.status} hai.` });
+  if (request.status !== 'Pending') return res.status(409).json({ ok: false, error: `This request is already ${request.status}.` });
   request.status = 'Rejected'; request.decidedByName = req.actor.name; request.decidedAt = new Date().toISOString();
   await addAudit({
     type: 'student-delete-rejected', ...auditActor(req),
@@ -2549,8 +2558,8 @@ app.post('/api/student-delete-requests/:id/reject', ah(async (req, res) => {
   });
   notify({
     userId: request.requestedById, userRole: request.requestedByRole, type: 'student-delete-decision', relatedId: request.id,
-    title: 'Delete request reject ho gayi',
-    message: `Student "${request.studentName}" (College Roll ${request.collegeRoll}) ki delete request Super Admin ne reject kar di — student record baqi hai.`,
+    title: 'Delete request rejected',
+    message: `The Super Admin rejected the delete request for student "${request.studentName}" (College Roll ${request.collegeRoll}) — the student record remains.`,
   });
   store.persist();
   await store.saveNow();
@@ -2561,7 +2570,7 @@ app.post('/api/student-delete-requests/:id/reject', ah(async (req, res) => {
 app.delete('/api/students/:id', ah(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   if (!req.actor.record || req.actor.record.role !== 'superadmin') {
-    return res.status(403).json({ ok: false, error: 'Direct delete sirf Super Admin kar sakta hai — delete request bhejein, approval ke baad delete hoga.' });
+    return res.status(403).json({ ok: false, error: 'Only the Super Admin can delete directly — send a delete request; deletion happens after approval.' });
   }
   const st = studentById(req.params.id);
   if (!st) return res.status(404).json({ ok: false, error: 'Student not found' });
@@ -2573,8 +2582,8 @@ app.delete('/api/students/:id', ah(async (req, res) => {
 }));
 
 /* Super Admin / authorized Teacher: reissue a student's QR ID card (lost or
-   damaged card). The QR payload never changes — it is still only the
-   student's College Roll No. — the reissue is recorded in the audit log.
+   damaged card). The card version and secret QR token rotate, so the
+   old card / shared screenshots stop working at scan time.
    GAP-006: a teacher needs his reissue toggle AND the student in his
    assigned classes. */
 app.post('/api/students/:id/reissue-card', ah(async (req, res) => {
@@ -2595,10 +2604,8 @@ app.post('/api/students/:id/reissue-card', ah(async (req, res) => {
      identifier is created, and the current card becomes Active
      again (a reissue after Lost/Deactivated is exactly how the
      student gets a working card back). Attendance history is
-     untouched. HONEST LIMIT: the printed QR payload is identical
-     on old and new cards (College Roll No. only), so an old
-     printed copy cannot be rejected at scan level without
-     changing the payload — an owner decision, not taken here. */
+     untouched. The secret QR token rotates with the version, so
+     old printed copies and shared screenshots are rejected. */
   const previousVersion = st.cardVersion;
   const previousIssuanceId = st.cardIssuanceId;
   st.cardHistory.forEach((h) => {
@@ -2617,6 +2624,7 @@ app.post('/api/students/:id/reissue-card', ah(async (req, res) => {
   }
   st.cardVersion = previousVersion + 1;
   st.cardIssuanceId = newCardIssuanceId();
+  st.cardToken = newCardToken();
   st.cardStatus = 'Active';
   st.cardReissuedAt = new Date().toISOString();
   /* Phase 7 (G-20): the reissue is recorded on the student's card
@@ -2632,7 +2640,7 @@ app.post('/api/students/:id/reissue-card', ah(async (req, res) => {
   notifyStudent(st, {
     type: 'card-reissued',
     title: 'QR ID card reissued',
-    message: `Your QR ID card was reissued (version ${st.cardVersion}, ${st.cardIssuanceId}) and is Active. Print the fresh card from My QR ID Card.`,
+    message: `Your QR ID card was reissued (version ${st.cardVersion}, ${st.cardIssuanceId}) and is Active. Your old card and any shared screenshots will no longer scan — print the fresh card from My QR ID Card.`,
     relatedId: st.id,
   });
   store.persist();
@@ -2820,7 +2828,7 @@ app.post('/api/admins', async (req, res) => {
   const hodPhone = String(b.phone || '').trim() ? canonicalPkPhone(b.phone) : '';
   if (String(b.phone || '').trim() && !hodPhone) return res.status(400).json({ ok: false, error: PHONE_ERROR });
   const hodEmail = String(b.email || '').trim().toLowerCase();
-  if (hodEmail && !mfa.isValidEmail(hodEmail)) return res.status(400).json({ ok: false, error: 'Email address does not look valid. / Email address sahi nahi lag raha.' });
+  if (hodEmail && !mfa.isValidEmail(hodEmail)) return res.status(400).json({ ok: false, error: 'Email address does not look valid.' });
   const initialSecret = String(b.password);
   const a = {
     id: loginId, loginId, name, role: 'hod', department, phone: hodPhone, email: hodEmail,
@@ -2864,7 +2872,7 @@ app.put('/api/admins/:id', async (req, res) => {
   }
   if (b.email !== undefined) {
     const email = String(b.email || '').trim().toLowerCase();
-    if (email && !mfa.isValidEmail(email)) return res.status(400).json({ ok: false, error: 'Email address does not look valid. / Email address sahi nahi lag raha.' });
+    if (email && !mfa.isValidEmail(email)) return res.status(400).json({ ok: false, error: 'Email address does not look valid.' });
     if (email !== String(t.email || '')) { t.email = email; changed.push('email'); }
   }
   await addAudit({
@@ -4791,10 +4799,13 @@ app.post('/api/attendance/mark', ah(async (req, res) => {
   res.json({ ok: true, lecture, record, studentName: student.name });
 }));
 
-/* QR scan marking. The QR code contains ONLY the student's College Roll
-   No. — the server resolves it against the student records. Unknown or
-   deactivated rolls are rejected; a second scan in the same lecture
-   reports "already marked" and never creates a duplicate record. */
+/* QR scan marking. Versioned QR payload (owner approved 2026-12-12):
+   RS1.<CollegeRoll>.<cardVersion>.<secretToken>. The server validates
+   the version + secret token against the student's CURRENT card, so
+   old versions, shared screenshots after a reissue, and tampered
+   codes are rejected. Legacy roll-only cards are rejected with a
+   reprint message. Manual roster marking stays available. A second
+   scan in the same lecture reports "already marked". */
 app.post('/api/attendance/scan', ah(async (req, res) => {
   invalidateDataView();
   if (!requireStaff(req, res)) return;
@@ -4804,21 +4815,29 @@ app.post('/api/attendance/scan', ah(async (req, res) => {
   const found = await findMarkingLecture(req, res, b, teacherId);
   if (found.failed) return;
   let lecture = found.lecture;
-  let roll = String(b.roll ?? b.text ?? '').trim();
-  // Tolerate cards printed with the old multi-field format: pull the roll out.
-  const legacy = roll.match(/College Roll No:\s*([0-9A-Za-z-]+)/);
-  if (legacy) roll = legacy[1];
-  const student = roll ? studentByRoll(roll) : null;
+  const payload = String(b.roll ?? b.text ?? '').trim();
+  const m = payload.match(/^RS1\.([0-9A-Za-z-]+)\.(\d+)\.([0-9a-f]{24})$/);
+  if (!m) {
+    /* Legacy roll-only / multi-field cards no longer scan. */
+    const legacyRoll = (payload.match(/College Roll No:\s*([0-9A-Za-z-]+)/) || [])[1] || payload;
+    const legacyStudent = legacyRoll ? studentByRoll(legacyRoll) : null;
+    if (legacyStudent)
+      return res.status(400).json({ ok: false, error: `This is an old QR card for ${legacyStudent.name} — it no longer scans. Please use the latest card from My QR ID Card (reprint it), or ask the teacher to mark attendance manually.` });
+    return res.status(404).json({ ok: false, error: `QR code not recognised — no student with College Roll No. "${payload || '?'}" is registered. Attendance not marked.` });
+  }
+  const [, roll, versionStr, token] = m;
+  const student = studentByRoll(roll);
   if (!student)
-    return res.status(404).json({ ok: false, error: `QR code not recognised — no student with College Roll No. "${roll || '?'}" is registered. Attendance not marked.` });
+    return res.status(404).json({ ok: false, error: `QR code not recognised — no student with College Roll No. "${roll}" is registered. Attendance not marked.` });
+  ensureCardFields(student);
+  const tokenOk = Number(versionStr) === student.cardVersion
+    && crypto.timingSafeEqual(Buffer.from(token), Buffer.from(student.cardToken));
+  if (!tokenOk)
+    return res.status(400).json({ ok: false, error: `This QR card for ${student.name} is no longer valid (old version or invalid code) — attendance not marked. Use the latest card, or ask the Admin/HOD to reissue it.` });
   if (!isActive(student))
     return res.status(400).json({ ok: false, error: `${student.name} (College Roll ${student.collegeRoll}) is deactivated — attendance cannot be marked for this student.` });
-  /* Phase 3: a Lost or Deactivated card never marks attendance.
-     The payload is still only the College Roll No.; the server
-     checks the card status recorded against that student. (An old
-     printed copy after a reissue carries the same payload and so
-     cannot be told apart at scan level — see the honest-limit
-     note at CARD_STATUSES.) */
+  /* A Lost or Deactivated card never marks attendance, even with a
+     valid current-version token. */
   const scanCardStatus = cardStatusOf(student);
   if (scanCardStatus !== 'Active')
     return res.status(400).json({
@@ -7666,7 +7685,7 @@ app.post('/api/admin/demo-data/seed', ah(async (req, res) => {
           department: g.department, program: g.programme, session: g.session,
           semester: g.semester, shift: g.shift,
           groupId: group ? group.id : null, groupName: g.group,
-          active: true, cardVersion: 1, cardStatus: 'Active', cardIssuanceId: newCardIssuanceId(), enrollmentHistory: [], cardHistory: [],
+          active: true, cardVersion: 1, cardStatus: 'Active', cardIssuanceId: newCardIssuanceId(), cardToken: newCardToken(), enrollmentHistory: [], cardHistory: [],
           passwordHash: studentPasswordHash, authStatus: 'active',
           demoData: true, demoSource: DEMO_SOURCE,
         });

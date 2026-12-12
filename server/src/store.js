@@ -168,6 +168,15 @@ function migrate(data) {
       s.cardIssuanceId = id;
       changed = true;
     }
+    /* Versioned QR (owner approved 2026-12-12): every current card
+       carries a secret token inside its QR payload. Existing students
+       are migrated once — their e-card QR updates automatically; old
+       printed cards need a reprint. The token rotates on reissue, so
+       shared screenshots / old copies stop working. */
+    if (!/^[0-9a-f]{24}$/.test(String(s.cardToken || ''))) {
+      s.cardToken = crypto.randomBytes(12).toString('hex');
+      changed = true;
+    }
     /* Backfill issuance-entry status/id truthfully: a superseded
        version reads 'Reissued'; the current version carries the
        current status and issuance id. Dates/actors are never
